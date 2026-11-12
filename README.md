@@ -1,0 +1,543 @@
+# PRAXIS backend core — M1 cash ledger and M2 market engine
+
+M1 is the PostgreSQL money foundation for PRAXIS; M2 adds limit orders, a
+separate share ledger, price-time matching, fees, and settlement. Everything is
+**play money only**: `currency` has exactly one value, `PLAY`. There are no real
+payments, deposits, withdrawals, AMMs, authentication, or UI in this milestone.
+
+## What is implemented
+
+M1:
+
+- Double-entry cash ledger in integer cents (`BIGINT`, never floats or decimals).
+- Append-only transactions and entries, enforced by privileges **and** triggers.
+- Actor-scoped, request-bound idempotency with exact replay and conflict errors.
+- Deferred commit-time checks for entry count, zero sum, idempotency coverage,
+  and reversal correctness.
+- Exact-negation reversals with atomic negative-balance rejection.
+- Incremental cached balances updated only by `SECURITY DEFINER` triggers.
+- Fastify HTTP surface, Vitest suite, and a tamper/reconciliation demo.
+
+M2:
+
+- Atomic market creation: one collateral cash account, one fee cash account,
+  and one `market_issuer` share account per outcome.
+- Separate append-only share ledger (`share_transactions`, `share_entries`).
+- Limit orders with per-order cash/share reservations and partial fills.
+- Price-time priority, including YES-buy/NO-buy mints and YES/NO transfers.
+- Self-trade prevention: the resting maker is cancelled and an explicit
+  `self_trade_cancelled` event is written to `order_events`.
+- Taker fee snapshot per order, exact integer fee formula, maker fee zero.
+- Orders accepted only while a market is `open`; closing or resolving cancels
+  every resting order first and releases its reservation.
+- YES/NO settlement and VOID settlement at an admin-supplied price `v` in 1..99.
+- Per-market serialization with one documented global lock order.
+- Extended reconciliation for shares, collateral, reservations, trades, and
+  settlement close-out.
+- Independent reference-model fuzzing, concurrency, idempotency, acceptance,
+  scale, and share-ledger tamper tests, plus `npm run demo:m2`.
+
+## Quick start
+
+Requirements: Node.js 22.12+ and Docker Compose.
+
+```powershell
+npm install
+docker compose up -d db
+
+$env:DATABASE_URL      = "postgres://praxis:praxis@localhost:5435/praxis"
+$env:APP_DATABASE_URL  = "postgres://praxis_app:praxis_app@localhost:5435/praxis"
+
+npm run db:migrate
+npm run typecheck
+npm test
+npm run demo
+npm run demo:m2
+```
+
+On bash, use `export DATABASE_URL=...` instead. The defaults in
+`src/config.ts` match Compose, so migrations, tests, demos, and the server work
+without setting the environment; the variables only override those defaults.
+
+Optional:
+
+```powershell
+npm run dev       # Fastify API on 127.0.0.1:3000
+npm run db:reset  # DROP SCHEMA public CASCADE + recreate; local only
+```
+
+`docker-compose.yml` uses a dedicated volume (Compose prefixes it with the
+project name) and sets both PostgreSQL and the container timezone to UTC.
+
+## Files
+
+| Path | Purpose |
+| --- | --- |
+| `migrations/001_schema.sql` | M1 enums, tables, constraints, seed system user/faucet |
+| `migrations/002_security_triggers.sql` | M1 append-only guards, deferred invariants, balance trigger, roles/grants |
+| `migrations/003_seal_entries.sql` | Reject entries appended to a completed transaction |
+| `migrations/004_entry_same_transaction.sql` | Entries must be inserted in the header's own database transaction |
+| `migrations/005_m2_schema.sql` | Markets, share ledger, orders, trades, settlements, order events |
+| `migrations/006_m2_invariants.sql` | M2 deferred invariants, book checks, append-only guards |
+| `migrations/007_m2_privileges.sql` | Runtime and writer privileges for M2 objects |
+| `src/ledger.ts` | Cash posting, idempotency, locking, reversals, in-transaction posting |
+| `src/shareLedger.ts` | Share posting, locking, and share sufficiency checks |
+| `src/market.ts` | Market creation, order placement, matching, cancel, close, resolve |
+| `src/fees.ts` | Integer taker-fee and fee-buffer formulas |
+| `src/operations.ts` | Multi-transaction M2 idempotency and database error mapping |
+| `src/reconcile.ts` | Full cash/share/order/collateral/settlement recompute |
+| `src/server.ts` | Fastify routes |
+| `src/migrate.ts` | Advisory-locked migration runner |
+| `scripts/demo.ts` | M1 test suite + tamper attempts + reconciliation |
+| `scripts/demo-m2.ts` | M2 lifecycle, share tamper attempts, VOID settlement, reconciliation |
+| `tests/ledger.test.ts` | 30 M1 integration tests against real PostgreSQL |
+| `tests/m2-market.test.ts` | M2 functional, concurrency, scale, and tamper tests |
+| `tests/m2-fuzz.test.ts` | Property test against `tests/reference-model.ts` |
+| `tests/reference-model.ts` | Independent plain-array/integer model of M2 |
+
+## Units and time
+
+- All money is a signed integer count of cents. TypeScript uses `bigint`.
+- Prices are integer cents in `1..99`; a YES price and its complementary NO
+  price sum to 100.
+- Shares are integer counts. Fractional shares do not exist.
+- Responses serialize every cent and share value as a decimal **string**, never
+  a JSON number, so clients cannot silently lose precision above 2^53.
+- All timestamps are `TIMESTAMPTZ`; the database timezone is UTC and API output
+  is ISO-8601 with a `Z` suffix.
+- Cash credits are positive entries and debits are negative entries. Share
+  entries use the same sign convention.
+
+## Schema
+
+M1 enums:
+
+- `currency = ('PLAY')`
+- `account_type = ('user_cash_available', 'user_cash_reserved',
+  'market_collateral', 'market_fees', 'system_faucet')`
+- `ledger_tx_type = ('faucet_grant', 'order_reserve', 'order_release',
+  'trade_cash', 'fee_charge', 'market_settlement', 'market_void_refund',
+  'reversal')`
+- `market_status = ('draft', 'open', 'closed', 'proposed', 'resolved', 'voided')`
+
+M2 adds:
+
+- `outcome = ('YES', 'NO')`
+- `market_resolution = ('YES', 'NO', 'VOID')`
+- `order_side = ('buy', 'sell')`
+- `order_status = ('open', 'partially_filled', 'filled', 'cancelled')`
+- `trade_kind = ('transfer', 'mint')`
+- `share_account_type = ('user_position', 'market_issuer')`
+- `share_tx_type = ('mint', 'transfer', 'burn')`
+- `transaction_kind = ('cash', 'share')`
+- `order_event_type = ('placed', 'filled', 'cancelled',
+  'self_trade_cancelled')`
+
+M1 tables (unchanged in purpose):
+
+- `users`, `accounts`, `ledger_transactions`, `ledger_entries`,
+  `idempotency_keys`.
+- The seeded system user is
+  `00000000-0000-0000-0000-000000000001`; the seeded faucet account is
+  `00000000-0000-0000-0000-000000000002`.
+
+M2 tables:
+
+- `markets` — now carries `taker_fee_bps`, `resolution`, `resolved_at`, and
+  `resolved_by`. Unique partial indexes guarantee one collateral account, one
+  fee account, and one issuer account per outcome per market.
+- `market_book_state` — one row per market, bumped by statement-level triggers
+  whenever orders change. The deferred crossed-book check runs once per bump,
+  not once per order, so closing a large book stays linear.
+- `transaction_idempotency` — maps each cash or share transaction to the one
+  completed operation key that covers it. A trade or settlement writes several
+  ledger transactions under a single order/resolve key.
+- `share_accounts` — cached share balance per `(user, market, outcome)` or per
+  `(market issuer, outcome)`. User balances are non-negative; issuer balances
+  are allowed to be negative because they represent minted supply.
+- `share_transactions` / `share_entries` — append-only share ledger. A mint
+  creates one YES and one NO pair; a transfer moves one outcome between users;
+  a burn extinguishes pairs at settlement.
+- `orders` — limit price, quantity, filled/remaining, `fee_bps` snapshot,
+  generated `fee_buffer_cents`, cash/share reservations, status, placement and
+  cancellation idempotency links.
+- `trades` / `trade_legs` — one immutable row per fill, with exactly two legs
+  (`taker`, `maker`) and links to the principal cash and share transactions.
+- `settlements` — one row per market, with resolution, YES settlement price,
+  pair count, total payout, and links to the payout/burn transactions.
+- `order_events` — internal append-only event log. M2 uses it for `placed`,
+  `filled`, `cancelled`, and explicit `self_trade_cancelled` events. It is not
+  the M3 public log.
+
+`position_lots` is deliberately absent. M2 does not track purchase basis; VOID
+settlement pays every pair from the single collateral pool (see below).
+
+## Invariants and how they are enforced
+
+M1 invariants:
+
+| Invariant | Enforcement |
+| --- | --- |
+| ≥ 2 cash entries and exact zero sum | Deferred constraint trigger on `ledger_transactions` |
+| No mixed currencies | Single-value `currency` enum plus composite FKs |
+| No negative user/market cash | `accounts_nonnegative` CHECK plus locked-balance pre-check; only `system_faucet` may go negative |
+| Append-only cash ledger | `BEFORE UPDATE/DELETE/TRUNCATE` triggers plus missing app privileges |
+| Completed transactions sealed | Entries only while the idempotency row is pending; `xmin` check blocks cross-transaction appends |
+| Balances only change through entries | `apply_ledger_entry()` is `SECURITY DEFINER`, owned by `praxis_ledger_writer` |
+| Idempotency scoped per actor | PK `(actor_id, idempotency_key)`; completed rows immutable |
+| Reversal exactly negates original | Deferred two-way `EXCEPT` comparison |
+| At most one reversal, no reversal of a reversal | Unique FK plus service/trigger checks |
+| Reversal cannot make a balance negative | CHECK plus pre-check; whole transaction rolls back |
+
+M2 invariants:
+
+| Invariant | Enforcement |
+| --- | --- |
+| Market accounts are complete | Deferred constraint trigger on `markets`: one collateral, one fee, one issuer YES, one issuer NO |
+| Share entries balance per transaction | Deferred trigger: ≥ 2 entries and exact zero sum |
+| Mint/transfer/burn have the right shape | Deferred trigger validates each transaction kind's account roles and signs |
+| Total YES = total NO = outstanding pairs | Deferred collateral trigger on every trade and market update |
+| `collateral = 100 × outstanding pairs` | Same trigger; reconciliation recomputes independently |
+| Issuer balances are the negative of user supply | Same trigger |
+| No negative user shares | Locked-balance pre-check in `postShareWithin` plus `share_accounts_nonnegative` |
+| Reservations match open orders | Deferred `orders_reservations_match` trigger: `user_cash_reserved` equals the sum of open buy `reserved_cents`; open sell `reserved_shares` never exceeds the position |
+| Open order reservation shape | `orders_open_reservation`: buys reserve `remaining × (limit + fee buffer)`, sells reserve `remaining` shares |
+| Orders only while the market is open | `BEFORE INSERT` trigger `orders_market_open` |
+| Order fee snapshot | `fee_bps` is copied at placement and checked against the market fee at insert; fills use the snapshot, never the current rate |
+| Trade legs are consistent | Deferred trigger: exactly two legs, matching quantities, maker fee zero, exact taker fee, correct principal signs |
+| No crossed book | Deferred book check: no bid ≥ ask for YES or NO, and no `YES bid + NO bid ≥ 100` that should have minted |
+| Closed/resolved markets have no open orders | `market_has_open_orders` at commit |
+| Settlement closes out completely | Deferred trigger: zero collateral, zero user positions, zero issuer balances, zero open orders, and `payout = 100 × pairs` |
+| Share ledger append-only | `BEFORE UPDATE/DELETE/TRUNCATE` triggers plus missing app privileges |
+
+## Global lock order
+
+Every M2 operation follows exactly one order:
+
+1. **Per-market transaction advisory lock** — `pg_advisory_xact_lock` keyed by
+   the market. This serializes placement, cancellation, closing, and resolution
+   for a market and makes matching deterministic.
+2. **Cash accounts, ordered by `id`** — `lock_accounts(uuid[])` performs
+   `SELECT ... ORDER BY id FOR UPDATE` for the market's collateral/fee accounts
+   and every participating user's available/reserved accounts.
+3. **Share accounts, ordered by `id`** — `lock_share_accounts(uuid[])` does the
+   same for every participating position and the two issuer accounts.
+
+`lockOperationAccounts()` performs steps 2 and 3 after the advisory lock and
+after the participant set is known. An operation must never acquire a cash lock
+after a share lock. `postCashWithin` and `postShareWithin` are called only after
+the participant set has been pre-locked, so their internal locks are re-entrant.
+
+Using the same global order for all markets prevents deadlocks when one user
+trades in several markets concurrently; the per-market advisory lock prevents
+two match engines from racing inside one book.
+
+## M1 posting flow (one database transaction)
+
+1. `BEGIN`.
+2. Insert the idempotency placeholder with
+   `ON CONFLICT (actor_id, idempotency_key) DO NOTHING`.
+   - If it already exists, lock the row `FOR UPDATE`, compare `request_hash`,
+     and either return the stored response or raise a conflict.
+3. Validate entries (≥ 2, non-zero, unique accounts, exact zero sum).
+   For a reversal, read the original and derive the negated entries.
+4. `lock_accounts(...)` locks every involved account by `id`.
+5. Check currency and `locked balance + this entry`; reject negatives before
+   touching the ledger (the CHECK remains a backstop).
+6. Insert `ledger_transactions`, then entries. The security-definer trigger
+   applies each entry's delta to its account.
+7. Insert `transaction_idempotency`, then complete the idempotency row.
+8. `COMMIT`. Deferred triggers verify completeness, idempotency coverage, and
+   reversal correctness.
+
+Business-rule failures roll back the entire database transaction, including the
+idempotency row. The client can fix the cause and retry with the same key.
+Committed replays return the stored response and never re-apply the operation.
+
+## M2 order flow
+
+`placeOrder` runs in one database transaction:
+
+1. Insert the operation idempotency placeholder (actor-scoped key).
+2. Take the market advisory lock and load the market plus its four fixed
+   accounts. Reject unless `markets.status = 'open'`.
+3. Read crossing candidates, then take cash locks (by id) and share locks
+   (by id) for every participant.
+4. Validate and reserve:
+   - Buy: availability ≥ `quantity × (limit + fee_buffer)`, where
+     `fee_buffer = ceil(fee_bps / 400)` cents per share.
+   - Sell: free position (position minus open sell reservations) ≥ `quantity`.
+5. Insert the order with an immutable `fee_bps` snapshot.
+6. Match in a loop:
+   - **Transfer** — same outcome, opposite sides, prices cross. The trade price
+     is the maker's limit price.
+   - **Mint** — opposite outcomes, both buys, and
+     `taker_limit + maker_limit ≥ 100`. The taker pays `100 - maker_limit`; the
+     maker pays its own limit; the sum is credited to market collateral.
+   - Best effective price wins; ties break by the earlier order `sequence`.
+   - Self-trade: cancel the resting maker, release its reservation, write a
+     `self_trade_cancelled` event, and continue matching.
+7. Each fill releases the exact per-share reservation for the filled quantity,
+   moves principal, charges the taker fee, posts the share transfer or mint,
+   writes `trades`/`trade_legs`, and updates both orders.
+8. Complete the idempotency row and `COMMIT`. Deferred checks verify the book,
+   reservations, trade legs, collateral, and share completeness.
+
+### Taker fee
+
+```
+fee_cents = ceil(fee_bps × quantity × price × (100 - price) / 1_000_000)
+```
+
+All arithmetic is integer; the ceiling is applied per fill. The fee is charged
+only to the taker and credited to the market's `market_fees` account. The maker
+fee is always zero. Because `p × (100 - p)` peaks at 50, one fee buffer of
+`ceil(fee_bps / 400)` cents per share covers any fill price, including
+one-share fills.
+
+`fee_bps` is stored on each order at placement. Changing a market's rate later
+does not alter existing orders; their reservations and fills keep the snapshot.
+
+### Closing behavior
+
+- Orders are accepted **only** while `markets.status = 'open'`.
+- `closeMarket` takes the market lock, cancels every resting order (full
+  remaining quantity), releases buy cash reservations and sell share
+  reservations, writes `cancelled` events, and sets the market to `closed`.
+- `resolveMarket` performs the same cancellation step itself, then pays
+  positions. A market can be resolved directly from `open` without a separate
+  close call.
+- Cancelling an already-cancelled order is idempotent; cancelling a filled
+  order is rejected.
+- The database independently rejects a committed non-open market that still has
+  an open order.
+
+## Settlement and VOID
+
+Settlement price `v` is the payout per YES share; NO receives `100 - v`.
+
+| Resolution | `v` | YES pays | NO pays |
+| --- | --- | --- | --- |
+| `YES` | 100 | 100 | 0 |
+| `NO` | 0 | 0 | 100 |
+| `VOID` | 1..99 (admin parameter) | `v` | `100 - v` |
+
+Every outstanding YES share is paired with one NO share, so every pair always
+pays exactly `v + (100 - v) = 100` cents. The payout transaction debits the
+market collateral account and credits each holder's available cash; the burn
+transaction removes every user position and credits the two issuer accounts.
+After commit, collateral, user positions, issuer balances, and open orders are
+all zero.
+
+`resolveMarket` is a minimal M2 admin operation: it takes
+`(marketId, resolution, voidPriceCents?, actorId)`, is idempotent under an
+actor-scoped key, and rejects a conflicting second resolution.
+
+### Why VOID settles at `v` instead of refunding the purchase price
+
+Refunding every holder at their last purchase price can require more cash than
+the market ever collected. Example: 100 pairs were minted at 60c/40c, giving
+10,000 cents of collateral. Alice later sells her 100 YES to Carol at 80c. A
+last-price refund would owe Carol 8,000 and Bob 4,000 — 12,000 against 10,000
+collateral. The market would be 2,000 cents short, forcing a clawback, an
+external subsidy, or FIFO basis tracking that still cannot create collateral.
+
+Settling at a single `v` pays each pair exactly 100 cents, so the collateral
+pool is always sufficient and ends at zero. That is why M2 has no
+`position_lots` and no purchase-basis refunds. The market's cancellation rule
+(M3) will supply `v`; for M2 the admin passes it explicitly.
+
+## Idempotency
+
+M1 request hashes cover payload version, `operation`, request `path`,
+`actorId`, transaction type/currency/reversal link, and sorted entries. A
+reused key with a different request returns `idempotency_conflict`; an exact
+replay returns the stored response with `replayed: true`.
+
+M2 reuses the same actor-scoped key namespace. `transaction_idempotency` maps
+each cash and share transaction written by an operation to that one key. The
+deferred coverage triggers therefore accept a trade or settlement that writes
+several ledger transactions, while still rejecting any transaction that is not
+covered by a completed key.
+
+Place, cancel, close, and resolve each store their full response body. A
+concurrent duplicate blocks on the key and then returns the committed response;
+only one request mutates the market.
+
+## Reconciliation
+
+`reconcile(pool)` runs in a `REPEATABLE READ READ ONLY` transaction and checks:
+
+1. Every cash account's cached balance equals `SUM(ledger_entries)`.
+2. Every cash transaction has ≥ 2 entries and sums to zero.
+3. Every cash transaction has completed idempotency coverage.
+4. Every share account's cached balance equals `SUM(share_entries)`.
+5. Every share transaction has ≥ 2 entries and sums to zero.
+6. Every share transaction has completed idempotency coverage.
+7. Every market satisfies `collateral = 100 × YES pairs`, `YES = NO`, and
+   issuer balances equal negative user supply.
+8. Every user's reserved cash equals the sum of open buy `reserved_cents`.
+9. Every open sell reservation is covered by the user's position.
+10. Every resolved/voided market has zero collateral, zero positions, zero open
+    orders, a settlement row, and `payout = 100 × pairs`.
+11. No market has a crossed YES/NO book, a mintable crossed book, or open orders
+    after it stopped being `open`.
+
+The report includes counts plus detailed mismatch lists.
+`GET /v1/reconciliation` returns `200` when clean and `409` otherwise. A
+production deployment should schedule this as a job; the hot path never scans
+the full ledger.
+
+## Roles and privileges
+
+| Role | Purpose | Privileges |
+| --- | --- | --- |
+| `praxis` | Local schema owner / migrations | Superuser in the local Compose image; **never** use at runtime in production |
+| `praxis_ledger_writer` | NOLOGIN owner of balance-changing functions | `SELECT`, `UPDATE` on `accounts` and `share_accounts`; owns the balance/lock functions |
+| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, execute on the locking helpers |
+
+`praxis_app` has no `UPDATE`, `DELETE`, or `TRUNCATE` on cash or share ledger
+rows, no `DELETE` on orders, and no direct `UPDATE` on `accounts` or
+`share_accounts`. Positions and balances change only through
+`SECURITY DEFINER` trigger functions owned by `praxis_ledger_writer`.
+
+Local credentials in Compose and `.env.example` are development-only. A real
+deployment must use managed secrets, a non-superuser migration role, and a
+separate writer role; do not ship the default `praxis_app` password.
+
+## HTTP API (no authentication yet)
+
+Send `Idempotency-Key` on every money-moving request.
+
+M1:
+
+```http
+POST /v1/ledger/faucet-grants
+{ "userId": "...", "amountCents": "10000" }
+
+POST /v1/ledger/transactions
+{
+  "actorId": "...",
+  "txType": "order_reserve",
+  "currency": "PLAY",
+  "entries": [
+    { "accountId": "...", "amountCents": "-2500" },
+    { "accountId": "...", "amountCents": "2500" }
+  ]
+}
+
+POST /v1/ledger/reversals
+{ "actorId": "...", "transactionId": "..." }
+
+GET /v1/accounts/:accountId/balance
+GET /v1/reconciliation
+GET /health
+```
+
+M2:
+
+```http
+POST /v1/markets
+{ "symbol": "MKT_EXAMPLE", "takerFeeBps": 700 }
+
+POST /v1/orders
+{
+  "actorId": "...",
+  "marketId": "...",
+  "side": "buy",
+  "outcome": "YES",
+  "priceCents": 60,
+  "quantity": "100"
+}
+
+POST /v1/orders/:orderId/cancel
+{ "actorId": "..." }
+
+POST /v1/markets/:marketId/close
+{ "actorId": "..." }
+
+POST /v1/markets/:marketId/resolve
+{ "actorId": "...", "resolution": "VOID", "voidPriceCents": 50 }
+
+GET /v1/markets/:marketId/book
+GET /v1/markets/:marketId/positions?userId=...
+GET /v1/markets/:marketId/trades
+```
+
+Cent and share amounts are strings in JSON in both directions. First writes
+return `201`; idempotent replays return `200`. Domain error codes include
+`validation_error`, `idempotency_conflict`, `idempotency_in_progress`,
+`insufficient_funds`, `insufficient_shares`, `market_not_found`,
+`market_not_open`, `order_not_found`, `order_not_cancellable`,
+`market_already_resolved`, `reversal_would_negative_balance`,
+`reversal_of_reversal`, `transaction_already_reversed`, `account_not_found`,
+and `transaction_not_found`.
+
+M2 has no authentication: the actor comes from the request (or is the seeded
+system user for faucet grants and admin resolution). M4 will replace that with
+authenticated actor identity, and its permission check must join the **same**
+database transaction as the ledger write.
+
+## Tests and demos
+
+`npm test` resets the public schema, applies all seven migrations, and runs
+against real PostgreSQL.
+
+M1 coverage (30 tests): seed/system/currency checks; posting and replay;
+per-actor scoping and conflicts; canonical entry ordering; rollback on failed
+requests; exact-negation reversals, double reversal, reversal of reversal, and
+negative-balance rejection; direct-SQL mismatch and reversal-of-reversal;
+commit-time zero-entry/single-entry/unbalanced/missing-idempotency failures;
+sealing; app/owner tampering and truncation; account shape and locking; writer
+ownership; completed idempotency immutability; 100 concurrent same-key and 100
+distinct grants; Fastify serialization; reconciliation.
+
+M2 coverage (23 functional/scale tests plus a fuzz property):
+
+- atomic market account creation and deferred completeness
+- buy/sell reservations and partial-fill reservation math
+- price-time priority and taker fee snapshots
+- YES/NO mints and secondary transfers
+- self-trade prevention with explicit events
+- negative cash/share rejection
+- place/cancel/resolve idempotency, including concurrent same-key placement
+- close/reject-new-orders behavior
+- YES, NO, and VOID settlement; the 100 YES at 60c acceptance case; the
+  12,000-vs-10,000 collateral shortfall case that motivates VOID pricing
+- 120 concurrent orders with a clean reconciliation
+- a ~1,000-position settlement that prints its duration
+- share-balance tamper detection and append-only share-row rejection
+- property/fuzz comparison against the independent reference model in
+  `tests/reference-model.ts`, including explicit self-trade events
+
+`npm run demo` is the M1 end-to-end demonstration: it runs the test suite,
+resets the ledger, posts a grant/reserve/reversal, attempts direct balance and
+entry tampering, proves exact replay, and prints a clean reconciliation.
+
+`npm run demo:m2` runs the full test suite, resets the database, then:
+
+1. creates three funded traders and a market;
+2. mints 100 YES/NO pairs at 60c/40c and shows 10,000 collateral;
+3. transfers 100 YES at 80c and explains the last-price refund shortfall;
+4. attempts direct share-balance updates and share-entry/transaction mutations;
+5. injects a one-share balance error, detects it with reconciliation, restores
+   it, and reconciles cleanly;
+6. leaves a resting order, resolves VOID at 50c, shows the order cancelled and
+   collateral exactly zero;
+7. replays the same resolve key without paying twice and rejects new orders;
+8. prints the final reconciliation counts.
+
+## Known limits (pre-real-money)
+
+- **Settlement runs in one database transaction.** On the local PostgreSQL 16
+  container, settling ~1,000 positions (500 pairs) takes about **10.5 s**; the
+  test budget is 30 s. This is acceptable for play money, but it is a known
+  pre-real-money item: real-money scale needs batched or chunked settlement
+  with resumable state, or a settlement worker outside the request path.
+
+## Explicit M2 non-goals
+
+No real money, deposits, withdrawals, payment processors, AMM, market spec
+fields, dispute flow, public event log, permissions/auth function, `/quote`
+endpoint, faucet changes, UI, or production deployment hardening. The internal
+`order_events` table is not the M3 public log.

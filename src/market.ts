@@ -1,0 +1,1834 @@
+import type { Pool, PoolClient } from "pg";
+import { feeBufferCents, takerFeeCents } from "./fees.js";
+import {
+  InsufficientFundsError,
+  LedgerError,
+  ValidationError,
+  isUuid,
+  postCashWithin,
+  type LedgerResult,
+  type LedgerTransactionType,
+} from "./ledger.js";
+import {
+  MarketAlreadyResolvedError,
+  MarketInvariantError,
+  MarketNotFoundError,
+  MarketNotOpenError,
+  OrderNotCancellableError,
+  OrderNotFoundError,
+} from "./marketErrors.js";
+import { runIdempotentOperation, type OperationContext } from "./operations.js";
+import { InsufficientSharesError, postShareWithin } from "./shareLedger.js";
+
+export type MarketStatus =
+  | "draft"
+  | "open"
+  | "closed"
+  | "proposed"
+  | "resolved"
+  | "voided";
+export type Side = "buy" | "sell";
+export type Outcome = "YES" | "NO";
+export type Resolution = "YES" | "NO" | "VOID";
+export type OrderStatus = "open" | "partially_filled" | "filled" | "cancelled";
+
+export interface MarketAccounts {
+  marketId: string;
+  collateralAccountId: string;
+  feeAccountId: string;
+  issuerYesAccountId: string;
+  issuerNoAccountId: string;
+}
+
+export interface CreateMarketInput {
+  symbol: string;
+  takerFeeBps?: number;
+  status?: MarketStatus;
+}
+
+export interface PlaceOrderInput {
+  actorId: string;
+  idempotencyKey: string;
+  marketId: string;
+  side: Side;
+  outcome: Outcome;
+  priceCents: number;
+  quantity: bigint;
+}
+
+export interface CancelOrderInput {
+  actorId: string;
+  idempotencyKey: string;
+  orderId: string;
+}
+
+export interface CloseMarketInput {
+  actorId: string;
+  idempotencyKey: string;
+  marketId: string;
+}
+
+export interface ResolveMarketInput {
+  actorId: string;
+  idempotencyKey: string;
+  marketId: string;
+  resolution: Resolution;
+  voidPriceCents?: number;
+}
+
+export interface OrderView {
+  id: string;
+  sequence: string;
+  userId: string;
+  marketId: string;
+  side: Side;
+  outcome: Outcome;
+  priceCents: number;
+  quantity: string;
+  filledQuantity: string;
+  remainingQuantity: string;
+  reservedCents: string;
+  reservedShares: string;
+  feeBps: number;
+  feeBufferCents: number;
+  status: OrderStatus;
+  createdAt: string;
+}
+
+export interface TradeLegView {
+  orderId: string;
+  role: "maker" | "taker";
+  side: Side;
+  outcome: Outcome;
+  priceCents: number;
+  quantity: string;
+  cashCents: string;
+  feeCents: string;
+}
+
+export interface TradeView {
+  id: string;
+  marketId: string;
+  kind: "transfer" | "mint";
+  quantity: string;
+  feeBps: number;
+  takerOrderId: string;
+  makerOrderId: string;
+  legs: TradeLegView[];
+  createdAt: string;
+}
+
+export interface PlaceOrderResult {
+  order: OrderView;
+  trades: TradeView[];
+  selfTradeCancellations: string[];
+}
+
+export interface CancelOrderResult {
+  order: OrderView;
+  cancelled: boolean;
+}
+
+export interface CloseMarketResult {
+  marketId: string;
+  status: "closed";
+  cancelledOrderIds: string[];
+}
+
+export interface SettlementView {
+  marketId: string;
+  resolution: Resolution;
+  settlementPriceCents: number;
+  totalPairs: string;
+  totalPayoutCents: string;
+  payoutTransactionId: string | null;
+  burnTransactionId: string | null;
+  createdAt: string;
+}
+
+export interface ResolveMarketResult {
+  settlement: SettlementView;
+  cancelledOrderIds: string[];
+}
+
+interface MarketContext {
+  id: string;
+  status: MarketStatus;
+  takerFeeBps: number;
+  collateralAccountId: string;
+  feeAccountId: string;
+  issuerYesAccountId: string;
+  issuerNoAccountId: string;
+}
+
+interface OrderRow {
+  id: string;
+  sequence: string;
+  user_id: string;
+  market_id: string;
+  side: Side;
+  outcome: Outcome;
+  price_cents: number;
+  quantity: string;
+  filled_quantity: string;
+  remaining_quantity: string;
+  reserved_cents: string;
+  reserved_shares: string;
+  fee_bps: number;
+  fee_buffer_cents: number;
+  status: OrderStatus;
+  created_at: Date;
+}
+
+interface CashAccountRow {
+  id: string;
+  account_type: "user_cash_available" | "user_cash_reserved";
+  balance_cents: string;
+}
+
+interface ShareAccountRow {
+  id: string;
+  outcome: Outcome;
+  balance_shares: string;
+}
+
+interface PositionRow {
+  user_id: string;
+  outcome: Outcome;
+  balance_shares: string;
+}
+
+interface SettlementRow {
+  market_id: string;
+  resolution: Resolution;
+  settlement_price_cents: number;
+  total_pairs: string;
+  total_payout_cents: string;
+  payout_transaction_id: string | null;
+  burn_transaction_id: string | null;
+  created_at: Date;
+}
+
+const MARKET_LOCK_NAMESPACE = "praxis:market:";
+const MAX_PRICE = 99;
+const MIN_PRICE = 1;
+
+function assertUuid(value: unknown, field: string): string {
+  if (!isUuid(value)) {
+    throw new ValidationError(`${field} must be a UUID`);
+  }
+  return value.toLowerCase();
+}
+
+function assertIdempotencyKey(value: string): void {
+  if (typeof value !== "string" || value.length === 0 || value.length > 255) {
+    throw new ValidationError("idempotencyKey must be 1..255 characters");
+  }
+}
+
+function assertPrice(value: number): number {
+  if (!Number.isInteger(value) || value < MIN_PRICE || value > MAX_PRICE) {
+    throw new ValidationError("priceCents must be an integer in 1..99");
+  }
+  return value;
+}
+
+function assertQuantity(value: bigint): bigint {
+  if (typeof value !== "bigint" || value <= 0n) {
+    throw new ValidationError("quantity must be a positive integer");
+  }
+  if (value > 9_223_372_036_854_775_807n) {
+    throw new ValidationError("quantity is outside the signed 64-bit range");
+  }
+  return value;
+}
+
+function assertFeeBps(value: number): number {
+  if (!Number.isInteger(value) || value < 0 || value > 10_000) {
+    throw new ValidationError("takerFeeBps must be an integer in 0..10000");
+  }
+  return value;
+}
+
+function orderView(row: OrderRow): OrderView {
+  return {
+    id: row.id,
+    sequence: row.sequence,
+    userId: row.user_id,
+    marketId: row.market_id,
+    side: row.side,
+    outcome: row.outcome,
+    priceCents: row.price_cents,
+    quantity: row.quantity,
+    filledQuantity: row.filled_quantity,
+    remainingQuantity: row.remaining_quantity,
+    reservedCents: row.reserved_cents,
+    reservedShares: row.reserved_shares,
+    feeBps: row.fee_bps,
+    feeBufferCents: row.fee_buffer_cents,
+    status: row.status,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+function settlementView(row: SettlementRow): SettlementView {
+  return {
+    marketId: row.market_id,
+    resolution: row.resolution,
+    settlementPriceCents: row.settlement_price_cents,
+    totalPairs: row.total_pairs,
+    totalPayoutCents: row.total_payout_cents,
+    payoutTransactionId: row.payout_transaction_id,
+    burnTransactionId: row.burn_transaction_id,
+    createdAt: row.created_at.toISOString(),
+  };
+}
+
+async function advisoryLockMarket(client: PoolClient, marketId: string): Promise<void> {
+  await client.query(
+    `SELECT pg_advisory_xact_lock(
+       hashtextextended($1 || $2::text, 0)
+     )`,
+    [MARKET_LOCK_NAMESPACE, marketId]
+  );
+}
+
+async function loadMarketForWrite(
+  client: PoolClient,
+  marketId: string
+): Promise<MarketContext> {
+  await advisoryLockMarket(client, marketId);
+
+  const market = await client.query<{
+    id: string;
+    status: MarketStatus;
+    taker_fee_bps: number;
+  }>(
+    `SELECT id, status, taker_fee_bps FROM markets WHERE id = $1`,
+    [marketId]
+  );
+  const row = market.rows[0];
+  if (!row) {
+    throw new MarketNotFoundError(marketId);
+  }
+
+  const cash = await client.query<{ id: string; account_type: string }>(
+    `SELECT id, account_type
+       FROM accounts
+      WHERE market_id = $1
+        AND account_type IN ('market_collateral', 'market_fees')`,
+    [marketId]
+  );
+  const collateral = cash.rows.find((entry) => entry.account_type === "market_collateral");
+  const fees = cash.rows.find((entry) => entry.account_type === "market_fees");
+
+  const issuers = await client.query<{ id: string; outcome: Outcome }>(
+    `SELECT id, outcome
+       FROM share_accounts
+      WHERE market_id = $1
+        AND account_type = 'market_issuer'`,
+    [marketId]
+  );
+  const issuerYes = issuers.rows.find((entry) => entry.outcome === "YES");
+  const issuerNo = issuers.rows.find((entry) => entry.outcome === "NO");
+
+  if (!collateral || !fees || !issuerYes || !issuerNo) {
+    throw new MarketInvariantError(`Market ${marketId} does not have its four fixed accounts`);
+  }
+
+  return {
+    id: row.id,
+    status: row.status,
+    takerFeeBps: row.taker_fee_bps,
+    collateralAccountId: collateral.id,
+    feeAccountId: fees.id,
+    issuerYesAccountId: issuerYes.id,
+    issuerNoAccountId: issuerNo.id,
+  };
+}
+
+async function ensureShareAccounts(
+  client: PoolClient,
+  marketId: string,
+  userIds: readonly string[]
+): Promise<void> {
+  if (userIds.length === 0) return;
+
+  await client.query(
+    `INSERT INTO share_accounts (account_type, user_id, market_id, outcome)
+     SELECT 'user_position', users.id, $2, outcomes.outcome
+       FROM unnest($1::uuid[]) AS users(id)
+      CROSS JOIN (VALUES ('YES'::outcome), ('NO'::outcome)) AS outcomes(outcome)
+     ON CONFLICT DO NOTHING`,
+    [[...new Set(userIds)], marketId]
+  );
+}
+
+/**
+ * Enforce the single global lock order for every M2 operation:
+ *
+ *   1. per-market transaction advisory lock
+ *   2. cash accounts, ordered by id (lock_accounts)
+ *   3. share accounts, ordered by id (lock_share_accounts)
+ *
+ * No operation may acquire a cash lock after a share lock. Call this once,
+ * after the market lock and after the participant set is known.
+ */
+async function lockOperationAccounts(
+  client: PoolClient,
+  marketId: string,
+  userIds: readonly string[]
+): Promise<void> {
+  const users = [...new Set(userIds)];
+  await ensureShareAccounts(client, marketId, users);
+
+  const cash = await client.query<{ id: string }>(
+    `SELECT id
+       FROM accounts
+      WHERE (user_id = ANY($1::uuid[])
+             AND account_type IN ('user_cash_available', 'user_cash_reserved'))
+         OR (market_id = $2
+             AND account_type IN ('market_collateral', 'market_fees'))`,
+    [users, marketId]
+  );
+  const cashIds = cash.rows.map((row) => row.id).sort();
+
+  const lockedCash = await client.query<{ id: string }>(
+    `SELECT id FROM lock_accounts($1::uuid[])`,
+    [cashIds]
+  );
+  if (lockedCash.rowCount !== cashIds.length) {
+    throw new MarketInvariantError(`Market ${marketId} has a missing cash account`);
+  }
+
+  const shares = await client.query<{ id: string }>(
+    `SELECT id
+       FROM share_accounts
+      WHERE market_id = $1
+        AND (user_id = ANY($2::uuid[]) OR account_type = 'market_issuer')`,
+    [marketId, users]
+  );
+  const shareIds = shares.rows.map((row) => row.id).sort();
+
+  const lockedShares = await client.query<{ id: string }>(
+    `SELECT id FROM lock_share_accounts($1::uuid[])`,
+    [shareIds]
+  );
+  if (lockedShares.rowCount !== shareIds.length) {
+    throw new MarketInvariantError(`Market ${marketId} has a missing share account`);
+  }
+}
+
+async function getUserCashAccounts(
+  client: PoolClient,
+  userId: string
+): Promise<Map<"available" | "reserved", CashAccountRow>> {
+  const result = await client.query<CashAccountRow>(
+    `SELECT id, account_type, balance_cents
+       FROM accounts
+      WHERE user_id = $1
+        AND account_type IN ('user_cash_available', 'user_cash_reserved')`,
+    [userId]
+  );
+
+  const map = new Map<"available" | "reserved", CashAccountRow>();
+  for (const row of result.rows) {
+    map.set(row.account_type === "user_cash_available" ? "available" : "reserved", row);
+  }
+  const available = map.get("available");
+  const reserved = map.get("reserved");
+  if (!available || !reserved) {
+    throw new MarketInvariantError(`User ${userId} does not have both cash accounts`);
+  }
+  return map;
+}
+
+async function getShareAccount(
+  client: PoolClient,
+  marketId: string,
+  userId: string,
+  outcome: Outcome
+): Promise<ShareAccountRow> {
+  const result = await client.query<ShareAccountRow>(
+    `SELECT id, outcome, balance_shares
+       FROM share_accounts
+      WHERE market_id = $1
+        AND user_id = $2
+        AND outcome = $3
+        AND account_type = 'user_position'`,
+    [marketId, userId, outcome]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    throw new MarketInvariantError(`User ${userId} has no ${outcome} position account`);
+  }
+  return row;
+}
+
+async function getOrder(client: PoolClient, orderId: string): Promise<OrderRow> {
+  const result = await client.query<OrderRow>(
+    `SELECT id, sequence::text AS sequence, user_id, market_id, side, outcome,
+            price_cents, quantity::text AS quantity,
+            filled_quantity::text AS filled_quantity,
+            remaining_quantity::text AS remaining_quantity,
+            reserved_cents::text AS reserved_cents,
+            reserved_shares::text AS reserved_shares,
+            fee_bps, fee_buffer_cents, status, created_at
+       FROM orders
+      WHERE id = $1`,
+    [orderId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    throw new OrderNotFoundError(orderId);
+  }
+  return row;
+}
+
+type OrderRowQuery = Omit<OrderRow, "sequence" | "quantity" | "filled_quantity" | "remaining_quantity" | "reserved_cents" | "reserved_shares" | "fee_buffer_cents"> & {
+  sequence: string;
+  quantity: string;
+  filled_quantity: string;
+  remaining_quantity: string;
+  reserved_cents: string;
+  reserved_shares: string;
+  fee_buffer_cents: number;
+};
+
+const ORDER_COLUMNS = `
+  id, sequence::text AS sequence, user_id, market_id, side, outcome,
+  price_cents, quantity::text AS quantity,
+  filled_quantity::text AS filled_quantity,
+  remaining_quantity::text AS remaining_quantity,
+  reserved_cents::text AS reserved_cents,
+  reserved_shares::text AS reserved_shares,
+  fee_bps, fee_buffer_cents, status, created_at
+`;
+
+async function crossingOrders(
+  client: PoolClient,
+  marketId: string,
+  side: Side,
+  outcome: Outcome,
+  priceCents: number
+): Promise<OrderRow[]> {
+  const result = await client.query<OrderRow>(
+    `SELECT ${ORDER_COLUMNS}
+       FROM orders
+      WHERE market_id = $1
+        AND status IN ('open', 'partially_filled')
+        AND (
+          ($2 = 'buy' AND side = 'sell' AND outcome = $3 AND price_cents <= $4)
+          OR ($2 = 'buy' AND side = 'buy' AND outcome <> $3
+              AND (100 - price_cents) <= $4)
+          OR ($2 = 'sell' AND side = 'buy' AND outcome = $3 AND price_cents >= $4)
+        )`,
+    [marketId, side, outcome, priceCents]
+  );
+  return result.rows;
+}
+
+async function openOrders(
+  client: PoolClient,
+  marketId: string
+): Promise<OrderRow[]> {
+  const result = await client.query<OrderRow>(
+    `SELECT ${ORDER_COLUMNS}
+       FROM orders
+      WHERE market_id = $1
+        AND status IN ('open', 'partially_filled')
+      ORDER BY orders.sequence`,
+    [marketId]
+  );
+  return result.rows;
+}
+
+async function bestTransfer(
+  client: PoolClient,
+  marketId: string,
+  taker: OrderRow
+): Promise<OrderRow | null> {
+  const result = await client.query<OrderRow>(
+    `SELECT ${ORDER_COLUMNS}
+       FROM orders
+      WHERE market_id = $1
+        AND status IN ('open', 'partially_filled')
+        AND outcome = $2
+        AND (
+          ($3 = 'buy' AND side = 'sell' AND price_cents <= $4)
+          OR ($3 = 'sell' AND side = 'buy' AND price_cents >= $4)
+        )
+      ORDER BY
+        CASE WHEN $3 = 'buy' THEN price_cents ELSE -price_cents END,
+        orders.sequence
+      LIMIT 1`,
+    [marketId, taker.outcome, taker.side, taker.price_cents]
+  );
+  return result.rows[0] ?? null;
+}
+
+async function bestMint(
+  client: PoolClient,
+  marketId: string,
+  taker: OrderRow
+): Promise<OrderRow | null> {
+  if (taker.side !== "buy") return null;
+
+  const result = await client.query<OrderRow>(
+    `SELECT ${ORDER_COLUMNS}
+       FROM orders
+      WHERE market_id = $1
+        AND status IN ('open', 'partially_filled')
+        AND side = 'buy'
+        AND outcome <> $2
+        AND (100 - price_cents) <= $3
+      ORDER BY (100 - price_cents), orders.sequence
+      LIMIT 1`,
+    [marketId, taker.outcome, taker.price_cents]
+  );
+  return result.rows[0] ?? null;
+}
+
+async function postCash(
+  client: PoolClient,
+  context: OperationContext,
+  txType: LedgerTransactionType,
+  entries: Array<{ accountId: string; amountCents: bigint }>
+): Promise<LedgerResult> {
+  return postCashWithin(client, {
+    actorId: context.actorId,
+    idempotencyKey: context.idempotencyKey,
+    txType,
+    currency: "PLAY",
+    entries,
+  });
+}
+
+async function recordOrderEvent(
+  client: PoolClient,
+  context: OperationContext,
+  marketId: string,
+  orderId: string,
+  eventType: "placed" | "filled" | "cancelled" | "self_trade_cancelled",
+  relatedOrderId: string | null,
+  quantity: bigint | null
+): Promise<void> {
+  await client.query(
+    `INSERT INTO order_events
+       (order_id, market_id, event_type, related_order_id, quantity,
+        actor_id, idempotency_actor_id, idempotency_key)
+     VALUES ($1, $2, $3, $4, $5, $6, $6, $7)`,
+    [
+      orderId,
+      marketId,
+      eventType,
+      relatedOrderId,
+      quantity === null ? null : quantity.toString(),
+      context.actorId,
+      context.idempotencyKey,
+    ]
+  );
+}
+
+async function cancelOrderRows(
+  client: PoolClient,
+  context: OperationContext,
+  market: MarketContext,
+  orders: readonly OrderRow[],
+  eventType: "cancelled" | "self_trade_cancelled",
+  relatedOrderId: string | null
+): Promise<void> {
+  if (orders.length === 0) return;
+
+  const buyReservations = new Map<string, bigint>();
+  for (const order of orders) {
+    if (order.side === "buy") {
+      buyReservations.set(
+        order.user_id,
+        (buyReservations.get(order.user_id) ?? 0n) + BigInt(order.reserved_cents)
+      );
+    }
+  }
+
+  if (buyReservations.size > 0) {
+    const entries: Array<{ accountId: string; amountCents: bigint }> = [];
+    for (const [userId, amount] of buyReservations) {
+      if (amount === 0n) continue;
+      const accounts = await getUserCashAccounts(client, userId);
+      const available = accounts.get("available");
+      const reserved = accounts.get("reserved");
+      if (!available || !reserved) {
+        throw new MarketInvariantError(`User ${userId} has no cash accounts`);
+      }
+      entries.push(
+        { accountId: reserved.id, amountCents: -amount },
+        { accountId: available.id, amountCents: amount }
+      );
+    }
+    if (entries.length > 0) {
+      await postCash(client, context, "order_release", entries);
+    }
+  }
+
+  const ids = orders.map((order) => order.id);
+  await client.query(
+    `UPDATE orders
+        SET status = 'cancelled',
+            reserved_cents = 0,
+            reserved_shares = 0,
+            cancelled_by = $2,
+            cancel_idempotency_key = $3,
+            updated_at = now()
+      WHERE id = ANY($1::uuid[])`,
+    [ids, context.actorId, context.idempotencyKey]
+  );
+
+  for (const order of orders) {
+    await recordOrderEvent(
+      client,
+      context,
+      market.id,
+      order.id,
+      eventType,
+      relatedOrderId ?? null,
+      BigInt(order.remaining_quantity)
+    );
+  }
+}
+
+async function updateOrderFill(
+  client: PoolClient,
+  order: OrderRow,
+  quantity: bigint,
+  fillKind: "maker" | "taker"
+): Promise<void> {
+  const remaining = BigInt(order.remaining_quantity) - quantity;
+  const filled = BigInt(order.filled_quantity) + quantity;
+  const reservedCents =
+    order.side === "buy"
+      ? BigInt(order.reserved_cents) -
+        quantity * BigInt(order.price_cents + order.fee_buffer_cents)
+      : 0n;
+  const reservedShares =
+    order.side === "sell" ? BigInt(order.reserved_shares) - quantity : 0n;
+  const status: OrderStatus =
+    remaining === 0n ? "filled" : filled > 0n ? "partially_filled" : "open";
+
+  await client.query(
+    `UPDATE orders
+        SET filled_quantity = $2,
+            remaining_quantity = $3,
+            reserved_cents = $4,
+            reserved_shares = $5,
+            status = $6,
+            updated_at = now()
+      WHERE id = $1`,
+    [
+      order.id,
+      filled.toString(),
+      remaining.toString(),
+      reservedCents.toString(),
+      reservedShares.toString(),
+      status,
+    ]
+  );
+
+  void fillKind;
+}
+
+async function executeFill(
+  client: PoolClient,
+  context: OperationContext,
+  market: MarketContext,
+  taker: OrderRow,
+  maker: OrderRow,
+  kind: "transfer" | "mint",
+  quantity: bigint
+): Promise<TradeView> {
+  const takerPrice = kind === "transfer" ? maker.price_cents : 100 - maker.price_cents;
+  const makerPrice = maker.price_cents;
+  const takerCash =
+    kind === "transfer" && taker.side === "sell"
+      ? takerPrice * Number(quantity)
+      : -takerPrice * Number(quantity);
+  const makerCash =
+    kind === "transfer" && maker.side === "sell"
+      ? makerPrice * Number(quantity)
+      : -makerPrice * Number(quantity);
+
+  const releaseEntries: Array<{ accountId: string; amountCents: bigint }> = [];
+  for (const order of [taker, maker]) {
+    if (order.side !== "buy") continue;
+    const accounts = await getUserCashAccounts(client, order.user_id);
+    const available = accounts.get("available");
+    const reserved = accounts.get("reserved");
+    if (!available || !reserved) {
+      throw new MarketInvariantError(`User ${order.user_id} has no cash accounts`);
+    }
+    const amount =
+      quantity * BigInt(order.price_cents + order.fee_buffer_cents);
+    releaseEntries.push(
+      { accountId: reserved.id, amountCents: -amount },
+      { accountId: available.id, amountCents: amount }
+    );
+  }
+  if (releaseEntries.length > 0) {
+    await postCash(client, context, "order_release", releaseEntries);
+  }
+
+  let principalTransactionId: string;
+  if (kind === "transfer") {
+    const buyerId = taker.side === "buy" ? taker.user_id : maker.user_id;
+    const sellerId = taker.side === "sell" ? taker.user_id : maker.user_id;
+    const buyer = await getUserCashAccounts(client, buyerId);
+    const seller = await getUserCashAccounts(client, sellerId);
+    const buyerAvailable = buyer.get("available");
+    const sellerAvailable = seller.get("available");
+    if (!buyerAvailable || !sellerAvailable) {
+      throw new MarketInvariantError("Transfer participant has no available cash account");
+    }
+    const amount = BigInt(takerPrice) * quantity;
+    const principal = await postCash(client, context, "trade_cash", [
+      { accountId: buyerAvailable.id, amountCents: -amount },
+      { accountId: sellerAvailable.id, amountCents: amount },
+    ]);
+    principalTransactionId = principal.transactionId;
+  } else {
+    const takerCashAccount = await getUserCashAccounts(client, taker.user_id);
+    const makerCashAccount = await getUserCashAccounts(client, maker.user_id);
+    const takerAvailable = takerCashAccount.get("available");
+    const makerAvailable = makerCashAccount.get("available");
+    if (!takerAvailable || !makerAvailable) {
+      throw new MarketInvariantError("Mint participant has no available cash account");
+    }
+    const total = BigInt(takerPrice) * quantity + BigInt(makerPrice) * quantity;
+    const principal = await postCash(client, context, "trade_cash", [
+      { accountId: takerAvailable.id, amountCents: -BigInt(takerPrice) * quantity },
+      { accountId: makerAvailable.id, amountCents: -BigInt(makerPrice) * quantity },
+      { accountId: market.collateralAccountId, amountCents: total },
+    ]);
+    principalTransactionId = principal.transactionId;
+  }
+
+  const fee = takerFeeCents(quantity, takerPrice, taker.fee_bps);
+  let feeTransactionId: string | null = null;
+  if (fee > 0n) {
+    const takerCashAccount = await getUserCashAccounts(client, taker.user_id);
+    const takerAvailable = takerCashAccount.get("available");
+    if (!takerAvailable) {
+      throw new MarketInvariantError("Taker has no available cash account");
+    }
+    const feeResult = await postCash(client, context, "fee_charge", [
+      { accountId: takerAvailable.id, amountCents: -fee },
+      { accountId: market.feeAccountId, amountCents: fee },
+    ]);
+    feeTransactionId = feeResult.transactionId;
+  }
+
+  let shareTransactionId: string;
+  if (kind === "transfer") {
+    const sellerId = taker.side === "sell" ? taker.user_id : maker.user_id;
+    const buyerId = taker.side === "buy" ? taker.user_id : maker.user_id;
+    const sellerPosition = await getShareAccount(
+      client,
+      market.id,
+      sellerId,
+      maker.outcome
+    );
+    const buyerPosition = await getShareAccount(
+      client,
+      market.id,
+      buyerId,
+      maker.outcome
+    );
+    const shareResult = await postShareWithin(client, {
+      actorId: context.actorId,
+      idempotencyKey: context.idempotencyKey,
+      marketId: market.id,
+      txType: "transfer",
+      entries: [
+        { accountId: sellerPosition.id, amountShares: -quantity },
+        { accountId: buyerPosition.id, amountShares: quantity },
+      ],
+    });
+    shareTransactionId = shareResult.transactionId;
+  } else {
+    const takerPosition = await getShareAccount(
+      client,
+      market.id,
+      taker.user_id,
+      taker.outcome
+    );
+    const makerPosition = await getShareAccount(
+      client,
+      market.id,
+      maker.user_id,
+      maker.outcome
+    );
+    const shareResult = await postShareWithin(client, {
+      actorId: context.actorId,
+      idempotencyKey: context.idempotencyKey,
+      marketId: market.id,
+      txType: "mint",
+      entries: [
+        { accountId: takerPosition.id, amountShares: quantity },
+        { accountId: makerPosition.id, amountShares: quantity },
+        { accountId: market.issuerYesAccountId, amountShares: -quantity },
+        { accountId: market.issuerNoAccountId, amountShares: -quantity },
+      ],
+    });
+    shareTransactionId = shareResult.transactionId;
+  }
+
+  const trade = await client.query<{ id: string; created_at: Date }>(
+    `INSERT INTO trades
+       (market_id, kind, quantity, fee_bps, taker_order_id, maker_order_id,
+        principal_transaction_id, share_transaction_id, fee_transaction_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     RETURNING id, created_at`,
+    [
+      market.id,
+      kind,
+      quantity.toString(),
+      taker.fee_bps,
+      taker.id,
+      maker.id,
+      principalTransactionId,
+      shareTransactionId,
+      feeTransactionId,
+    ]
+  );
+  const tradeRow = trade.rows[0];
+  if (!tradeRow) {
+    throw new MarketInvariantError("Trade insert returned no row");
+  }
+
+  await client.query(
+    `INSERT INTO trade_legs
+       (trade_id, order_id, role, side, outcome, price_cents, quantity,
+        cash_cents, fee_cents)
+     VALUES ($1, $2, 'taker', $3, $4, $5, $6, $7, $8),
+            ($1, $9, 'maker', $10, $11, $12, $6, $13, 0)`,
+    [
+      tradeRow.id,
+      taker.id,
+      taker.side,
+      taker.outcome,
+      takerPrice,
+      quantity.toString(),
+      takerCash.toString(),
+      fee.toString(),
+      maker.id,
+      maker.side,
+      maker.outcome,
+      makerPrice,
+      makerCash.toString(),
+    ]
+  );
+
+  await updateOrderFill(client, taker, quantity, "taker");
+  await updateOrderFill(client, maker, quantity, "maker");
+
+  await recordOrderEvent(
+    client,
+    context,
+    market.id,
+    taker.id,
+    "filled",
+    maker.id,
+    quantity
+  );
+  await recordOrderEvent(
+    client,
+    context,
+    market.id,
+    maker.id,
+    "filled",
+    taker.id,
+    quantity
+  );
+
+  const legs = await client.query<{
+    order_id: string;
+    role: "maker" | "taker";
+    side: Side;
+    outcome: Outcome;
+    price_cents: number;
+    quantity: string;
+    cash_cents: string;
+    fee_cents: string;
+  }>(
+    `SELECT order_id, role, side, outcome, price_cents,
+            quantity::text AS quantity,
+            cash_cents::text AS cash_cents,
+            fee_cents::text AS fee_cents
+       FROM trade_legs
+      WHERE trade_id = $1
+      ORDER BY role`,
+    [tradeRow.id]
+  );
+
+  return {
+    id: tradeRow.id,
+    marketId: market.id,
+    kind,
+    quantity: quantity.toString(),
+    feeBps: taker.fee_bps,
+    takerOrderId: taker.id,
+    makerOrderId: maker.id,
+    legs: legs.rows.map((leg) => ({
+      orderId: leg.order_id,
+      role: leg.role,
+      side: leg.side,
+      outcome: leg.outcome,
+      priceCents: leg.price_cents,
+      quantity: leg.quantity,
+      cashCents: leg.cash_cents,
+      feeCents: leg.fee_cents,
+    })),
+    createdAt: tradeRow.created_at.toISOString(),
+  };
+}
+
+async function matchTaker(
+  client: PoolClient,
+  context: OperationContext,
+  market: MarketContext,
+  takerId: string,
+  selfTradeCancellations: string[]
+): Promise<TradeView[]> {
+  const trades: TradeView[] = [];
+  let taker = await getOrder(client, takerId);
+
+  while (BigInt(taker.remaining_quantity) > 0n) {
+    const transfer = await bestTransfer(client, market.id, taker);
+    const mint = await bestMint(client, market.id, taker);
+
+    let maker: OrderRow | null = null;
+    let kind: "transfer" | "mint" = "transfer";
+
+    if (transfer && mint) {
+      const transferPrice = transfer.price_cents;
+      const mintPrice = 100 - mint.price_cents;
+      if (mintPrice < transferPrice) {
+        maker = mint;
+        kind = "mint";
+      } else if (transferPrice < mintPrice) {
+        maker = transfer;
+        kind = "transfer";
+      } else if (BigInt(mint.sequence) < BigInt(transfer.sequence)) {
+        maker = mint;
+        kind = "mint";
+      } else {
+        maker = transfer;
+        kind = "transfer";
+      }
+    } else if (transfer) {
+      maker = transfer;
+      kind = "transfer";
+    } else if (mint) {
+      maker = mint;
+      kind = "mint";
+    } else {
+      break;
+    }
+
+    if (maker.user_id === taker.user_id) {
+      await cancelOrderRows(
+        client,
+        context,
+        market,
+        [maker],
+        "self_trade_cancelled",
+        taker.id
+      );
+      selfTradeCancellations.push(maker.id);
+      taker = await getOrder(client, takerId);
+      continue;
+    }
+
+    const quantity =
+      BigInt(taker.remaining_quantity) < BigInt(maker.remaining_quantity)
+        ? BigInt(taker.remaining_quantity)
+        : BigInt(maker.remaining_quantity);
+
+    const trade = await executeFill(
+      client,
+      context,
+      market,
+      taker,
+      maker,
+      kind,
+      quantity
+    );
+    trades.push(trade);
+    taker = await getOrder(client, takerId);
+  }
+
+  return trades;
+}
+
+export async function createMarket(
+  pool: Pool,
+  input: CreateMarketInput
+): Promise<MarketAccounts> {
+  if (typeof input.symbol !== "string" || input.symbol.length === 0) {
+    throw new ValidationError("symbol must be a non-empty string");
+  }
+  const feeBps = input.takerFeeBps === undefined ? 700 : assertFeeBps(input.takerFeeBps);
+  const status = input.status ?? "open";
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const market = await client.query<{ id: string }>(
+      `INSERT INTO markets (symbol, status, taker_fee_bps)
+       VALUES ($1, $2, $3)
+       RETURNING id`,
+      [input.symbol, status, feeBps]
+    );
+    const marketId = market.rows[0]?.id;
+    if (!marketId) {
+      throw new MarketInvariantError("Market insert returned no row");
+    }
+
+    const cash = await client.query<{ id: string; account_type: string }>(
+      `INSERT INTO accounts (account_type, market_id)
+       VALUES ('market_collateral', $1), ('market_fees', $1)
+       RETURNING id, account_type`,
+      [marketId]
+    );
+    const collateral = cash.rows.find((row) => row.account_type === "market_collateral");
+    const fees = cash.rows.find((row) => row.account_type === "market_fees");
+
+    const issuers = await client.query<{ id: string; outcome: Outcome }>(
+      `INSERT INTO share_accounts (account_type, market_id, outcome)
+       VALUES ('market_issuer', $1, 'YES'), ('market_issuer', $1, 'NO')
+       RETURNING id, outcome`,
+      [marketId]
+    );
+    const issuerYes = issuers.rows.find((row) => row.outcome === "YES");
+    const issuerNo = issuers.rows.find((row) => row.outcome === "NO");
+
+    if (!collateral || !fees || !issuerYes || !issuerNo) {
+      throw new MarketInvariantError("Market account creation returned incomplete rows");
+    }
+
+    await client.query("COMMIT");
+    return {
+      marketId,
+      collateralAccountId: collateral.id,
+      feeAccountId: fees.id,
+      issuerYesAccountId: issuerYes.id,
+      issuerNoAccountId: issuerNo.id,
+    };
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      // Keep the original failure.
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export async function placeOrder(
+  pool: Pool,
+  input: PlaceOrderInput
+): Promise<{ result: PlaceOrderResult; replayed: boolean }> {
+  const actorId = assertUuid(input.actorId, "actorId");
+  const marketId = assertUuid(input.marketId, "marketId");
+  assertIdempotencyKey(input.idempotencyKey);
+  const priceCents = assertPrice(input.priceCents);
+  const quantity = assertQuantity(input.quantity);
+  if (input.side !== "buy" && input.side !== "sell") {
+    throw new ValidationError("side must be buy or sell");
+  }
+  if (input.outcome !== "YES" && input.outcome !== "NO") {
+    throw new ValidationError("outcome must be YES or NO");
+  }
+
+  const operation = await runIdempotentOperation<PlaceOrderResult>(
+    pool,
+    {
+      actorId,
+      idempotencyKey: input.idempotencyKey,
+      operation: "order.place",
+      path: "/v1/orders",
+      payload: {
+        marketId,
+        side: input.side,
+        outcome: input.outcome,
+        priceCents: priceCents.toString(),
+        quantity: quantity.toString(),
+      },
+    },
+    async (context) => {
+      const market = await loadMarketForWrite(context.client, marketId);
+      if (market.status !== "open") {
+        throw new MarketNotOpenError(market.status);
+      }
+
+      const candidates = await crossingOrders(
+        context.client,
+        marketId,
+        input.side,
+        input.outcome,
+        priceCents
+      );
+      const participants = [
+        actorId,
+        ...candidates.map((candidate) => candidate.user_id),
+      ];
+      await lockOperationAccounts(context.client, marketId, participants);
+
+      const cashAccounts = await getUserCashAccounts(context.client, actorId);
+      const available = cashAccounts.get("available");
+      const reserved = cashAccounts.get("reserved");
+      if (!available || !reserved) {
+        throw new MarketInvariantError(`User ${actorId} has no cash accounts`);
+      }
+
+      const buffer = feeBufferCents(market.takerFeeBps);
+      let reservedCents = 0n;
+      let reservedShares = 0n;
+
+      if (input.side === "buy") {
+        reservedCents = quantity * BigInt(priceCents + buffer);
+        if (BigInt(available.balance_cents) < reservedCents) {
+          throw new InsufficientFundsError(available.id);
+        }
+      } else {
+        const position = await getShareAccount(
+          context.client,
+          marketId,
+          actorId,
+          input.outcome
+        );
+        const openSellReserved = await context.client.query<{ reserved: string }>(
+          `SELECT COALESCE(SUM(reserved_shares), 0)::text AS reserved
+             FROM orders
+            WHERE user_id = $1
+              AND market_id = $2
+              AND side = 'sell'
+              AND outcome = $3
+              AND status IN ('open', 'partially_filled')`,
+          [actorId, marketId, input.outcome]
+        );
+        const free =
+          BigInt(position.balance_shares) -
+          BigInt(openSellReserved.rows[0]?.reserved ?? "0");
+        if (free < quantity) {
+          throw new InsufficientSharesError(position.id);
+        }
+        reservedShares = quantity;
+      }
+
+      const order = await context.client.query<OrderRow>(
+        `INSERT INTO orders
+           (user_id, market_id, side, outcome, price_cents, quantity,
+            remaining_quantity, fee_bps, reserved_cents, reserved_shares,
+            status, placement_actor_id, placement_idempotency_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9, 'open', $1, $10)
+         RETURNING ${ORDER_COLUMNS}`,
+        [
+          actorId,
+          marketId,
+          input.side,
+          input.outcome,
+          priceCents,
+          quantity.toString(),
+          market.takerFeeBps,
+          reservedCents.toString(),
+          reservedShares.toString(),
+          input.idempotencyKey,
+        ]
+      );
+      const orderRow = order.rows[0];
+      if (!orderRow) {
+        throw new MarketInvariantError("Order insert returned no row");
+      }
+
+      if (input.side === "buy") {
+        await postCash(context.client, context, "order_reserve", [
+          { accountId: available.id, amountCents: -reservedCents },
+          { accountId: reserved.id, amountCents: reservedCents },
+        ]);
+      }
+
+      await recordOrderEvent(
+        context.client,
+        context,
+        marketId,
+        orderRow.id,
+        "placed",
+        null,
+        quantity
+      );
+
+      const selfTradeCancellations: string[] = [];
+      const trades = await matchTaker(
+        context.client,
+        context,
+        market,
+        orderRow.id,
+        selfTradeCancellations
+      );
+
+      const finalOrder = await getOrder(context.client, orderRow.id);
+      return {
+        status: 201,
+        body: {
+          order: orderView(finalOrder),
+          trades,
+          selfTradeCancellations,
+        },
+      };
+    }
+  );
+
+  return { result: operation.body, replayed: operation.replayed };
+}
+
+export async function cancelOrder(
+  pool: Pool,
+  input: CancelOrderInput
+): Promise<{ result: CancelOrderResult; replayed: boolean }> {
+  const actorId = assertUuid(input.actorId, "actorId");
+  const orderId = assertUuid(input.orderId, "orderId");
+  assertIdempotencyKey(input.idempotencyKey);
+
+  const operation = await runIdempotentOperation<CancelOrderResult>(
+    pool,
+    {
+      actorId,
+      idempotencyKey: input.idempotencyKey,
+      operation: "order.cancel",
+      path: "/v1/orders/:orderId/cancel",
+      payload: { orderId },
+    },
+    async (context) => {
+      const marketLookup = await context.client.query<{ market_id: string }>(
+        `SELECT market_id FROM orders WHERE id = $1`,
+        [orderId]
+      );
+      const marketId = marketLookup.rows[0]?.market_id;
+      if (!marketId) {
+        throw new OrderNotFoundError(orderId);
+      }
+
+      const market = await loadMarketForWrite(context.client, marketId);
+      await lockOperationAccounts(context.client, marketId, [actorId]);
+
+      const order = await getOrder(context.client, orderId);
+      if (order.user_id !== actorId) {
+        throw new ValidationError("Only the order owner may cancel this order");
+      }
+      if (order.status === "filled") {
+        throw new OrderNotCancellableError(order.status);
+      }
+      if (order.status === "cancelled") {
+        return {
+          status: 200,
+          body: { order: orderView(order), cancelled: false },
+        };
+      }
+      if (market.status !== "open" && market.status !== "closed") {
+        throw new OrderNotCancellableError(`market ${market.status}`);
+      }
+
+      await cancelOrderRows(
+        context.client,
+        context,
+        market,
+        [order],
+        "cancelled",
+        null
+      );
+
+      const finalOrder = await getOrder(context.client, orderId);
+      return {
+        status: 200,
+        body: { order: orderView(finalOrder), cancelled: true },
+      };
+    }
+  );
+
+  return { result: operation.body, replayed: operation.replayed };
+}
+
+export async function closeMarket(
+  pool: Pool,
+  input: CloseMarketInput
+): Promise<{ result: CloseMarketResult; replayed: boolean }> {
+  const actorId = assertUuid(input.actorId, "actorId");
+  const marketId = assertUuid(input.marketId, "marketId");
+  assertIdempotencyKey(input.idempotencyKey);
+
+  const operation = await runIdempotentOperation<CloseMarketResult>(
+    pool,
+    {
+      actorId,
+      idempotencyKey: input.idempotencyKey,
+      operation: "market.close",
+      path: "/v1/markets/:marketId/close",
+      payload: { marketId },
+    },
+    async (context) => {
+      const market = await loadMarketForWrite(context.client, marketId);
+      if (market.status === "closed") {
+        return {
+          status: 200,
+          body: { marketId, status: "closed", cancelledOrderIds: [] },
+        };
+      }
+      if (market.status === "resolved" || market.status === "voided") {
+        throw new MarketAlreadyResolvedError();
+      }
+
+      const orders = await openOrders(context.client, marketId);
+      const participants = [...new Set(orders.map((order) => order.user_id))];
+      await lockOperationAccounts(context.client, marketId, participants);
+      await cancelOrderRows(context.client, context, market, orders, "cancelled", null);
+
+      await context.client.query(
+        `UPDATE markets
+            SET status = 'closed'
+          WHERE id = $1`,
+        [marketId]
+      );
+
+      return {
+        status: 200,
+        body: {
+          marketId,
+          status: "closed",
+          cancelledOrderIds: orders.map((order) => order.id),
+        },
+      };
+    }
+  );
+
+  return { result: operation.body, replayed: operation.replayed };
+}
+
+async function positionsForMarket(
+  client: PoolClient,
+  marketId: string
+): Promise<PositionRow[]> {
+  const result = await client.query<PositionRow>(
+    `SELECT user_id, outcome, balance_shares::text AS balance_shares
+       FROM share_accounts
+      WHERE market_id = $1
+        AND account_type = 'user_position'
+        AND balance_shares > 0
+      ORDER BY user_id, outcome`,
+    [marketId]
+  );
+  return result.rows;
+}
+
+async function existingSettlement(
+  client: PoolClient,
+  marketId: string
+): Promise<SettlementRow | null> {
+  const result = await client.query<SettlementRow>(
+    `SELECT market_id, resolution, settlement_price_cents,
+            total_pairs::text AS total_pairs,
+            total_payout_cents::text AS total_payout_cents,
+            payout_transaction_id, burn_transaction_id, created_at
+       FROM settlements
+      WHERE market_id = $1`,
+    [marketId]
+  );
+  return result.rows[0] ?? null;
+}
+
+export async function resolveMarket(
+  pool: Pool,
+  input: ResolveMarketInput
+): Promise<{ result: ResolveMarketResult; replayed: boolean }> {
+  const actorId = assertUuid(input.actorId, "actorId");
+  const marketId = assertUuid(input.marketId, "marketId");
+  assertIdempotencyKey(input.idempotencyKey);
+  if (
+    input.resolution !== "YES" &&
+    input.resolution !== "NO" &&
+    input.resolution !== "VOID"
+  ) {
+    throw new ValidationError("resolution must be YES, NO, or VOID");
+  }
+
+  const settlementPrice =
+    input.resolution === "YES"
+      ? 100
+      : input.resolution === "NO"
+        ? 0
+        : input.voidPriceCents;
+
+  if (input.resolution === "VOID") {
+    if (
+      settlementPrice === undefined ||
+      !Number.isInteger(settlementPrice) ||
+      settlementPrice < 1 ||
+      settlementPrice > 99
+    ) {
+      throw new ValidationError("voidPriceCents must be an integer in 1..99 for VOID");
+    }
+  } else if (input.voidPriceCents !== undefined) {
+    throw new ValidationError("voidPriceCents is only valid for VOID");
+  }
+
+  const price = settlementPrice as number;
+
+  const operation = await runIdempotentOperation<ResolveMarketResult>(
+    pool,
+    {
+      actorId,
+      idempotencyKey: input.idempotencyKey,
+      operation: "market.resolve",
+      path: "/v1/markets/:marketId/resolve",
+      payload: {
+        marketId,
+        resolution: input.resolution,
+        settlementPriceCents: input.resolution === "VOID" ? price.toString() : null,
+      },
+    },
+    async (context) => {
+      const market = await loadMarketForWrite(context.client, marketId);
+      const existing = await existingSettlement(context.client, marketId);
+
+      if (market.status === "resolved" || market.status === "voided") {
+        if (!existing) {
+          throw new MarketInvariantError("Resolved market has no settlement row");
+        }
+        if (existing.resolution !== input.resolution) {
+          throw new MarketAlreadyResolvedError();
+        }
+        if (existing.settlement_price_cents !== price) {
+          throw new MarketAlreadyResolvedError();
+        }
+        return {
+          status: 200,
+          body: {
+            settlement: settlementView(existing),
+            cancelledOrderIds: [],
+          },
+        };
+      }
+
+      if (market.status !== "open" && market.status !== "closed") {
+        throw new MarketNotOpenError(market.status);
+      }
+
+      const orders = await openOrders(context.client, marketId);
+      const positions = await positionsForMarket(context.client, marketId);
+      const participants = [
+        ...new Set([
+          ...orders.map((order) => order.user_id),
+          ...positions.map((position) => position.user_id),
+        ]),
+      ];
+
+      await lockOperationAccounts(context.client, marketId, participants);
+      await cancelOrderRows(context.client, context, market, orders, "cancelled", null);
+
+      const currentPositions = await positionsForMarket(context.client, marketId);
+      const pairsYes = currentPositions
+        .filter((position) => position.outcome === "YES")
+        .reduce((sum, position) => sum + BigInt(position.balance_shares), 0n);
+      const pairsNo = currentPositions
+        .filter((position) => position.outcome === "NO")
+        .reduce((sum, position) => sum + BigInt(position.balance_shares), 0n);
+      if (pairsYes !== pairsNo) {
+        throw new MarketInvariantError(
+          `Market ${marketId} has ${pairsYes} YES shares but ${pairsNo} NO shares`
+        );
+      }
+
+      const payouts = new Map<string, bigint>();
+      for (const position of currentPositions) {
+        const shares = BigInt(position.balance_shares);
+        const payout =
+          position.outcome === "YES"
+            ? shares * BigInt(price)
+            : shares * BigInt(100 - price);
+        if (payout > 0n) {
+          payouts.set(position.user_id, (payouts.get(position.user_id) ?? 0n) + payout);
+        }
+      }
+
+      const totalPayout = [...payouts.values()].reduce((sum, value) => sum + value, 0n);
+
+      const collateral = await context.client.query<{ balance_cents: string }>(
+        `SELECT balance_cents FROM accounts WHERE id = $1`,
+        [market.collateralAccountId]
+      );
+      const collateralBalance = BigInt(collateral.rows[0]?.balance_cents ?? "0");
+      if (collateralBalance !== totalPayout) {
+        throw new MarketInvariantError(
+          `Market ${marketId} collateral ${collateralBalance} does not equal payout ${totalPayout}`
+        );
+      }
+
+      let payoutTransactionId: string | null = null;
+      if (totalPayout > 0n) {
+        const entries: Array<{ accountId: string; amountCents: bigint }> = [
+          { accountId: market.collateralAccountId, amountCents: -totalPayout },
+        ];
+        for (const [userId, payout] of payouts) {
+          const accounts = await getUserCashAccounts(context.client, userId);
+          const available = accounts.get("available");
+          if (!available) {
+            throw new MarketInvariantError(`User ${userId} has no available cash account`);
+          }
+          entries.push({ accountId: available.id, amountCents: payout });
+        }
+        const txType: LedgerTransactionType =
+          input.resolution === "VOID" ? "market_void_refund" : "market_settlement";
+        const payoutTx = await postCash(context.client, context, txType, entries);
+        payoutTransactionId = payoutTx.transactionId;
+      }
+
+      let burnTransactionId: string | null = null;
+      if (pairsYes > 0n) {
+        const entries: Array<{ accountId: string; amountShares: bigint }> = [];
+        for (const position of currentPositions) {
+          const shareAccount = await getShareAccount(
+            context.client,
+            marketId,
+            position.user_id,
+            position.outcome
+          );
+          entries.push({
+            accountId: shareAccount.id,
+            amountShares: -BigInt(position.balance_shares),
+          });
+        }
+        entries.push(
+          { accountId: market.issuerYesAccountId, amountShares: pairsYes },
+          { accountId: market.issuerNoAccountId, amountShares: pairsNo }
+        );
+        const burn = await postShareWithin(context.client, {
+          actorId: context.actorId,
+          idempotencyKey: context.idempotencyKey,
+          marketId,
+          txType: "burn",
+          entries,
+        });
+        burnTransactionId = burn.transactionId;
+      }
+
+      const settlement = await context.client.query<SettlementRow>(
+        `INSERT INTO settlements
+           (market_id, resolution, settlement_price_cents, actor_id,
+            idempotency_actor_id, idempotency_key, payout_transaction_id,
+            burn_transaction_id, total_pairs, total_payout_cents)
+         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)
+         RETURNING market_id, resolution, settlement_price_cents,
+                   total_pairs::text AS total_pairs,
+                   total_payout_cents::text AS total_payout_cents,
+                   payout_transaction_id, burn_transaction_id, created_at`,
+        [
+          marketId,
+          input.resolution,
+          price,
+          context.actorId,
+          context.idempotencyKey,
+          payoutTransactionId,
+          burnTransactionId,
+          pairsYes.toString(),
+          totalPayout.toString(),
+        ]
+      );
+      const settlementRow = settlement.rows[0];
+      if (!settlementRow) {
+        throw new MarketInvariantError("Settlement insert returned no row");
+      }
+
+      await context.client.query(
+        `UPDATE markets
+            SET status = $2,
+                resolution = $3,
+                resolved_at = now(),
+                resolved_by = $4
+          WHERE id = $1`,
+        [
+          marketId,
+          input.resolution === "VOID" ? "voided" : "resolved",
+          input.resolution,
+          context.actorId,
+        ]
+      );
+
+      return {
+        status: 201,
+        body: {
+          settlement: settlementView(settlementRow),
+          cancelledOrderIds: orders.map((order) => order.id),
+        },
+      };
+    }
+  );
+
+  return { result: operation.body, replayed: operation.replayed };
+}
+
+export interface OrderBookLevel {
+  priceCents: number;
+  quantity: string;
+}
+
+export interface OrderBook {
+  marketId: string;
+  bids: Record<Outcome, OrderBookLevel[]>;
+  asks: Record<Outcome, OrderBookLevel[]>;
+}
+
+export async function getOrderBook(pool: Pool, marketId: string): Promise<OrderBook> {
+  const id = assertUuid(marketId, "marketId");
+  const result = await pool.query<{
+    side: Side;
+    outcome: Outcome;
+    price_cents: number;
+    quantity: string;
+  }>(
+    `SELECT side, outcome, price_cents,
+            SUM(remaining_quantity)::text AS quantity
+       FROM orders
+      WHERE market_id = $1
+        AND status IN ('open', 'partially_filled')
+      GROUP BY side, outcome, price_cents
+      ORDER BY outcome, side, price_cents`,
+    [id]
+  );
+
+  const book: OrderBook = {
+    marketId: id,
+    bids: { YES: [], NO: [] },
+    asks: { YES: [], NO: [] },
+  };
+
+  for (const row of result.rows) {
+    const level = { priceCents: row.price_cents, quantity: row.quantity };
+    if (row.side === "buy") book.bids[row.outcome].push(level);
+    else book.asks[row.outcome].push(level);
+  }
+
+  for (const outcome of ["YES", "NO"] as const) {
+    book.bids[outcome].sort((a, b) => b.priceCents - a.priceCents);
+    book.asks[outcome].sort((a, b) => a.priceCents - b.priceCents);
+  }
+
+  return book;
+}
+
+export interface PositionView {
+  userId: string;
+  marketId: string;
+  outcome: Outcome;
+  shares: string;
+}
+
+export async function getPositions(
+  pool: Pool,
+  marketId: string,
+  userId?: string
+): Promise<PositionView[]> {
+  const id = assertUuid(marketId, "marketId");
+  const params: string[] = [id];
+  let userFilter = "";
+  if (userId !== undefined) {
+    params.push(assertUuid(userId, "userId"));
+    userFilter = " AND user_id = $2";
+  }
+
+  const result = await pool.query<{
+    user_id: string;
+    outcome: Outcome;
+    balance_shares: string;
+  }>(
+    `SELECT user_id, outcome, balance_shares::text AS balance_shares
+       FROM share_accounts
+      WHERE market_id = $1
+        AND account_type = 'user_position'
+        AND balance_shares > 0${userFilter}
+      ORDER BY user_id, outcome`,
+    params
+  );
+
+  return result.rows.map((row) => ({
+    userId: row.user_id,
+    marketId: id,
+    outcome: row.outcome,
+    shares: row.balance_shares,
+  }));
+}
+
+export async function getTrades(pool: Pool, marketId: string): Promise<TradeView[]> {
+  const id = assertUuid(marketId, "marketId");
+  const trades = await pool.query<{
+    id: string;
+    market_id: string;
+    kind: "transfer" | "mint";
+    quantity: string;
+    fee_bps: number;
+    taker_order_id: string;
+    maker_order_id: string;
+    created_at: Date;
+  }>(
+    `SELECT id, market_id, kind, quantity::text AS quantity, fee_bps,
+            taker_order_id, maker_order_id, created_at
+       FROM trades
+      WHERE market_id = $1
+      ORDER BY created_at, id`,
+    [id]
+  );
+
+  const result: TradeView[] = [];
+  for (const trade of trades.rows) {
+    const legs = await pool.query<{
+      order_id: string;
+      role: "maker" | "taker";
+      side: Side;
+      outcome: Outcome;
+      price_cents: number;
+      quantity: string;
+      cash_cents: string;
+      fee_cents: string;
+    }>(
+      `SELECT order_id, role, side, outcome, price_cents,
+              quantity::text AS quantity,
+              cash_cents::text AS cash_cents,
+              fee_cents::text AS fee_cents
+         FROM trade_legs
+        WHERE trade_id = $1
+        ORDER BY role`,
+      [trade.id]
+    );
+    result.push({
+      id: trade.id,
+      marketId: trade.market_id,
+      kind: trade.kind,
+      quantity: trade.quantity,
+      feeBps: trade.fee_bps,
+      takerOrderId: trade.taker_order_id,
+      makerOrderId: trade.maker_order_id,
+      legs: legs.rows.map((leg) => ({
+        orderId: leg.order_id,
+        role: leg.role,
+        side: leg.side,
+        outcome: leg.outcome,
+        priceCents: leg.price_cents,
+        quantity: leg.quantity,
+        cashCents: leg.cash_cents,
+        feeCents: leg.fee_cents,
+      })),
+      createdAt: trade.created_at.toISOString(),
+    });
+  }
+  return result;
+}

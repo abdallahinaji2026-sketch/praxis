@@ -1,0 +1,29 @@
+# Dependencies and build output
+node_modules/
+dist/
+build/
+coverage/
+*.tsbuildinfo
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Local reference documents (not source)
+*.pdf
+
+# Logs and test artifacts
+*.log
+.vitest/
+test-results/
+playwright-report/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,28 @@
+{
+  "name": "praxis",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "db:migrate": "tsx src/migrate.ts",
+    "db:reset": "tsx src/dev.ts",
+    "dev": "tsx src/server.ts",
+    "demo": "tsx scripts/demo.ts",
+    "demo:m2": "tsx scripts/demo-m2.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "fastify": "^5.12.8",
+    "pg": "^8.16.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/pg": "^8.15.6",
+    "fast-check": "^4.3.0",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.0"
+  }
+}
