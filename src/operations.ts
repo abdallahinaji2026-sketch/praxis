@@ -9,9 +9,14 @@ import {
   type AccountNotFoundError,
 } from "./ledger.js";
 import {
+  AdminRoleRequiredError,
+  ConflictOfInterestError,
   CrossedBookError,
+  DisputeError,
+  LifecycleTransitionError,
   MarketInvariantError,
   MarketNotOpenError,
+  MarketSpecError,
   OrderNotFoundError,
   ReservationError,
   RetryableTransactionError,
@@ -75,6 +80,12 @@ export function translateM2DatabaseError(error: unknown): Error {
     if (pgError.constraint === "transaction_idempotency_pkey") {
       return new MarketInvariantError("A transaction was already claimed by another idempotency key");
     }
+    if (pgError.constraint === "resolution_proposals_market_id_key") {
+      return new LifecycleTransitionError("A resolution was already proposed for this market");
+    }
+    if (pgError.constraint === "disputes_market_id_key") {
+      return new DisputeError("Only one dispute is allowed per market");
+    }
   }
 
   if (pgError.code === "23514") {
@@ -114,6 +125,56 @@ export function translateM2DatabaseError(error: unknown): Error {
         return new ShareInvariantError("Share transaction has no completed idempotency coverage");
       case "share_entries_nonzero":
         return new ValidationError("Share entry amounts must be non-zero");
+      case "market_transition_illegal":
+      case "proposal_transition_illegal":
+        return new LifecycleTransitionError("That market lifecycle transition is not allowed");
+      case "market_transition_role":
+      case "market_transition_actor_missing":
+        return new AdminRoleRequiredError("The acting user is not permitted for this lifecycle transition");
+      case "admin_role_required":
+        return new AdminRoleRequiredError();
+      case "admin_conflict_of_interest":
+        return new ConflictOfInterestError();
+      case "market_spec_missing":
+      case "market_spec_incomplete":
+      case "market_spec_timezone":
+      case "market_spec_close_time":
+      case "market_spec_times":
+      case "proposal_market_not_closed":
+      case "proposal_void_price_mismatch":
+      case "void_price_mismatch":
+      case "spec_text_nonempty":
+      case "spec_fallback_pair":
+      case "spec_cancellation_shape":
+      case "spec_window_positive":
+      case "spec_decision_deadline_positive":
+      case "spec_times_ordered":
+        return new MarketSpecError(pgError.detail ?? "The market spec is missing or invalid");
+      case "proposal_missing":
+      case "proposal_not_finalized":
+      case "proposal_dispute_open":
+        return new LifecycleTransitionError("The resolution proposal is not in a finalizable state");
+      case "dispute_missing":
+      case "dispute_market_not_proposed":
+      case "dispute_window_closed":
+      case "dispute_self":
+      case "dispute_self_decision":
+      case "dispute_opener_ineligible":
+      case "dispute_not_open":
+      case "dispute_decision_late":
+      case "dispute_decision_shape":
+        return new DisputeError(pgError.detail ?? "The dispute cannot be opened or decided");
+      case "market_void_missing":
+      case "settlement_void_price_mismatch":
+      case "void_actor_invalid":
+        return new LifecycleTransitionError("The market void record is missing or inconsistent");
+      case "public_log_actor_shape":
+        return new MarketInvariantError("The public log actor does not match its redaction rules");
+      case "m3_append_only":
+      case "market_spec_immutable":
+      case "proposal_immutable":
+      case "dispute_immutable":
+        return new MarketInvariantError("Market lifecycle data cannot be changed after the fact");
       default:
         break;
     }

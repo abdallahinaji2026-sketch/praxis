@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { cancelOrder, createMarket, placeOrder, resolveMarket } from "../src/market.js";
+import { cancelOrder, createMarket, placeOrder } from "../src/market.js";
+import { closeProposeFinalize } from "./m3-helpers.js";
 import {
-  SYSTEM_USER_ID,
   appDatabaseUrl,
   ownerDatabaseUrl,
   resetAndMigrate,
@@ -215,12 +215,21 @@ function expectSameState(model: ReferenceMarket, db: DbMarketSnapshot): void {
   expect(db).toEqual(normalizeModel(model));
 }
 
+const fuzzRuns = Number(process.env.FUZZ_RUNS ?? "50");
+const fuzzSeed =
+  process.env.FUZZ_SEED === undefined ? undefined : Number(process.env.FUZZ_SEED);
+
+if (!Number.isInteger(fuzzRuns) || fuzzRuns <= 0) {
+  throw new Error("FUZZ_RUNS must be a positive integer");
+}
+
 describe("M2 fuzz against an independent reference model", () => {
   it(
     "agrees on orders, fills, fees, reservations, self-trades, and settlement",
     async () => {
-      await fc.assert(
-        fc.asyncProperty(
+      try {
+        await fc.assert(
+          fc.asyncProperty(
           fc.array(actionArbitrary, { minLength: 6, maxLength: 18 }),
           fc.boolean(),
           fc.constantFrom("YES" as const, "NO" as const, "VOID" as const),
@@ -236,6 +245,10 @@ describe("M2 fuzz against an independent reference model", () => {
               await createMarket(appPool, {
                 symbol: `FUZZ_${randomUUID().replace(/-/g, "")}`,
                 takerFeeBps: 700,
+                spec: {
+                  cancellationRule: "void_at_price",
+                  cancellationVoidPriceCents: voidPrice,
+                },
               })
             ).marketId;
 
@@ -350,12 +363,8 @@ describe("M2 fuzz against an independent reference model", () => {
 
             if (shouldResolve) {
               model.resolve(resolution, voidPrice);
-              await resolveMarket(appPool, {
-                actorId: SYSTEM_USER_ID,
-                idempotencyKey: randomUUID(),
-                marketId,
-                resolution,
-                voidPriceCents: resolution === "VOID" ? voidPrice : undefined,
+              await closeProposeFinalize(appPool, marketId, {
+                outcome: resolution,
               });
             }
 
@@ -369,8 +378,16 @@ describe("M2 fuzz against an independent reference model", () => {
             );
           }
         ),
-        { numRuns: 20, verbose: true }
+        { numRuns: fuzzRuns, seed: fuzzSeed, verbose: false }
       );
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const match = /seed:\s*(-?\d+)/.exec(message);
+        const seed =
+          match?.[1] ?? (fuzzSeed === undefined ? "unknown" : String(fuzzSeed));
+        console.error(`[fuzz] failing seed: ${seed}`);
+        throw error;
+      }
     },
     300_000
   );

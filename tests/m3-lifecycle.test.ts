@@ -1,0 +1,851 @@
+import { randomUUID } from "node:crypto";
+import { Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  closeMarket,
+  placeOrder,
+  type MarketSpecInput,
+} from "../src/market.js";
+import {
+  alertIfTickIsStale,
+  createDraftMarket,
+  createOpenMarket,
+  decideDispute,
+  emergencyVoid,
+  finalizeResolution,
+  getMarketLifecycle,
+  getPublicLog,
+  openDispute,
+  openMarket,
+  proposeResolution,
+  tick,
+  updateMarketSpec,
+  verifyPublicLog,
+} from "../src/lifecycle.js";
+import { reconcile } from "../src/reconcile.js";
+import { buildServer } from "../src/server.js";
+import {
+  SYSTEM_USER_ID,
+  appDatabaseUrl,
+  ownerDatabaseUrl,
+  resetAndMigrate,
+  type TestUser,
+} from "./helpers.js";
+import { createFundedUsers } from "./m2-helpers.js";
+import {
+  DISPUTE_REVIEWER_BOT_ID,
+  MARKET_CREATOR_BOT_ID,
+  RESOLVER_BOT_ID,
+  afterDisputeWindow,
+  grantRole,
+} from "./m3-helpers.js";
+
+let ownerPool: Pool;
+let appPool: Pool;
+
+beforeAll(async () => {
+  await resetAndMigrate();
+  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 30 });
+  appPool = new Pool({ connectionString: appDatabaseUrl, max: 30 });
+});
+
+afterAll(async () => {
+  await ownerPool.end();
+  await appPool.end();
+});
+
+function key(): string {
+  return randomUUID();
+}
+
+function symbol(): string {
+  return `M3_${randomUUID().replace(/-/g, "")}`;
+}
+
+function fullSpec(overrides: Partial<MarketSpecInput> = {}): MarketSpecInput {
+  const now = Date.now();
+  return {
+    question: "Will the test event occur?",
+    primarySourceName: "Test primary source",
+    primarySourceUrl: "https://example.com/primary",
+    fallbackSourceName: "Test fallback source",
+    fallbackSourceUrl: "https://example.com/fallback",
+    resolutionTimezone: "UTC",
+    closeTime: new Date(now + 3_600_000).toISOString(),
+    tieBreakRule: "Earliest matching trade",
+    postponementRule: "The market stays open until the event is resolved",
+    cancellationRule: "void_at_price",
+    cancellationVoidPriceCents: 50,
+    lastTradeFallbackPriceCents: 50,
+    maxResolutionTime: new Date(now + 7_200_000).toISOString(),
+    disputeWindowMinutes: 1,
+    disputeDecisionDeadlineMinutes: 4320,
+    ...overrides,
+  };
+}
+
+async function fund(count: number): Promise<TestUser[]> {
+  return createFundedUsers(ownerPool, appPool, count, 10_000n);
+}
+
+async function makeOpen(overrides: Partial<MarketSpecInput> = {}): Promise<string> {
+  const market = await createOpenMarket(appPool, {
+    symbol: symbol(),
+    spec: fullSpec(overrides),
+  });
+  return market.marketId;
+}
+
+async function tradePair(
+  marketId: string,
+  yesUser: TestUser,
+  noUser: TestUser,
+  quantity = 10n
+): Promise<void> {
+  await placeOrder(appPool, {
+    actorId: yesUser.userId,
+    idempotencyKey: key(),
+    marketId,
+    side: "buy",
+    outcome: "YES",
+    priceCents: 50,
+    quantity,
+  });
+  await placeOrder(appPool, {
+    actorId: noUser.userId,
+    idempotencyKey: key(),
+    marketId,
+    side: "buy",
+    outcome: "NO",
+    priceCents: 50,
+    quantity,
+  });
+}
+
+async function closeAndPropose(
+  marketId: string,
+  outcome: "YES" | "NO" | "VOID"
+): Promise<string> {
+  await closeMarket(appPool, {
+    actorId: SYSTEM_USER_ID,
+    idempotencyKey: key(),
+    marketId,
+  });
+  const proposal = await proposeResolution(appPool, {
+    actorId: RESOLVER_BOT_ID,
+    idempotencyKey: key(),
+    marketId,
+    outcome,
+    evidenceUrl: "https://example.com/evidence",
+    notes: `Proposed ${outcome}`,
+  });
+  return proposal.result.proposal.id;
+}
+
+async function marketInStatus(
+  status: "draft" | "open" | "closed" | "proposed" | "resolved" | "voided"
+): Promise<string> {
+  switch (status) {
+    case "draft":
+      return (
+        await createDraftMarket(appPool, { symbol: symbol(), spec: fullSpec() })
+      ).marketId;
+    case "open":
+      return makeOpen();
+    case "closed": {
+      const marketId = await makeOpen();
+      await closeMarket(appPool, {
+        actorId: SYSTEM_USER_ID,
+        idempotencyKey: key(),
+        marketId,
+      });
+      return marketId;
+    }
+    case "proposed": {
+      const marketId = await makeOpen();
+      await closeAndPropose(marketId, "YES");
+      return marketId;
+    }
+    case "resolved": {
+      const marketId = await makeOpen();
+      await closeAndPropose(marketId, "YES");
+      await finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        effectiveNow: afterDisputeWindow(),
+      });
+      return marketId;
+    }
+    case "voided": {
+      const marketId = await makeOpen();
+      await emergencyVoid(appPool, {
+        actorId: DISPUTE_REVIEWER_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        reason: "Emergency void for transition matrix",
+      });
+      return marketId;
+    }
+  }
+}
+
+describe("M3 market spec", () => {
+  it("refuses to open an incomplete spec and freezes the spec after open", async () => {
+    const draft = await createDraftMarket(appPool, { symbol: symbol() });
+
+    await expect(
+      openMarket(appPool, {
+        actorId: MARKET_CREATOR_BOT_ID,
+        marketId: draft.marketId,
+      })
+    ).rejects.toMatchObject({ code: "market_spec_error" });
+
+    await updateMarketSpec(appPool, {
+      actorId: MARKET_CREATOR_BOT_ID,
+      marketId: draft.marketId,
+      spec: fullSpec(),
+    });
+    await openMarket(appPool, {
+      actorId: MARKET_CREATOR_BOT_ID,
+      marketId: draft.marketId,
+    });
+
+    await expect(
+      updateMarketSpec(appPool, {
+        actorId: MARKET_CREATOR_BOT_ID,
+        marketId: draft.marketId,
+        spec: fullSpec({ question: "A different question" }),
+      })
+    ).rejects.toMatchObject({ code: "market_spec_error" });
+
+    // The database trigger, not just the service, enforces immutability.
+    await expect(
+      ownerPool.query(
+        `UPDATE market_specs SET question = 'tampered' WHERE market_id = $1`,
+        [draft.marketId]
+      )
+    ).rejects.toMatchObject({ constraint: "market_spec_immutable" });
+
+    const lifecycle = await getMarketLifecycle(appPool, draft.marketId);
+    expect(lifecycle.status).toBe("open");
+    expect(lifecycle.spec?.question).toBe("Will the test event occur?");
+    expect(lifecycle.spec?.disputeDecisionDeadlineMinutes).toBe(4320);
+  });
+
+  it("enforces every illegal transition while the legal matrix stays fixed", async () => {
+    const statuses = [
+      "draft",
+      "open",
+      "closed",
+      "proposed",
+      "resolved",
+      "voided",
+    ] as const;
+    const legal = new Set([
+      "draft->open",
+      "open->closed",
+      "open->voided",
+      "closed->proposed",
+      "closed->voided",
+      "proposed->resolved",
+      "proposed->voided",
+    ]);
+
+    const rows = await ownerPool.query<{
+      from_status: string;
+      to_status: string;
+    }>(
+      `SELECT from_status::text AS from_status, to_status::text AS to_status
+         FROM market_status_transitions`
+    );
+    expect(
+      new Set(rows.rows.map((row) => `${row.from_status}->${row.to_status}`))
+    ).toEqual(legal);
+
+    const ids = new Map<string, string>();
+    for (const status of statuses) {
+      ids.set(status, await marketInStatus(status));
+    }
+
+    for (const from of statuses) {
+      for (const to of statuses) {
+        if (from === to || legal.has(`${from}->${to}`)) {
+          continue;
+        }
+        await expect(
+          ownerPool.query(
+            `UPDATE markets SET status = $2::market_status WHERE id = $1`,
+            [ids.get(from), to]
+          )
+        ).rejects.toMatchObject({ constraint: "market_transition_illegal" });
+      }
+    }
+  });
+});
+
+describe("M3 resolution lifecycle", () => {
+  it("resolves without a dispute and produces a verifiable public log", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+
+    await closeAndPropose(marketId, "YES");
+    const finalized = await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId,
+      effectiveNow: afterDisputeWindow(),
+    });
+
+    expect(finalized.result.status).toBe("resolved");
+    expect(finalized.result.resolution).toBe("YES");
+    expect(finalized.result.settlement.totalPairs).toBe("10");
+    expect(finalized.result.settlement.totalPayoutCents).toBe("1000");
+
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    expect(lifecycle.status).toBe("resolved");
+    expect(lifecycle.proposal?.status).toBe("finalized");
+    expect(lifecycle.dispute).toBeNull();
+
+    const log = await getPublicLog(appPool, marketId);
+    expect(log.map((entry) => entry.event_type)).toEqual([
+      "market_opened",
+      "market_closed",
+      "resolution_proposed",
+      "market_resolved",
+      "settlement_completed",
+    ]);
+    expect(log[0]?.actor_role).toBe("market_creator");
+    expect(log[1]?.actor_role).toBe("system");
+    expect(log[2]?.actor_role).toBe("resolver");
+
+    const verified = await verifyPublicLog(appPool, marketId);
+    expect(verified).toEqual({
+      ok: true,
+      entriesChecked: 5,
+      firstBrokenSequence: null,
+      reason: null,
+    });
+  });
+
+  it("lets an upheld dispute override the proposal and a rejected dispute keep it", async () => {
+    const [yesUser, noUser] = await fund(2);
+
+    const upheldMarket = await makeOpen();
+    await tradePair(upheldMarket, yesUser!, noUser!);
+    await closeAndPropose(upheldMarket, "NO");
+    await openDispute(appPool, {
+      actorId: yesUser!.userId,
+      idempotencyKey: key(),
+      marketId: upheldMarket,
+      reason: "The primary source was misread",
+    });
+
+    await expect(
+      finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId: upheldMarket,
+        effectiveNow: afterDisputeWindow(),
+      })
+    ).rejects.toMatchObject({ code: "dispute_error" });
+
+    await decideDispute(appPool, {
+      actorId: DISPUTE_REVIEWER_BOT_ID,
+      idempotencyKey: key(),
+      marketId: upheldMarket,
+      decision: "upheld",
+      outcome: "YES",
+      reasoning: "The rule says the higher value wins",
+    });
+    const upheld = await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId: upheldMarket,
+      effectiveNow: afterDisputeWindow(),
+    });
+    expect(upheld.result.resolution).toBe("YES");
+    expect(upheld.result.settlement.settlementPriceCents).toBe(100);
+
+    const [yes2, no2] = await fund(2);
+    const rejectedMarket = await makeOpen();
+    await tradePair(rejectedMarket, yes2!, no2!);
+    await closeAndPropose(rejectedMarket, "NO");
+    await openDispute(appPool, {
+      actorId: yes2!.userId,
+      idempotencyKey: key(),
+      marketId: rejectedMarket,
+      reason: "A weak objection",
+    });
+    await decideDispute(appPool, {
+      actorId: DISPUTE_REVIEWER_BOT_ID,
+      idempotencyKey: key(),
+      marketId: rejectedMarket,
+      decision: "rejected",
+      reasoning: "The proposal follows the stated source",
+    });
+    const rejected = await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId: rejectedMarket,
+      effectiveNow: afterDisputeWindow(),
+    });
+    expect(rejected.result.resolution).toBe("NO");
+
+    const upheldLog = await getPublicLog(appPool, upheldMarket);
+    expect(upheldLog.map((entry) => entry.event_type)).toContain(
+      "dispute_upheld"
+    );
+    const rejectedLog = await getPublicLog(appPool, rejectedMarket);
+    expect(rejectedLog.map((entry) => entry.event_type)).toContain(
+      "dispute_rejected"
+    );
+  });
+
+  it("refuses a second dispute on the same market", async () => {
+    const [yesUser, noUser, other] = await fund(3);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    await openDispute(appPool, {
+      actorId: yesUser!.userId,
+      idempotencyKey: key(),
+      marketId,
+      reason: "First dispute",
+    });
+
+    await expect(
+      openDispute(appPool, {
+        actorId: other!.userId,
+        idempotencyKey: key(),
+        marketId,
+        reason: "Second dispute",
+      })
+    ).rejects.toMatchObject({ code: "dispute_error" });
+  });
+});
+
+describe("M3 tick", () => {
+  it("closes at close_time and escalates an unanswered market to a timeout void", async () => {
+    const marketId = await makeOpen({
+      closeTime: new Date(Date.now() + 5_000).toISOString(),
+      maxResolutionTime: new Date(Date.now() + 10_000).toISOString(),
+      cancellationRule: "void_at_price",
+      cancellationVoidPriceCents: 40,
+    });
+
+    const closed = await tick(appPool, {
+      now: new Date(Date.now() + 6_000),
+    });
+    expect(
+      closed.actions.some(
+        (action) =>
+          action.marketId === marketId &&
+          action.phase === "close" &&
+          action.changed
+      )
+    ).toBe(true);
+
+    const timedOut = await tick(appPool, {
+      now: new Date(Date.now() + 11_000),
+    });
+    expect(
+      timedOut.actions.some(
+        (action) =>
+          action.marketId === marketId &&
+          action.phase === "timeout" &&
+          action.changed
+      )
+    ).toBe(true);
+
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    expect(lifecycle.status).toBe("voided");
+    expect(lifecycle.voidRecord?.source).toBe("timeout");
+    expect(lifecycle.voidRecord?.voidPriceCents).toBe(40);
+
+    const log = await getPublicLog(appPool, marketId);
+    expect(log.map((entry) => entry.event_type)).toEqual([
+      "market_opened",
+      "market_closed",
+      "market_voided",
+      "settlement_completed",
+    ]);
+    expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+  });
+
+  it("auto-rejects a dispute past its decision deadline and finalizes the proposal", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen({ disputeDecisionDeadlineMinutes: 60 });
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    await openDispute(appPool, {
+      actorId: yesUser!.userId,
+      idempotencyKey: key(),
+      marketId,
+      reason: "Reviewer should decide this",
+    });
+
+    const result = await tick(appPool, {
+      now: new Date(Date.now() + 2 * 60 * 60 * 1000),
+    });
+    expect(
+      result.actions.some(
+        (action) =>
+          action.marketId === marketId &&
+          action.phase === "dispute_deadline" &&
+          action.changed
+      )
+    ).toBe(true);
+
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    expect(lifecycle.status).toBe("resolved");
+    expect(lifecycle.dispute?.status).toBe("auto_rejected");
+    expect(lifecycle.proposal?.status).toBe("finalized");
+
+    const log = await getPublicLog(appPool, marketId);
+    expect(log.map((entry) => entry.event_type)).toContain(
+      "dispute_auto_rejected"
+    );
+    expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+  });
+
+  it("alerts when an overdue market is left unprocessed for more than five minutes", async () => {
+    const marketId = await makeOpen({
+      closeTime: new Date(Date.now() + 5_000).toISOString(),
+    });
+
+    const late = new Date(Date.now() + 10 * 60 * 1000);
+    expect(await alertIfTickIsStale(appPool, late)).toBe(1);
+    expect(await alertIfTickIsStale(appPool, late)).toBe(0);
+
+    const alerts = await ownerPool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count
+         FROM ops_alerts
+        WHERE alert_type = 'tick_stale' AND market_id = $1`,
+      [marketId]
+    );
+    expect(alerts.rows[0]?.count).toBe(1);
+  });
+});
+
+describe("M3 public log integrity", () => {
+  it("detects a tampered hash chain and refuses app writes", async () => {
+    const marketId = await makeOpen();
+    await closeAndPropose(marketId, "YES");
+    await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId,
+      effectiveNow: afterDisputeWindow(),
+    });
+
+    expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+
+    await expect(
+      appPool.query(
+        `UPDATE public_log_entries SET payload = '{"tampered":true}'::jsonb
+          WHERE market_id = $1 AND sequence = 2`,
+        [marketId]
+      )
+    ).rejects.toBeTruthy();
+
+    const client = await ownerPool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query("ALTER TABLE public_log_entries DISABLE TRIGGER USER");
+      await client.query(
+        `UPDATE public_log_entries
+            SET payload = payload || '{"tampered":true}'::jsonb
+          WHERE market_id = $1 AND sequence = 2`,
+        [marketId]
+      );
+      await client.query("ALTER TABLE public_log_entries ENABLE TRIGGER USER");
+
+      const broken = await client.query<{
+        ok: boolean;
+        reason: string | null;
+      }>("SELECT * FROM verify_public_log($1)", [marketId]);
+      expect(broken.rows[0]?.ok).toBe(false);
+      expect(broken.rows[0]?.reason).toMatch(/hash mismatch|previous hash/);
+      await client.query("ROLLBACK");
+    } finally {
+      client.release();
+    }
+
+    expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+  });
+
+  it("hides participant identities while keeping admin actors public", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    await openDispute(appPool, {
+      actorId: yesUser!.userId,
+      idempotencyKey: key(),
+      marketId,
+      reason: "A public reason",
+    });
+
+    const log = await getPublicLog(appPool, marketId);
+    const disputeEntry = log.find((entry) => entry.event_type === "dispute_opened");
+    expect(disputeEntry).toBeDefined();
+    expect(disputeEntry?.actor_kind).toBe("participant");
+    expect(disputeEntry?.actor_id).toBeNull();
+    expect(disputeEntry?.actor_role).toBeNull();
+    expect(JSON.stringify(log)).not.toContain(yesUser!.userId);
+
+    const proposeEntry = log.find(
+      (entry) => entry.event_type === "resolution_proposed"
+    );
+    expect(proposeEntry?.actor_id).toBe(RESOLVER_BOT_ID);
+    expect(proposeEntry?.actor_role).toBe("resolver");
+    expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+  });
+});
+
+describe("M3 role separation and conflicts", () => {
+  it("rejects non-admin proposers, creators, and self-conflicted resolvers", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeMarket(appPool, {
+      actorId: SYSTEM_USER_ID,
+      idempotencyKey: key(),
+      marketId,
+    });
+
+    const proposal = {
+      outcome: "YES" as const,
+      evidenceUrl: "https://example.com/evidence",
+      notes: "Role check",
+    };
+    await expect(
+      proposeResolution(appPool, {
+        actorId: yesUser!.userId,
+        idempotencyKey: key(),
+        marketId,
+        ...proposal,
+      })
+    ).rejects.toMatchObject({ code: "admin_role_required" });
+    await expect(
+      proposeResolution(appPool, {
+        actorId: MARKET_CREATOR_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        ...proposal,
+      })
+    ).rejects.toMatchObject({ code: "admin_role_required" });
+
+    const [conflicted] = await fund(1);
+    const [counterparty] = await fund(1);
+    const conflictedMarket = await makeOpen();
+    await tradePair(conflictedMarket, conflicted!, counterparty!);
+    await grantRole(ownerPool, conflicted!.userId, "resolver");
+    await closeMarket(appPool, {
+      actorId: SYSTEM_USER_ID,
+      idempotencyKey: key(),
+      marketId: conflictedMarket,
+    });
+    await expect(
+      proposeResolution(appPool, {
+        actorId: conflicted!.userId,
+        idempotencyKey: key(),
+        marketId: conflictedMarket,
+        ...proposal,
+      })
+    ).rejects.toMatchObject({ code: "conflict_of_interest" });
+
+    const creatorProposal = await proposeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId,
+      ...proposal,
+    });
+    expect(creatorProposal.result.marketStatus).toBe("proposed");
+    await expect(
+      finalizeResolution(appPool, {
+        actorId: MARKET_CREATOR_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        effectiveNow: afterDisputeWindow(),
+      })
+    ).rejects.toMatchObject({ code: "admin_role_required" });
+  });
+
+  it("rejects a disputed reviewer who holds a position", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    await openDispute(appPool, {
+      actorId: noUser!.userId,
+      idempotencyKey: key(),
+      marketId,
+      reason: "Contest",
+    });
+
+    await grantRole(ownerPool, yesUser!.userId, "dispute_reviewer");
+    await expect(
+      decideDispute(appPool, {
+        actorId: yesUser!.userId,
+        idempotencyKey: key(),
+        marketId,
+        decision: "rejected",
+        reasoning: "I hold a position but will be fair",
+      })
+    ).rejects.toMatchObject({ code: "conflict_of_interest" });
+  });
+});
+
+describe("M3 concurrency and audit", () => {
+  it("settles exactly once when two finalize requests race", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+
+    const results = await Promise.allSettled([
+      finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        effectiveNow: afterDisputeWindow(),
+      }),
+      finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        effectiveNow: afterDisputeWindow(),
+      }),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual([
+      "fulfilled",
+      "fulfilled",
+    ]);
+    const settlements = await appPool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count FROM settlements WHERE market_id = $1`,
+      [marketId]
+    );
+    expect(settlements.rows[0]?.count).toBe(1);
+
+    const log = await getPublicLog(appPool, marketId);
+    expect(
+      log.filter((entry) => entry.event_type === "settlement_completed")
+    ).toHaveLength(1);
+    expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+  });
+
+  it("settles two markets concurrently without interference", async () => {
+    const [a, b, c, d] = await fund(4);
+    const first = await makeOpen();
+    const second = await makeOpen();
+    await tradePair(first, a!, b!);
+    await tradePair(second, c!, d!);
+    await closeAndPropose(first, "YES");
+    await closeAndPropose(second, "NO");
+
+    const results = await Promise.all([
+      finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId: first,
+        effectiveNow: afterDisputeWindow(),
+      }),
+      finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId: second,
+        effectiveNow: afterDisputeWindow(),
+      }),
+    ]);
+    expect(results.map((result) => result.result.resolution)).toEqual([
+      "YES",
+      "NO",
+    ]);
+    expect((await reconcile(appPool)).ok).toBe(true);
+  });
+
+  it("writes an append-only audit record with before and after state", async () => {
+    const draft = await createDraftMarket(appPool, { symbol: symbol() });
+    await updateMarketSpec(appPool, {
+      actorId: MARKET_CREATOR_BOT_ID,
+      marketId: draft.marketId,
+      spec: fullSpec(),
+    });
+    await updateMarketSpec(appPool, {
+      actorId: MARKET_CREATOR_BOT_ID,
+      marketId: draft.marketId,
+      spec: fullSpec({ question: "An edited question" }),
+    });
+
+    const audit = await ownerPool.query<{
+      id: string;
+      actor_id: string;
+      actor_role: string;
+      action: string;
+      before_state: Record<string, unknown> | null;
+      after_state: Record<string, unknown> | null;
+    }>(
+      `SELECT id, actor_id, actor_role, action, before_state, after_state
+         FROM admin_audit_log
+        WHERE market_id = $1
+        ORDER BY id`,
+      [draft.marketId]
+    );
+    const specRows = audit.rows.filter(
+      (row) => row.action === "market.spec.update"
+    );
+    expect(specRows).toHaveLength(2);
+    expect(specRows[0]?.actor_id).toBe(MARKET_CREATOR_BOT_ID);
+    expect(specRows[0]?.actor_role).toBe("market_creator");
+    expect(specRows[1]?.before_state?.question).toBe("Will the test event occur?");
+    expect(specRows[1]?.after_state?.question).toBe("An edited question");
+
+    await expect(
+      ownerPool.query(
+        `UPDATE admin_audit_log SET action = 'market.create' WHERE market_id = $1`,
+        [draft.marketId]
+      )
+    ).rejects.toMatchObject({ constraint: "m3_append_only" });
+  });
+});
+
+describe("M3 HTTP surface", () => {
+  it("ignores a public now field and uses the database clock", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+
+    const server = buildServer({ pool: appPool });
+    try {
+      const response = await server.inject({
+        method: "POST",
+        url: `/v1/markets/${marketId}/finalize`,
+        headers: { "idempotency-key": key() },
+        payload: {
+          actorId: RESOLVER_BOT_ID,
+          now: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        },
+      });
+      expect(response.statusCode).toBe(409);
+      expect(JSON.parse(response.body).error).toBe("dispute_error");
+
+      const logResponse = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/log`,
+      });
+      expect(logResponse.statusCode).toBe(200);
+      const verifyResponse = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/log/verify`,
+      });
+      expect(JSON.parse(verifyResponse.body).ok).toBe(true);
+    } finally {
+      await server.close();
+    }
+  });
+});

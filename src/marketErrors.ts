@@ -59,3 +59,39 @@ export class RetryableTransactionError extends LedgerError {
     super("The transaction conflicted with another operation; retry", "transaction_retry", 409);
   }
 }
+
+export class MarketSpecError extends LedgerError {
+  constructor(message: string) {
+    super(message, "market_spec_error", 422);
+  }
+}
+
+export class AdminRoleRequiredError extends LedgerError {
+  constructor(message = "The actor does not hold the required admin role") {
+    super(message, "admin_role_required", 403);
+  }
+}
+
+export class LifecycleTransitionError extends LedgerError {
+  constructor(message: string) {
+    super(message, "invalid_transition", 409);
+  }
+}
+
+export class DisputeError extends LedgerError {
+  constructor(message: string) {
+    super(message, "dispute_error", 409);
+  }
+}
+
+export class ConflictOfInterestError extends LedgerError {
+  constructor(message = "An admin with a position or trade in this market cannot act on it") {
+    super(message, "conflict_of_interest", 409);
+  }
+}
+
+export class PublicLogIntegrityError extends LedgerError {
+  constructor(message: string) {
+    super(message, "public_log_integrity", 500);
+  }
+}

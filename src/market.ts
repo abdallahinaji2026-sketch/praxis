@@ -17,8 +17,18 @@ import {
   OrderNotCancellableError,
   OrderNotFoundError,
 } from "./marketErrors.js";
-import { runIdempotentOperation, type OperationContext } from "./operations.js";
+import { runIdempotentOperation, translateM2DatabaseError, type OperationContext } from "./operations.js";
 import { InsufficientSharesError, postShareWithin } from "./shareLedger.js";
+import {
+  MARKET_CREATOR_BOT_ID,
+  SYSTEM_USER_ID,
+  appendPublicLog,
+  adminActor,
+  getAdminRole,
+  setAdminContext,
+  systemActor,
+  type AdminRole,
+} from "./m3Context.js";
 
 export type MarketStatus =
   | "draft"
@@ -40,10 +50,30 @@ export interface MarketAccounts {
   issuerNoAccountId: string;
 }
 
+export interface MarketSpecInput {
+  question: string;
+  primarySourceName: string;
+  primarySourceUrl: string;
+  fallbackSourceName: string;
+  fallbackSourceUrl: string;
+  resolutionTimezone: string;
+  closeTime: Date | string;
+  tieBreakRule: string;
+  postponementRule: string;
+  cancellationRule: "void_at_price" | "last_trade_before_close";
+  cancellationVoidPriceCents?: number;
+  lastTradeFallbackPriceCents?: number;
+  maxResolutionTime: Date | string;
+  disputeWindowMinutes: number;
+  disputeDecisionDeadlineMinutes?: number;
+}
+
 export interface CreateMarketInput {
   symbol: string;
   takerFeeBps?: number;
   status?: MarketStatus;
+  actorId?: string;
+  spec?: Partial<MarketSpecInput>;
 }
 
 export interface PlaceOrderInput {
@@ -66,14 +96,6 @@ export interface CloseMarketInput {
   actorId: string;
   idempotencyKey: string;
   marketId: string;
-}
-
-export interface ResolveMarketInput {
-  actorId: string;
-  idempotencyKey: string;
-  marketId: string;
-  resolution: Resolution;
-  voidPriceCents?: number;
 }
 
 export interface OrderView {
@@ -149,6 +171,16 @@ export interface SettlementView {
 export interface ResolveMarketResult {
   settlement: SettlementView;
   cancelledOrderIds: string[];
+}
+
+export interface SettleMarketWithinInput {
+  marketId: string;
+  resolution: Resolution;
+  settlementPriceCents: number;
+  finalStatus: "resolved" | "voided";
+  voidSource?: "proposal" | "dispute" | "timeout" | "emergency";
+  voidReason?: string;
+  effectiveNow?: Date | null;
 }
 
 interface MarketContext {
@@ -1068,6 +1100,97 @@ async function matchTaker(
   return trades;
 }
 
+function isoTime(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : value;
+}
+
+function defaultMarketSpec(
+  symbol: string,
+  overrides: Partial<MarketSpecInput> | undefined
+): MarketSpecInput {
+  const now = Date.now();
+  const closeTime = overrides?.closeTime ?? new Date(now + 24 * 60 * 60 * 1000);
+  const closeMillis =
+    closeTime instanceof Date ? closeTime.getTime() : Date.parse(closeTime);
+  const maxResolutionTime =
+    overrides?.maxResolutionTime ??
+    new Date(closeMillis + 24 * 60 * 60 * 1000);
+
+  return {
+    question: `Will ${symbol} resolve YES?`,
+    primarySourceName: "Test primary source",
+    primarySourceUrl: "https://example.com/primary",
+    fallbackSourceName: "Test fallback source",
+    fallbackSourceUrl: "https://example.com/fallback",
+    resolutionTimezone: "UTC",
+    closeTime,
+    tieBreakRule: "Earliest matching trade",
+    postponementRule: "Market remains open until the event is resolved",
+    cancellationRule: "void_at_price",
+    cancellationVoidPriceCents: 50,
+    lastTradeFallbackPriceCents: 50,
+    maxResolutionTime,
+    disputeWindowMinutes: 1,
+    disputeDecisionDeadlineMinutes: 4320,
+    ...overrides,
+  };
+}
+
+export async function insertMarketSpec(
+  client: PoolClient,
+  marketId: string,
+  spec: MarketSpecInput
+): Promise<void> {
+  await client.query(
+    `INSERT INTO market_specs
+       (market_id, question, primary_source_name, primary_source_url,
+        fallback_source_name, fallback_source_url, resolution_timezone,
+        close_time, tie_break_rule, postponement_rule, cancellation_rule,
+        cancellation_void_price_cents, last_trade_fallback_price_cents,
+        max_resolution_time, dispute_window_minutes,
+        dispute_decision_deadline_minutes)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+             $14, $15, $16)
+     ON CONFLICT (market_id) DO UPDATE SET
+       question = EXCLUDED.question,
+       primary_source_name = EXCLUDED.primary_source_name,
+       primary_source_url = EXCLUDED.primary_source_url,
+       fallback_source_name = EXCLUDED.fallback_source_name,
+       fallback_source_url = EXCLUDED.fallback_source_url,
+       resolution_timezone = EXCLUDED.resolution_timezone,
+       close_time = EXCLUDED.close_time,
+       tie_break_rule = EXCLUDED.tie_break_rule,
+       postponement_rule = EXCLUDED.postponement_rule,
+       cancellation_rule = EXCLUDED.cancellation_rule,
+       cancellation_void_price_cents = EXCLUDED.cancellation_void_price_cents,
+       last_trade_fallback_price_cents = EXCLUDED.last_trade_fallback_price_cents,
+       max_resolution_time = EXCLUDED.max_resolution_time,
+       dispute_window_minutes = EXCLUDED.dispute_window_minutes,
+       dispute_decision_deadline_minutes = EXCLUDED.dispute_decision_deadline_minutes,
+       updated_at = now()`,
+    [
+      marketId,
+      spec.question,
+      spec.primarySourceName,
+      spec.primarySourceUrl,
+      spec.fallbackSourceName,
+      spec.fallbackSourceUrl,
+      spec.resolutionTimezone,
+      isoTime(spec.closeTime),
+      spec.tieBreakRule,
+      spec.postponementRule,
+      spec.cancellationRule,
+      spec.cancellationRule === "void_at_price"
+        ? (spec.cancellationVoidPriceCents ?? 50)
+        : null,
+      spec.lastTradeFallbackPriceCents ?? 50,
+      isoTime(spec.maxResolutionTime),
+      spec.disputeWindowMinutes,
+      spec.disputeDecisionDeadlineMinutes ?? 4320,
+    ]
+  );
+}
+
 export async function createMarket(
   pool: Pool,
   input: CreateMarketInput
@@ -1077,16 +1200,25 @@ export async function createMarket(
   }
   const feeBps = input.takerFeeBps === undefined ? 700 : assertFeeBps(input.takerFeeBps);
   const status = input.status ?? "open";
+  if (status !== "draft" && status !== "open") {
+    throw new ValidationError("createMarket supports only draft or open status");
+  }
+  const actorId = input.actorId ?? MARKET_CREATOR_BOT_ID;
+  const spec =
+    input.spec === undefined && status === "draft"
+      ? null
+      : defaultMarketSpec(input.symbol, input.spec);
 
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    await setAdminContext(client, actorId, "market_creator", "market.create");
 
     const market = await client.query<{ id: string }>(
       `INSERT INTO markets (symbol, status, taker_fee_bps)
-       VALUES ($1, $2, $3)
+       VALUES ($1, 'draft', $2)
        RETURNING id`,
-      [input.symbol, status, feeBps]
+      [input.symbol, feeBps]
     );
     const marketId = market.rows[0]?.id;
     if (!marketId) {
@@ -1115,6 +1247,27 @@ export async function createMarket(
       throw new MarketInvariantError("Market account creation returned incomplete rows");
     }
 
+    if (spec) {
+      await insertMarketSpec(client, marketId, spec);
+    }
+    if (status === "open") {
+      await setAdminContext(client, actorId, "market_creator", "market.open");
+      await client.query(
+        `UPDATE markets
+            SET status = 'open',
+                opened_at = clock_timestamp(),
+                opened_by = $2
+          WHERE id = $1`,
+        [marketId, actorId]
+      );
+      await appendPublicLog(client, {
+        marketId,
+        eventType: "market_opened",
+        actor: adminActor(actorId, "market_creator"),
+        payload: { symbol: input.symbol },
+      });
+    }
+
     await client.query("COMMIT");
     return {
       marketId,
@@ -1129,7 +1282,7 @@ export async function createMarket(
     } catch {
       // Keep the original failure.
     }
-    throw error;
+    throw translateM2DatabaseError(error);
   } finally {
     client.release();
   }
@@ -1360,6 +1513,50 @@ export async function cancelOrder(
   return { result: operation.body, replayed: operation.replayed };
 }
 
+export async function closeMarketWithin(
+  client: PoolClient,
+  context: OperationContext,
+  marketId: string,
+  effectiveNow: Date | null = null
+): Promise<{ result: CloseMarketResult; changed: boolean }> {
+  const market = await loadMarketForWrite(client, marketId);
+  if (market.status === "closed") {
+    return {
+      result: { marketId, status: "closed", cancelledOrderIds: [] },
+      changed: false,
+    };
+  }
+  if (market.status === "resolved" || market.status === "voided") {
+    throw new MarketAlreadyResolvedError();
+  }
+  if (market.status !== "open") {
+    throw new MarketNotOpenError(market.status);
+  }
+
+  const orders = await openOrders(client, marketId);
+  const participants = [...new Set(orders.map((order) => order.user_id))];
+  await lockOperationAccounts(client, marketId, participants);
+  await cancelOrderRows(client, context, market, orders, "cancelled", null);
+
+  await client.query(
+    `UPDATE markets
+        SET status = 'closed',
+            closed_at = COALESCE($2::timestamptz, clock_timestamp()),
+            closed_by = $3
+      WHERE id = $1`,
+    [marketId, effectiveNow ? effectiveNow.toISOString() : null, context.actorId]
+  );
+
+  return {
+    result: {
+      marketId,
+      status: "closed",
+      cancelledOrderIds: orders.map((order) => order.id),
+    },
+    changed: true,
+  };
+}
+
 export async function closeMarket(
   pool: Pool,
   input: CloseMarketInput
@@ -1378,37 +1575,31 @@ export async function closeMarket(
       payload: { marketId },
     },
     async (context) => {
-      const market = await loadMarketForWrite(context.client, marketId);
-      if (market.status === "closed") {
-        return {
-          status: 200,
-          body: { marketId, status: "closed", cancelledOrderIds: [] },
-        };
+      const role = await getAdminRole(context.client, actorId);
+      if (!role) {
+        throw new MarketInvariantError("Actor does not hold an admin role");
       }
-      if (market.status === "resolved" || market.status === "voided") {
-        throw new MarketAlreadyResolvedError();
-      }
+      await setAdminContext(context.client, actorId, role, "market.close");
 
-      const orders = await openOrders(context.client, marketId);
-      const participants = [...new Set(orders.map((order) => order.user_id))];
-      await lockOperationAccounts(context.client, marketId, participants);
-      await cancelOrderRows(context.client, context, market, orders, "cancelled", null);
-
-      await context.client.query(
-        `UPDATE markets
-            SET status = 'closed'
-          WHERE id = $1`,
-        [marketId]
+      const { result, changed } = await closeMarketWithin(
+        context.client,
+        context,
+        marketId
       );
 
-      return {
-        status: 200,
-        body: {
+      if (changed) {
+        await appendPublicLog(context.client, {
           marketId,
-          status: "closed",
-          cancelledOrderIds: orders.map((order) => order.id),
-        },
-      };
+          eventType: "market_closed",
+          actor:
+            role === "system"
+              ? systemActor()
+              : adminActor(actorId, role as Exclude<AdminRole, "system">),
+          payload: { trigger: "manual" },
+        });
+      }
+
+      return { status: 200, body: result };
     }
   );
 
@@ -1447,13 +1638,57 @@ async function existingSettlement(
   return result.rows[0] ?? null;
 }
 
-export async function resolveMarket(
-  pool: Pool,
-  input: ResolveMarketInput
-): Promise<{ result: ResolveMarketResult; replayed: boolean }> {
-  const actorId = assertUuid(input.actorId, "actorId");
-  const marketId = assertUuid(input.marketId, "marketId");
-  assertIdempotencyKey(input.idempotencyKey);
+export async function settleMarketWithin(
+  client: PoolClient,
+  context: OperationContext,
+  input: SettleMarketWithinInput
+): Promise<{ result: ResolveMarketResult; changed: boolean }> {
+  const market = await loadMarketForWrite(client, input.marketId);
+  const existing = await existingSettlement(client, input.marketId);
+
+  if (market.status === "resolved" || market.status === "voided") {
+    if (!existing) {
+      throw new MarketInvariantError("Resolved market has no settlement row");
+    }
+    if (
+      existing.resolution !== input.resolution ||
+      existing.settlement_price_cents !== input.settlementPriceCents
+    ) {
+      throw new MarketAlreadyResolvedError();
+    }
+    return {
+      result: { settlement: settlementView(existing), cancelledOrderIds: [] },
+      changed: false,
+    };
+  }
+
+  if (input.finalStatus !== "resolved" && input.finalStatus !== "voided") {
+    throw new ValidationError("finalStatus must be resolved or voided");
+  }
+
+  if (input.finalStatus === "voided") {
+    if (
+      input.voidSource === undefined ||
+      typeof input.voidReason !== "string" ||
+      input.voidReason.trim().length === 0
+    ) {
+      throw new ValidationError("A VOID requires a source and a written reason");
+    }
+
+    const allowed =
+      input.voidSource === "emergency"
+        ? market.status === "open" || market.status === "closed"
+        : input.voidSource === "timeout"
+          ? market.status === "closed"
+          : market.status === "proposed";
+
+    if (!allowed) {
+      throw new MarketNotOpenError(market.status);
+    }
+  } else if (market.status !== "proposed") {
+    throw new MarketNotOpenError(market.status);
+  }
+
   if (
     input.resolution !== "YES" &&
     input.resolution !== "NO" &&
@@ -1462,219 +1697,194 @@ export async function resolveMarket(
     throw new ValidationError("resolution must be YES, NO, or VOID");
   }
 
-  const settlementPrice =
+  const expectedPrice =
     input.resolution === "YES"
       ? 100
       : input.resolution === "NO"
         ? 0
-        : input.voidPriceCents;
-
-  if (input.resolution === "VOID") {
-    if (
-      settlementPrice === undefined ||
-      !Number.isInteger(settlementPrice) ||
-      settlementPrice < 1 ||
-      settlementPrice > 99
-    ) {
-      throw new ValidationError("voidPriceCents must be an integer in 1..99 for VOID");
-    }
-  } else if (input.voidPriceCents !== undefined) {
-    throw new ValidationError("voidPriceCents is only valid for VOID");
+        : input.settlementPriceCents;
+  if (expectedPrice !== input.settlementPriceCents) {
+    throw new ValidationError(
+      "YES settles at 100 and NO settles at 0; VOID carries its written price"
+    );
+  }
+  if (
+    input.resolution === "VOID" &&
+    (!Number.isInteger(input.settlementPriceCents) ||
+      input.settlementPriceCents < 1 ||
+      input.settlementPriceCents > 99)
+  ) {
+    throw new ValidationError("VOID settlement price must be an integer in 1..99");
   }
 
-  const price = settlementPrice as number;
+  const price = input.settlementPriceCents;
+  const settledAt = input.effectiveNow ?? null;
 
-  const operation = await runIdempotentOperation<ResolveMarketResult>(
-    pool,
-    {
-      actorId,
-      idempotencyKey: input.idempotencyKey,
-      operation: "market.resolve",
-      path: "/v1/markets/:marketId/resolve",
-      payload: {
-        marketId,
-        resolution: input.resolution,
-        settlementPriceCents: input.resolution === "VOID" ? price.toString() : null,
-      },
-    },
-    async (context) => {
-      const market = await loadMarketForWrite(context.client, marketId);
-      const existing = await existingSettlement(context.client, marketId);
+  if (input.resolution === "VOID") {
+    await client.query(
+      `INSERT INTO market_voids
+         (market_id, source, reason, void_price_cents, actor_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [
+        input.marketId,
+        input.voidSource,
+        input.voidReason,
+        price,
+        context.actorId,
+      ]
+    );
+  }
 
-      if (market.status === "resolved" || market.status === "voided") {
-        if (!existing) {
-          throw new MarketInvariantError("Resolved market has no settlement row");
-        }
-        if (existing.resolution !== input.resolution) {
-          throw new MarketAlreadyResolvedError();
-        }
-        if (existing.settlement_price_cents !== price) {
-          throw new MarketAlreadyResolvedError();
-        }
-        return {
-          status: 200,
-          body: {
-            settlement: settlementView(existing),
-            cancelledOrderIds: [],
-          },
-        };
-      }
+  const orders = await openOrders(client, input.marketId);
+  const positions = await positionsForMarket(client, input.marketId);
+  const participants = [
+    ...new Set([
+      ...orders.map((order) => order.user_id),
+      ...positions.map((position) => position.user_id),
+    ]),
+  ];
 
-      if (market.status !== "open" && market.status !== "closed") {
-        throw new MarketNotOpenError(market.status);
-      }
+  await lockOperationAccounts(client, input.marketId, participants);
+  await cancelOrderRows(client, context, market, orders, "cancelled", null);
 
-      const orders = await openOrders(context.client, marketId);
-      const positions = await positionsForMarket(context.client, marketId);
-      const participants = [
-        ...new Set([
-          ...orders.map((order) => order.user_id),
-          ...positions.map((position) => position.user_id),
-        ]),
-      ];
+  const currentPositions = await positionsForMarket(client, input.marketId);
+  const pairsYes = currentPositions
+    .filter((position) => position.outcome === "YES")
+    .reduce((sum, position) => sum + BigInt(position.balance_shares), 0n);
+  const pairsNo = currentPositions
+    .filter((position) => position.outcome === "NO")
+    .reduce((sum, position) => sum + BigInt(position.balance_shares), 0n);
+  if (pairsYes !== pairsNo) {
+    throw new MarketInvariantError(
+      `Market ${input.marketId} has ${pairsYes} YES shares but ${pairsNo} NO shares`
+    );
+  }
 
-      await lockOperationAccounts(context.client, marketId, participants);
-      await cancelOrderRows(context.client, context, market, orders, "cancelled", null);
-
-      const currentPositions = await positionsForMarket(context.client, marketId);
-      const pairsYes = currentPositions
-        .filter((position) => position.outcome === "YES")
-        .reduce((sum, position) => sum + BigInt(position.balance_shares), 0n);
-      const pairsNo = currentPositions
-        .filter((position) => position.outcome === "NO")
-        .reduce((sum, position) => sum + BigInt(position.balance_shares), 0n);
-      if (pairsYes !== pairsNo) {
-        throw new MarketInvariantError(
-          `Market ${marketId} has ${pairsYes} YES shares but ${pairsNo} NO shares`
-        );
-      }
-
-      const payouts = new Map<string, bigint>();
-      for (const position of currentPositions) {
-        const shares = BigInt(position.balance_shares);
-        const payout =
-          position.outcome === "YES"
-            ? shares * BigInt(price)
-            : shares * BigInt(100 - price);
-        if (payout > 0n) {
-          payouts.set(position.user_id, (payouts.get(position.user_id) ?? 0n) + payout);
-        }
-      }
-
-      const totalPayout = [...payouts.values()].reduce((sum, value) => sum + value, 0n);
-
-      const collateral = await context.client.query<{ balance_cents: string }>(
-        `SELECT balance_cents FROM accounts WHERE id = $1`,
-        [market.collateralAccountId]
-      );
-      const collateralBalance = BigInt(collateral.rows[0]?.balance_cents ?? "0");
-      if (collateralBalance !== totalPayout) {
-        throw new MarketInvariantError(
-          `Market ${marketId} collateral ${collateralBalance} does not equal payout ${totalPayout}`
-        );
-      }
-
-      let payoutTransactionId: string | null = null;
-      if (totalPayout > 0n) {
-        const entries: Array<{ accountId: string; amountCents: bigint }> = [
-          { accountId: market.collateralAccountId, amountCents: -totalPayout },
-        ];
-        for (const [userId, payout] of payouts) {
-          const accounts = await getUserCashAccounts(context.client, userId);
-          const available = accounts.get("available");
-          if (!available) {
-            throw new MarketInvariantError(`User ${userId} has no available cash account`);
-          }
-          entries.push({ accountId: available.id, amountCents: payout });
-        }
-        const txType: LedgerTransactionType =
-          input.resolution === "VOID" ? "market_void_refund" : "market_settlement";
-        const payoutTx = await postCash(context.client, context, txType, entries);
-        payoutTransactionId = payoutTx.transactionId;
-      }
-
-      let burnTransactionId: string | null = null;
-      if (pairsYes > 0n) {
-        const entries: Array<{ accountId: string; amountShares: bigint }> = [];
-        for (const position of currentPositions) {
-          const shareAccount = await getShareAccount(
-            context.client,
-            marketId,
-            position.user_id,
-            position.outcome
-          );
-          entries.push({
-            accountId: shareAccount.id,
-            amountShares: -BigInt(position.balance_shares),
-          });
-        }
-        entries.push(
-          { accountId: market.issuerYesAccountId, amountShares: pairsYes },
-          { accountId: market.issuerNoAccountId, amountShares: pairsNo }
-        );
-        const burn = await postShareWithin(context.client, {
-          actorId: context.actorId,
-          idempotencyKey: context.idempotencyKey,
-          marketId,
-          txType: "burn",
-          entries,
-        });
-        burnTransactionId = burn.transactionId;
-      }
-
-      const settlement = await context.client.query<SettlementRow>(
-        `INSERT INTO settlements
-           (market_id, resolution, settlement_price_cents, actor_id,
-            idempotency_actor_id, idempotency_key, payout_transaction_id,
-            burn_transaction_id, total_pairs, total_payout_cents)
-         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)
-         RETURNING market_id, resolution, settlement_price_cents,
-                   total_pairs::text AS total_pairs,
-                   total_payout_cents::text AS total_payout_cents,
-                   payout_transaction_id, burn_transaction_id, created_at`,
-        [
-          marketId,
-          input.resolution,
-          price,
-          context.actorId,
-          context.idempotencyKey,
-          payoutTransactionId,
-          burnTransactionId,
-          pairsYes.toString(),
-          totalPayout.toString(),
-        ]
-      );
-      const settlementRow = settlement.rows[0];
-      if (!settlementRow) {
-        throw new MarketInvariantError("Settlement insert returned no row");
-      }
-
-      await context.client.query(
-        `UPDATE markets
-            SET status = $2,
-                resolution = $3,
-                resolved_at = now(),
-                resolved_by = $4
-          WHERE id = $1`,
-        [
-          marketId,
-          input.resolution === "VOID" ? "voided" : "resolved",
-          input.resolution,
-          context.actorId,
-        ]
-      );
-
-      return {
-        status: 201,
-        body: {
-          settlement: settlementView(settlementRow),
-          cancelledOrderIds: orders.map((order) => order.id),
-        },
-      };
+  const payouts = new Map<string, bigint>();
+  for (const position of currentPositions) {
+    const shares = BigInt(position.balance_shares);
+    const payout =
+      position.outcome === "YES"
+        ? shares * BigInt(price)
+        : shares * BigInt(100 - price);
+    if (payout > 0n) {
+      payouts.set(position.user_id, (payouts.get(position.user_id) ?? 0n) + payout);
     }
+  }
+
+  const totalPayout = [...payouts.values()].reduce((sum, value) => sum + value, 0n);
+
+  const collateral = await client.query<{ balance_cents: string }>(
+    `SELECT balance_cents FROM accounts WHERE id = $1`,
+    [market.collateralAccountId]
+  );
+  const collateralBalance = BigInt(collateral.rows[0]?.balance_cents ?? "0");
+  if (collateralBalance !== totalPayout) {
+    throw new MarketInvariantError(
+      `Market ${input.marketId} collateral ${collateralBalance} does not equal payout ${totalPayout}`
+    );
+  }
+
+  let payoutTransactionId: string | null = null;
+  if (totalPayout > 0n) {
+    const entries: Array<{ accountId: string; amountCents: bigint }> = [
+      { accountId: market.collateralAccountId, amountCents: -totalPayout },
+    ];
+    for (const [userId, payout] of payouts) {
+      const accounts = await getUserCashAccounts(client, userId);
+      const available = accounts.get("available");
+      if (!available) {
+        throw new MarketInvariantError(`User ${userId} has no available cash account`);
+      }
+      entries.push({ accountId: available.id, amountCents: payout });
+    }
+    const txType: LedgerTransactionType =
+      input.resolution === "VOID" ? "market_void_refund" : "market_settlement";
+    const payoutTx = await postCash(client, context, txType, entries);
+    payoutTransactionId = payoutTx.transactionId;
+  }
+
+  let burnTransactionId: string | null = null;
+  if (pairsYes > 0n) {
+    const entries: Array<{ accountId: string; amountShares: bigint }> = [];
+    for (const position of currentPositions) {
+      const shareAccount = await getShareAccount(
+        client,
+        input.marketId,
+        position.user_id,
+        position.outcome
+      );
+      entries.push({
+        accountId: shareAccount.id,
+        amountShares: -BigInt(position.balance_shares),
+      });
+    }
+    entries.push(
+      { accountId: market.issuerYesAccountId, amountShares: pairsYes },
+      { accountId: market.issuerNoAccountId, amountShares: pairsNo }
+    );
+    const burn = await postShareWithin(client, {
+      actorId: context.actorId,
+      idempotencyKey: context.idempotencyKey,
+      marketId: input.marketId,
+      txType: "burn",
+      entries,
+    });
+    burnTransactionId = burn.transactionId;
+  }
+
+  const settlement = await client.query<SettlementRow>(
+    `INSERT INTO settlements
+       (market_id, resolution, settlement_price_cents, actor_id,
+        idempotency_actor_id, idempotency_key, payout_transaction_id,
+        burn_transaction_id, total_pairs, total_payout_cents)
+     VALUES ($1, $2, $3, $4, $4, $5, $6, $7, $8, $9)
+     RETURNING market_id, resolution, settlement_price_cents,
+               total_pairs::text AS total_pairs,
+               total_payout_cents::text AS total_payout_cents,
+               payout_transaction_id, burn_transaction_id, created_at`,
+    [
+      input.marketId,
+      input.resolution,
+      price,
+      context.actorId,
+      context.idempotencyKey,
+      payoutTransactionId,
+      burnTransactionId,
+      pairsYes.toString(),
+      totalPayout.toString(),
+    ]
+  );
+  const settlementRow = settlement.rows[0];
+  if (!settlementRow) {
+    throw new MarketInvariantError("Settlement insert returned no row");
+  }
+
+  await client.query(
+    `UPDATE markets
+        SET status = $2::market_status,
+            resolution = $3::market_resolution,
+            resolved_at = COALESCE($4::timestamptz, clock_timestamp()),
+            resolved_by = $5::uuid,
+            voided_at = CASE WHEN $2::market_status = 'voided' THEN COALESCE($4::timestamptz, clock_timestamp()) END,
+            voided_by = CASE WHEN $2::market_status = 'voided' THEN $5::uuid END
+      WHERE id = $1`,
+    [
+      input.marketId,
+      input.finalStatus,
+      input.resolution,
+      settledAt ? settledAt.toISOString() : null,
+      context.actorId,
+    ]
   );
 
-  return { result: operation.body, replayed: operation.replayed };
+  return {
+    result: {
+      settlement: settlementView(settlementRow),
+      cancelledOrderIds: orders.map((order) => order.id),
+    },
+    changed: true,
+  };
 }
 
 export interface OrderBookLevel {

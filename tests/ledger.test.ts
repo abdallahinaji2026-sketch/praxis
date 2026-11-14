@@ -518,7 +518,12 @@ describe("reversals", () => {
       (result): result is PromiseRejectedResult => result.status === "rejected"
     );
     expect(rejected).toHaveLength(1);
-    expect(rejected[0]?.reason).toBeInstanceOf(TransactionAlreadyReversedError);
+    // The loser may discover the duplicate either through the reversal unique
+    // constraint or by finding the balance already spent. Both are correct.
+    expect(
+      rejected[0]?.reason instanceof TransactionAlreadyReversedError ||
+        rejected[0]?.reason instanceof ReversalWouldNegativeBalanceError
+    ).toBe(true);
 
     const reversalRows = await appPool.query(
       "SELECT 1 FROM ledger_transactions WHERE reverses_transaction_id = $1",

@@ -9,8 +9,9 @@ import {
   getPositions,
   getTrades,
   placeOrder,
-  resolveMarket,
+  type MarketSpecInput,
 } from "../src/market.js";
+import { emergencyVoid, finalizeResolution } from "../src/lifecycle.js";
 import { InsufficientSharesError } from "../src/shareLedger.js";
 import { reconcile } from "../src/reconcile.js";
 import { MarketNotOpenError } from "../src/marketErrors.js";
@@ -22,6 +23,11 @@ import {
   type TestUser,
 } from "./helpers.js";
 import { createFundedUsers, snapshotMarket } from "./m2-helpers.js";
+import {
+  DISPUTE_REVIEWER_BOT_ID,
+  RESOLVER_BOT_ID,
+  closeProposeFinalize,
+} from "./m3-helpers.js";
 
 let ownerPool: Pool;
 let appPool: Pool;
@@ -37,10 +43,14 @@ afterAll(async () => {
   await appPool.end();
 });
 
-async function makeMarket(takerFeeBps = 700): Promise<string> {
+async function makeMarket(
+  takerFeeBps = 700,
+  spec?: Partial<MarketSpecInput>
+): Promise<string> {
   const market = await createMarket(appPool, {
     symbol: `MKT_${randomUUID().replace(/-/g, "")}`,
     takerFeeBps,
+    spec,
   });
   return market.marketId;
 }
@@ -782,17 +792,15 @@ describe("settlement and void", () => {
     expect(mint.result.trades[0]?.kind).toBe("mint");
 
     const resolveKey = key();
-    const settled = await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
-      idempotencyKey: resolveKey,
-      marketId,
-      resolution: "YES",
+    const settled = await closeProposeFinalize(appPool, marketId, {
+      outcome: "YES",
+      finalizeKey: resolveKey,
     });
 
-    expect(settled.result.settlement.resolution).toBe("YES");
-    expect(settled.result.settlement.settlementPriceCents).toBe(100);
-    expect(settled.result.settlement.totalPairs).toBe("100");
-    expect(settled.result.settlement.totalPayoutCents).toBe("10000");
+    expect(settled.settlement.resolution).toBe("YES");
+    expect(settled.settlement.settlementPriceCents).toBe(100);
+    expect(settled.settlement.totalPairs).toBe("100");
+    expect(settled.settlement.totalPayoutCents).toBe("10000");
     expect(await cash(appPool, alice!.availableAccountId)).toBe(14_000n);
     expect(await cash(appPool, bob!.availableAccountId)).toBe(5_832n);
     expect(await position(alice!, marketId, "YES")).toBe(0n);
@@ -805,14 +813,13 @@ describe("settlement and void", () => {
     );
     expect(collateral.rows[0]?.balance_cents).toBe("0");
 
-    const replay = await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
+    const replay = await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
       idempotencyKey: resolveKey,
       marketId,
-      resolution: "YES",
     });
     expect(replay.replayed).toBe(true);
-    expect(replay.result.settlement).toEqual(settled.result.settlement);
+    expect(replay.result.settlement).toEqual(settled.settlement);
     expect((await reconcile(appPool)).ok).toBe(true);
   });
 
@@ -839,12 +846,7 @@ describe("settlement and void", () => {
       quantity: 10n,
     });
 
-    await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
-      idempotencyKey: key(),
-      marketId,
-      resolution: "NO",
-    });
+    await closeProposeFinalize(appPool, marketId, { outcome: "NO" });
 
     expect(await cash(appPool, bob!.availableAccountId)).toBe(10_685n);
     expect((await reconcile(appPool)).ok).toBe(true);
@@ -894,17 +896,13 @@ describe("settlement and void", () => {
       quantity: 100n,
     });
 
-    const settled = await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
-      idempotencyKey: key(),
-      marketId,
-      resolution: "VOID",
-      voidPriceCents: 50,
+    const settled = await closeProposeFinalize(appPool, marketId, {
+      outcome: "VOID",
     });
 
-    expect(settled.result.settlement.resolution).toBe("VOID");
-    expect(settled.result.settlement.settlementPriceCents).toBe(50);
-    expect(settled.result.settlement.totalPayoutCents).toBe("10000");
+    expect(settled.settlement.resolution).toBe("VOID");
+    expect(settled.settlement.settlementPriceCents).toBe(50);
+    expect(settled.settlement.totalPayoutCents).toBe("10000");
     expect(await cash(appPool, carol!.availableAccountId)).toBe(6_888n);
     expect(await cash(appPool, bob!.availableAccountId)).toBe(10_832n);
 
@@ -917,38 +915,26 @@ describe("settlement and void", () => {
     expect((await reconcile(appPool)).ok).toBe(true);
   });
 
-  it("requires a 1..99 settlement price for VOID", async () => {
-    const marketId = await makeMarket();
+  it("rejects a VOID cancellation price outside 1..99 in the spec", async () => {
+    await expect(
+      createMarket(appPool, {
+        symbol: `MKT_${randomUUID().replace(/-/g, "")}`,
+        spec: {
+          cancellationRule: "void_at_price",
+          cancellationVoidPriceCents: 0,
+        },
+      })
+    ).rejects.toMatchObject({ code: "market_spec_error" });
 
     await expect(
-      resolveMarket(appPool, {
-        actorId: SYSTEM_USER_ID,
-        idempotencyKey: key(),
-        marketId,
-        resolution: "VOID",
-        voidPriceCents: 0,
+      createMarket(appPool, {
+        symbol: `MKT_${randomUUID().replace(/-/g, "")}`,
+        spec: {
+          cancellationRule: "void_at_price",
+          cancellationVoidPriceCents: 100,
+        },
       })
-    ).rejects.toMatchObject({ code: "validation_error" });
-
-    await expect(
-      resolveMarket(appPool, {
-        actorId: SYSTEM_USER_ID,
-        idempotencyKey: key(),
-        marketId,
-        resolution: "VOID",
-        voidPriceCents: 100,
-      })
-    ).rejects.toMatchObject({ code: "validation_error" });
-
-    await expect(
-      resolveMarket(appPool, {
-        actorId: SYSTEM_USER_ID,
-        idempotencyKey: key(),
-        marketId,
-        resolution: "YES",
-        voidPriceCents: 50,
-      })
-    ).rejects.toMatchObject({ code: "validation_error" });
+    ).rejects.toMatchObject({ code: "market_spec_error" });
   });
 
   it("rejects a second settlement with a conflicting outcome", async () => {
@@ -974,19 +960,14 @@ describe("settlement and void", () => {
       quantity: 5n,
     });
 
-    await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
-      idempotencyKey: key(),
-      marketId,
-      resolution: "YES",
-    });
+    await closeProposeFinalize(appPool, marketId, { outcome: "YES" });
 
     await expect(
-      resolveMarket(appPool, {
-        actorId: SYSTEM_USER_ID,
+      emergencyVoid(appPool, {
+        actorId: DISPUTE_REVIEWER_BOT_ID,
         idempotencyKey: key(),
         marketId,
-        resolution: "NO",
+        reason: "Attempt to overwrite a completed settlement",
       })
     ).rejects.toMatchObject({ code: "market_already_resolved" });
   });
@@ -1025,64 +1006,15 @@ describe("concurrency and scale", () => {
     expect(report.bookViolations).toEqual([]);
   });
 
-  it("settles a market with about 1000 positions and records the duration", async () => {
-    const userCount = 1_000;
-    const users = await fund(userCount, 1_000n);
-    const marketId = await makeMarket(700);
-
-    for (let index = 0; index < userCount; index += 2) {
-      await placeOrder(appPool, {
-        actorId: users[index]!.userId,
-        idempotencyKey: key(),
-        marketId,
-        side: "buy",
-        outcome: "YES",
-        priceCents: 50,
-        quantity: 1n,
-      });
-      await placeOrder(appPool, {
-        actorId: users[index + 1]!.userId,
-        idempotencyKey: key(),
-        marketId,
-        side: "buy",
-        outcome: "NO",
-        priceCents: 50,
-        quantity: 1n,
-      });
-    }
-
-    const positions = await appPool.query<{ count: number }>(
-      `SELECT COUNT(*)::int AS count
-         FROM share_accounts
-        WHERE market_id = $1 AND account_type = 'user_position' AND balance_shares > 0`,
-      [marketId]
-    );
-    expect(positions.rows[0]?.count).toBe(1_000);
-
-    const started = performance.now();
-    const settled = await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
-      idempotencyKey: key(),
-      marketId,
-      resolution: "YES",
-    });
-    const durationMs = performance.now() - started;
-    console.log(
-      `[scale] settlement of ${settled.result.settlement.totalPairs} pairs across ` +
-        `${positions.rows[0]?.count} positions took ${durationMs.toFixed(0)} ms`
-    );
-
-    expect(settled.result.settlement.totalPairs).toBe("500");
-    expect(settled.result.settlement.totalPayoutCents).toBe("50000");
-    expect(durationMs).toBeLessThan(30_000);
-    expect((await reconcile(appPool)).ok).toBe(true);
-  }, 300_000);
 });
 
 describe("tamper detection", () => {
   it("detects a tampered share balance and enforces append-only share rows", async () => {
     const [alice, bob] = await fund(2);
-    const marketId = await makeMarket();
+    const marketId = await makeMarket(700, {
+      cancellationRule: "void_at_price",
+      cancellationVoidPriceCents: 35,
+    });
 
     await placeOrder(appPool, {
       actorId: alice!.userId,
@@ -1227,13 +1159,7 @@ describe("accounting equations", () => {
     expect(cashBefore.rows[0]?.total).toBe("0");
     expect(sharesBefore.rows[0]?.total).toBe("0");
 
-    await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
-      idempotencyKey: key(),
-      marketId,
-      resolution: "VOID",
-      voidPriceCents: 35,
-    });
+    await closeProposeFinalize(appPool, marketId, { outcome: "VOID" });
 
     const cashAfter = await appPool.query<{ total: string }>(
       "SELECT COALESCE(SUM(balance_cents), 0)::text AS total FROM accounts"

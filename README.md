@@ -1,9 +1,12 @@
-# PRAXIS backend core — M1 cash ledger and M2 market engine
+# PRAXIS backend core — M1 ledger, M2 market engine, M3 lifecycle
 
 M1 is the PostgreSQL money foundation for PRAXIS; M2 adds limit orders, a
-separate share ledger, price-time matching, fees, and settlement. Everything is
-**play money only**: `currency` has exactly one value, `PLAY`. There are no real
-payments, deposits, withdrawals, AMMs, authentication, or UI in this milestone.
+separate share ledger, price-time matching, fees, and settlement; M3 adds the
+market rulebook, a database-enforced resolution state machine, disputes, a
+public hash-chained event log, and an append-only admin audit trail. Everything
+is **play money only**: `currency` has exactly one value, `PLAY`. There are no
+real payments, deposits, withdrawals, AMMs, authentication, or UI in these
+milestones.
 
 ## What is implemented
 
@@ -37,6 +40,30 @@ M2:
 - Independent reference-model fuzzing, concurrency, idempotency, acceptance,
   scale, and share-ledger tamper tests, plus `npm run demo:m2`.
 
+M3:
+
+- A complete, immutable-after-open market spec (question, primary/fallback
+  sources, timezone, close time, tie-break/postponement/cancellation rules,
+  max resolution time, dispute and decision windows). The database rejects an
+  incomplete or edited-after-open spec.
+- A database-enforced state machine:
+  `draft -> open -> closed -> proposed -> resolved | voided`, with
+  `open -> voided` and `closed -> voided` reserved for emergency review.
+  Illegal transitions fail even if the application is bypassed.
+- Resolution proposals, participant disputes, reviewer decisions, deadlines,
+  and timeout escalation. Settlement always calls the M2 engine; M3 never
+  reimplements accounting.
+- `tick(now)` closes due markets, escalates unresolved markets, and
+  auto-rejects overdue disputes. The scheduler is idempotent per market, and a
+  staleness alert is written when a due market is left unprocessed.
+- A public, append-only, hash-chained per-market event log with a verifier,
+  public reads without auth, administrator actor ids, and redacted participant
+  identities (`"market participant"`).
+- An append-only admin audit log written by database triggers, recording who
+  did what, when, and before/after state.
+- M3 test suite, `npm test` / `npm run test:fuzz` / `npm run test:scale` tiers,
+  and `npm run demo:m3`.
+
 ## Quick start
 
 Requirements: Node.js 22.12+ and Docker Compose.
@@ -53,7 +80,20 @@ npm run typecheck
 npm test
 npm run demo
 npm run demo:m2
+npm run demo:m3
 ```
+
+Test tiers:
+
+```powershell
+npm test          # fast: fuzz runs 50 cases, 1000-position scale test excluded
+npm run test:fuzz # fuzz runs 200 cases
+$env:FUZZ_RUNS=500; npm run test:fuzz   # release only
+npm run test:scale # the isolated ~1000-position settlement test
+```
+
+Set `FUZZ_SEED` to replay a specific fuzz case. A failing fuzz run always
+prints the seed that reproduces it.
 
 On bash, use `export DATABASE_URL=...` instead. The defaults in
 `src/config.ts` match Compose, so migrations, tests, demos, and the server work
@@ -80,20 +120,30 @@ project name) and sets both PostgreSQL and the container timezone to UTC.
 | `migrations/005_m2_schema.sql` | Markets, share ledger, orders, trades, settlements, order events |
 | `migrations/006_m2_invariants.sql` | M2 deferred invariants, book checks, append-only guards |
 | `migrations/007_m2_privileges.sql` | Runtime and writer privileges for M2 objects |
+| `migrations/008_m3_schema.sql` | Specs, proposals, disputes, voids, public log, audit, alerts |
+| `migrations/009_m3_invariants.sql` | State-machine trigger, spec immutability, hash chain, audit triggers |
+| `migrations/010_m3_privileges.sql` | M3 writer/app grants; audit is owner/migration-only |
 | `src/ledger.ts` | Cash posting, idempotency, locking, reversals, in-transaction posting |
 | `src/shareLedger.ts` | Share posting, locking, and share sufficiency checks |
-| `src/market.ts` | Market creation, order placement, matching, cancel, close, resolve |
+| `src/market.ts` | Market creation, order placement, matching, cancel, close, settlement engine |
+| `src/lifecycle.ts` | M3 spec/draft/open, proposals, disputes, finalize, void, log, tick, staleness |
+| `src/m3Context.ts` | Seeded M3 actors, admin session context, public-log helpers and types |
 | `src/fees.ts` | Integer taker-fee and fee-buffer formulas |
-| `src/operations.ts` | Multi-transaction M2 idempotency and database error mapping |
+| `src/operations.ts` | Multi-transaction idempotency and database error mapping |
 | `src/reconcile.ts` | Full cash/share/order/collateral/settlement recompute |
-| `src/server.ts` | Fastify routes |
+| `src/server.ts` | Fastify routes (M1, M2, M3) and the tick loop |
 | `src/migrate.ts` | Advisory-locked migration runner |
 | `scripts/demo.ts` | M1 test suite + tamper attempts + reconciliation |
 | `scripts/demo-m2.ts` | M2 lifecycle, share tamper attempts, VOID settlement, reconciliation |
+| `scripts/demo-m3.ts` | M3 lifecycle, public log, tamper attempt, disputes, audit, reconciliation |
+| `scripts/run-vitest.mjs` | Test-tier runner (`fast`, `fuzz`, `scale`) |
 | `tests/ledger.test.ts` | 30 M1 integration tests against real PostgreSQL |
-| `tests/m2-market.test.ts` | M2 functional, concurrency, scale, and tamper tests |
+| `tests/m2-market.test.ts` | M2 functional, concurrency, and tamper tests |
+| `tests/m2-scale.test.ts` | Isolated ~1000-position settlement scale test |
 | `tests/m2-fuzz.test.ts` | Property test against `tests/reference-model.ts` |
+| `tests/m3-lifecycle.test.ts` | M3 spec, transitions, disputes, log, audit, tick, HTTP tests |
 | `tests/reference-model.ts` | Independent plain-array/integer model of M2 |
+| `tests/m3-helpers.ts` | Lifecycle, role, and clock helpers for M2/M3 tests |
 
 ## Units and time
 
@@ -133,6 +183,11 @@ M2 adds:
 - `order_event_type = ('placed', 'filled', 'cancelled',
   'self_trade_cancelled')`
 
+M3 adds `admin_role`, `cancellation_rule`, `proposal_status`,
+`dispute_status`, `void_source`, `public_actor_kind`,
+`public_log_event_type`, `admin_action_type`, `surveillance_event_type`, and
+`ops_alert_type`.
+
 M1 tables (unchanged in purpose):
 
 - `users`, `accounts`, `ledger_transactions`, `ledger_entries`,
@@ -168,6 +223,38 @@ M2 tables:
 - `order_events` — internal append-only event log. M2 uses it for `placed`,
   `filled`, `cancelled`, and explicit `self_trade_cancelled` events. It is not
   the M3 public log.
+
+M3 adds:
+
+- `market_specs` — one immutable-after-open rulebook row per market. Required:
+  question, primary and fallback source names/URLs, resolution timezone, close
+  time, tie-break rule, postponement rule, cancellation rule, maximum resolution
+  time, and dispute window. A `CHECK` requires a `void_at_price` price in 1..99
+  when that rule is selected; a database trigger freezes the row once the market
+  leaves `draft`.
+- `market_status_transitions` — explicit transition allow-list plus a trigger
+  that rejects any `markets.status` update not present in it.
+- `resolution_proposals` — at most one per market; outcome, evidence, notes,
+  proposal time, dispute-window end, and finalized state.
+- `disputes` — at most one per market; participant, reason, open/decision
+  timestamps, deadline, reviewer decision, and outcome.
+- `market_voids` — every VOID record (`proposal`, `dispute`, `timeout`,
+  `emergency`) with reason, snapshotted price, and actor. Settlement is checked
+  against this row.
+- `public_log_entries` — per-market, append-only, sequence-ordered events with
+  `previous_hash` and `entry_hash`. Participant actors are stored with
+  `actor_id = NULL`; the hash covers the redacted representation.
+- `admin_audit_log` — append-only who/what/when/before/after rows written by
+  triggers. Only the owner/migration role may read or grant access.
+- `admin_roles` — `market_creator`, `resolver`, and `dispute_reviewer`;
+  authorization checks live in the service transaction.
+- `ops_alerts` — tick staleness alerts (`tick_stale`). M3 captures the data but
+  intentionally ships no detection logic.
+- `surveillance_events` — reserved append-only capture table for M3
+  surveillance data. It is a hook only; no detection rules run.
+
+The seeded M3 bot actors are system `...0001`, resolver `...0003`, market
+creator `...0004`, and dispute reviewer `...0005`.
 
 `position_lots` is deliberately absent. M2 does not track purchase basis; VOID
 settlement pays every pair from the single collateral pool (see below).
@@ -209,6 +296,22 @@ M2 invariants:
 | Closed/resolved markets have no open orders | `market_has_open_orders` at commit |
 | Settlement closes out completely | Deferred trigger: zero collateral, zero user positions, zero issuer balances, zero open orders, and `payout = 100 × pairs` |
 | Share ledger append-only | `BEFORE UPDATE/DELETE/TRUNCATE` triggers plus missing app privileges |
+
+M3 invariants:
+
+| Invariant | Enforcement |
+| --- | --- |
+| Required spec fields present before open | `market_specs` NOT NULL/CHECK constraints; the service returns `market_spec_error` and the DB rejects the row |
+| Spec immutable after open | `assert_spec_mutable` trigger on `market_specs` |
+| Legal status transitions only | `market_transitions` trigger against `market_status_transitions`; covers `draft->open`, `open->closed`, `open->voided`, `closed->proposed`, `closed->voided`, `proposed->resolved`, `proposed->voided` |
+| One proposal and one dispute per market | Unique `market_id` constraints, translated to lifecycle/dispute errors |
+| Dispute window and deadline honored | Service clock checks plus `dispute_decision_deadline` default (72 h) and tick auto-reject |
+| Every VOID has a record | `market_voids` row required; settlement checks its price |
+| Public log append-only and chained | `BEFORE UPDATE/DELETE/TRUNCATE` trigger, per-market sequence, `previous_hash`, and `entry_hash`; `verify_public_log()` recomputes the chain |
+| Participant identities redacted | Public log stores participant actors with null id/role; hash covers the redacted payload |
+| Audit append-only and owner-only | `admin_audit_log` triggers plus privileges granted only to the owner/migration role |
+| Role separation and conflicts | Service checks inside the operation transaction; the DB also constrains roles and one-dispute rules |
+| Overdue markets are surfaced | `ops_alerts` `tick_stale` row when the oldest due market is unprocessed for more than 5 minutes |
 
 ## Global lock order
 
@@ -304,13 +407,102 @@ does not alter existing orders; their reservations and fills keep the snapshot.
 - `closeMarket` takes the market lock, cancels every resting order (full
   remaining quantity), releases buy cash reservations and sell share
   reservations, writes `cancelled` events, and sets the market to `closed`.
-- `resolveMarket` performs the same cancellation step itself, then pays
-  positions. A market can be resolved directly from `open` without a separate
-  close call.
+- Closing can also happen automatically from `tick()` when the spec close time
+  passes. A market can be voided directly from `open` or `closed` by a
+  `dispute_reviewer` emergency action.
 - Cancelling an already-cancelled order is idempotent; cancelling a filled
   order is rejected.
 - The database independently rejects a committed non-open market that still has
   an open order.
+
+## M3 lifecycle
+
+```
+draft --open--> open --close/tick--> closed --propose--> proposed --finalize--> resolved
+                  |                             |                        |
+                  +--emergency void------------>+--dispute decision------>+--> voided
+```
+
+Exactly these transitions are legal in the database:
+`draft->open`, `open->closed`, `open->voided`, `closed->proposed`,
+`closed->voided`, `proposed->resolved`, and `proposed->voided`. Every other
+pair is rejected by `market_transitions` even if the service is bypassed.
+
+1. **Draft and spec.** `createDraftMarket` creates a market with no rulebook.
+   `updateMarketSpec` writes the full spec while the market is a draft. Opening
+   without every required field fails; the spec is immutable afterwards.
+2. **Open.** `openMarket` moves `draft -> open`. Orders are accepted only now.
+3. **Close.** `closeMarket` or `tick()` moves `open -> closed`, cancelling every
+   resting order first.
+4. **Propose.** A `resolver` calls `proposeResolution` with `YES`, `NO`, or
+   `VOID`, evidence, and notes. A VOID proposal snapshots the cancellation price
+   into `market_voids`. The dispute window then starts.
+5. **Dispute.** A participant may open **one** dispute with a reason. The
+   reviewer decision deadline defaults to 72 hours. An open dispute blocks
+   finalization until it is decided or the deadline auto-rejects it.
+6. **Decide.** A `dispute_reviewer` upholds or rejects. An upheld dispute
+   supplies the final outcome; a rejected dispute leaves the proposal intact.
+7. **Finalize.** `finalizeResolution` calls the M2 settlement engine with the
+   resolved plan, writes the settlement, `market_voids` (for VOID), public log
+   entries, and moves to `resolved` or `voided`. Finalization is idempotent per
+   operation key and exactly-once under concurrency.
+8. **Timeout.** If `max_resolution_time` passes without a proposal, `tick()`
+   voids using the cancellation rule (`void_at_price`, or the last trade before
+   close with a 50c fallback).
+9. **Emergency void.** A `dispute_reviewer` may void an `open` or `closed`
+   market with `emergencyVoid`.
+
+The cancellation rule selects the VOID price. `void_at_price` uses the spec
+price (1..99). `last_trade_before_close` uses the last trade price, falling back
+to the spec fallback price (default 50c). Proposal-time and timeout VOIDs share
+the same snapshot rules; an upheld VOID dispute reuses the proposal snapshot.
+
+### Tick, clock, and staleness
+
+`tick(now?)` is a service operation, not pure SQL. It processes three phases per
+market, each under a deterministic idempotency key:
+
+- `tick:close:<marketId>` — close markets whose spec `close_time` has passed.
+- `tick:timeout:<marketId>` — void markets past `max_resolution_time` with no
+  proposal.
+- `tick:dispute:<marketId>` — auto-reject disputes past their decision deadline
+  and finalize the proposal.
+
+Production calls `tick()` with the database clock. HTTP routes **ignore** a
+caller-supplied `now`; the injectable clock exists only for tests and the tick
+scheduler. The server starts a tick loop on boot. If the oldest due market stays
+unprocessed for more than 5 minutes, `alertIfTickIsStale` writes one
+`tick_stale` row to `ops_alerts` per market. Because the state machine is in the
+database, an illegal transition is impossible even if the tick never runs.
+
+### Public log
+
+Every state change, proposal, dispute, decision, settlement, and void appends
+one row to `public_log_entries` for that market:
+
+- `sequence` is per market, starting at 1.
+- `entry_hash = sha256(market_id, sequence, previous_hash, event_type,
+  actor_kind, actor_id, actor_role, payload, recorded_at)`.
+- `previous_hash` links to the prior entry; the first entry uses a zero hash.
+- Administrator and system actors expose actor id and role.
+- Participant actors are stored as `actor_id = NULL`, `actor_role = NULL`, and
+  are rendered as `"market participant"`. The hash covers that redacted form.
+- Public reads need no authentication. `verifyPublicLog` (and the SQL
+  `verify_public_log(market_id)`) recomputes the chain and reports the first
+  broken sequence.
+
+The app role has insert and select rights but no update/delete. A compromised
+owner can only tamper by disabling triggers, and the verifier still detects the
+break.
+
+### Admin audit
+
+A set of `SECURITY DEFINER` triggers writes `admin_audit_log` rows for market
+creation, spec updates, open, close, proposal, dispute decision, finalize, and
+void. Each row records the actor id, actor role, action, market, target table,
+before state, after state, and timestamp. The service sets the actor context in
+the same transaction as the change. The audit table is append-only and readable
+only by the owner/migration role.
 
 ## Settlement and VOID
 
@@ -320,7 +512,7 @@ Settlement price `v` is the payout per YES share; NO receives `100 - v`.
 | --- | --- | --- | --- |
 | `YES` | 100 | 100 | 0 |
 | `NO` | 0 | 0 | 100 |
-| `VOID` | 1..99 (admin parameter) | `v` | `100 - v` |
+| `VOID` | spec cancellation rule (1..99) | `v` | `100 - v` |
 
 Every outstanding YES share is paired with one NO share, so every pair always
 pays exactly `v + (100 - v) = 100` cents. The payout transaction debits the
@@ -329,9 +521,12 @@ transaction removes every user position and credits the two issuer accounts.
 After commit, collateral, user positions, issuer balances, and open orders are
 all zero.
 
-`resolveMarket` is a minimal M2 admin operation: it takes
-`(marketId, resolution, voidPriceCents?, actorId)`, is idempotent under an
-actor-scoped key, and rejects a conflicting second resolution.
+`settleMarketWithin` is the M2 settlement engine. M3's `finalizeResolution` and
+the timeout path call it inside their own operation transaction; M3 never
+reimplements the accounting. Settlement is idempotent under an actor-scoped
+operation key and rejects a conflicting second resolution. The VOID price comes
+from the spec cancellation rule and is snapshotted in `market_voids`; the
+deferred settlement check compares the settlement price to that record.
 
 ### Why VOID settles at `v` instead of refunding the purchase price
 
@@ -345,7 +540,7 @@ external subsidy, or FIFO basis tracking that still cannot create collateral.
 Settling at a single `v` pays each pair exactly 100 cents, so the collateral
 pool is always sufficient and ends at zero. That is why M2 has no
 `position_lots` and no purchase-basis refunds. The market's cancellation rule
-(M3) will supply `v`; for M2 the admin passes it explicitly.
+(M3) supplies `v`; the M2 settlement engine only applies the resolved plan.
 
 ## Idempotency
 
@@ -360,9 +555,9 @@ deferred coverage triggers therefore accept a trade or settlement that writes
 several ledger transactions, while still rejecting any transaction that is not
 covered by a completed key.
 
-Place, cancel, close, and resolve each store their full response body. A
-concurrent duplicate blocks on the key and then returns the committed response;
-only one request mutates the market.
+Place, cancel, close, propose, dispute, decide, finalize, void, and tick each
+store their full response body. A concurrent duplicate blocks on the key and
+then returns the committed response; only one request mutates the market.
 
 ## Reconciliation
 
@@ -394,7 +589,8 @@ the full ledger.
 | --- | --- | --- |
 | `praxis` | Local schema owner / migrations | Superuser in the local Compose image; **never** use at runtime in production |
 | `praxis_ledger_writer` | NOLOGIN owner of balance-changing functions | `SELECT`, `UPDATE` on `accounts` and `share_accounts`; owns the balance/lock functions |
-| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, execute on the locking helpers |
+| `praxis_m3_writer` | NOLOGIN owner of M3 trigger/write functions | `SELECT`, `INSERT` on public log, audit, and surveillance tables; owns append/audit functions |
+| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, M3 lifecycle writes, execute on the locking helpers |
 
 `praxis_app` has no `UPDATE`, `DELETE`, or `TRUNCATE` on cash or share ledger
 rows, no `DELETE` on orders, and no direct `UPDATE` on `accounts` or
@@ -438,7 +634,7 @@ M2:
 
 ```http
 POST /v1/markets
-{ "symbol": "MKT_EXAMPLE", "takerFeeBps": 700 }
+{ "symbol": "MKT_EXAMPLE", "takerFeeBps": 700, "spec": { ... } }
 
 POST /v1/orders
 {
@@ -456,13 +652,48 @@ POST /v1/orders/:orderId/cancel
 POST /v1/markets/:marketId/close
 { "actorId": "..." }
 
-POST /v1/markets/:marketId/resolve
-{ "actorId": "...", "resolution": "VOID", "voidPriceCents": 50 }
-
 GET /v1/markets/:marketId/book
 GET /v1/markets/:marketId/positions?userId=...
 GET /v1/markets/:marketId/trades
 ```
+
+`POST /v1/markets` builds a draft with the optional spec and opens it. Without a
+spec it uses the documented default rulebook. `/v1/markets/drafts` creates a
+draft without opening it.
+
+M3:
+
+```http
+POST /v1/markets/drafts
+{ "symbol": "MKT_EXAMPLE", "actorId": "..." }
+
+PATCH /v1/markets/:marketId/spec
+{ "actorId": "...", "spec": {
+    "question": "...",
+    "primarySourceName": "...", "primarySourceUrl": "...",
+    "fallbackSourceName": "...", "fallbackSourceUrl": "...",
+    "resolutionTimezone": "UTC", "closeTime": "...",
+    "tieBreakRule": "...", "postponementRule": "...",
+    "cancellationRule": "void_at_price", "cancellationVoidPriceCents": 50,
+    "maxResolutionTime": "...", "disputeWindowMinutes": 1440,
+    "disputeDecisionDeadlineMinutes": 4320
+} }
+
+POST  /v1/markets/:marketId/open       { "actorId": "..." }
+POST  /v1/markets/:marketId/proposals  { "actorId": "...", "outcome": "YES", "evidenceUrl": "...", "notes": "..." }
+POST  /v1/markets/:marketId/disputes   { "actorId": "...", "reason": "..." }
+POST  /v1/markets/:marketId/disputes/decision
+      { "actorId": "...", "decision": "upheld|rejected", "outcome": "YES", "reasoning": "..." }
+POST  /v1/markets/:marketId/finalize   { "actorId": "..." }
+POST  /v1/markets/:marketId/void       { "actorId": "...", "reason": "..." }
+
+GET /v1/markets/:marketId/lifecycle
+GET /v1/markets/:marketId/log?afterSequence=0
+GET /v1/markets/:marketId/log/verify
+```
+
+Every money-moving request needs `Idempotency-Key`. Finalize deliberately
+ignores a request-supplied `now` and uses the database clock.
 
 Cent and share amounts are strings in JSON in both directions. First writes
 return `201`; idempotent replays return `200`. Domain error codes include
@@ -471,17 +702,21 @@ return `201`; idempotent replays return `200`. Domain error codes include
 `market_not_open`, `order_not_found`, `order_not_cancellable`,
 `market_already_resolved`, `reversal_would_negative_balance`,
 `reversal_of_reversal`, `transaction_already_reversed`, `account_not_found`,
-and `transaction_not_found`.
+and `transaction_not_found`. M3 adds `market_spec_error`,
+`admin_role_required`, `invalid_transition`, `dispute_error`,
+`conflict_of_interest`, and `public_log_integrity`.
 
-M2 has no authentication: the actor comes from the request (or is the seeded
-system user for faucet grants and admin resolution). M4 will replace that with
-authenticated actor identity, and its permission check must join the **same**
-database transaction as the ledger write.
+M2/M3 have no authentication: the actor comes from the request (or is the
+seeded system user for faucet grants and admin resolution). M4 will replace
+that with authenticated actor identity, and its permission check must join the
+**same** database transaction as the ledger write. Role checks in M3 are
+transaction-scoped admin-role lookups, not authentication.
 
 ## Tests and demos
 
-`npm test` resets the public schema, applies all seven migrations, and runs
-against real PostgreSQL.
+`npm test` resets the public schema, applies all ten migrations, and runs
+against real PostgreSQL. The fast tier runs fuzz with 50 cases and excludes the
+isolated 1000-position scale test.
 
 M1 coverage (30 tests): seed/system/currency checks; posting and replay;
 per-actor scoping and conflicts; canonical entry ordering; rollback on failed
@@ -492,7 +727,8 @@ sealing; app/owner tampering and truncation; account shape and locking; writer
 ownership; completed idempotency immutability; 100 concurrent same-key and 100
 distinct grants; Fastify serialization; reconciliation.
 
-M2 coverage (23 functional/scale tests plus a fuzz property):
+M2 coverage (22 functional tests plus a fuzz property, and an isolated scale
+test):
 
 - atomic market account creation and deferred completeness
 - buy/sell reservations and partial-fill reservation math
@@ -500,15 +736,38 @@ M2 coverage (23 functional/scale tests plus a fuzz property):
 - YES/NO mints and secondary transfers
 - self-trade prevention with explicit events
 - negative cash/share rejection
-- place/cancel/resolve idempotency, including concurrent same-key placement
+- place/cancel/finalize idempotency, including concurrent same-key placement
 - close/reject-new-orders behavior
 - YES, NO, and VOID settlement; the 100 YES at 60c acceptance case; the
   12,000-vs-10,000 collateral shortfall case that motivates VOID pricing
 - 120 concurrent orders with a clean reconciliation
-- a ~1,000-position settlement that prints its duration
+- a ~1,000-position settlement in the separate `test:scale` tier that prints its
+  duration
 - share-balance tamper detection and append-only share-row rejection
 - property/fuzz comparison against the independent reference model in
   `tests/reference-model.ts`, including explicit self-trade events
+
+M3 coverage (16 tests):
+
+- required spec fields, draft validation, and DB-enforced immutability after
+  open
+- every legal and illegal status transition, including emergency void
+- resolution with no dispute and a verifiable public log
+- upheld disputes overriding the proposal and rejected disputes keeping it
+- one dispute per market and conflict-of-interest rejection
+- timeout escalation with the cancellation price and `market_voids`
+- dispute decision-deadline auto-reject via `tick`
+- staleness alert written once for an overdue market
+- hash-chain verification after an owner-only tamper
+- participant redaction and public admin actors
+- role separation for creator/resolver/reviewer
+- exactly-once settlement under concurrent finalize
+- concurrent settlement of two markets
+- append-only audit with before/after state
+- HTTP finalize ignoring a caller-supplied `now`
+
+M2/M3 tests share `closeProposeFinalize`, which drives the full lifecycle and
+uses the injectable clock only inside tests.
 
 `npm run demo` is the M1 end-to-end demonstration: it runs the test suite,
 resets the ledger, posts a grant/reserve/reversal, attempts direct balance and
@@ -527,6 +786,19 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
 7. replays the same resolve key without paying twice and rejects new orders;
 8. prints the final reconciliation counts.
 
+`npm run demo:m3` resets the database, then:
+
+1. creates a draft market and proves it cannot open without a complete spec;
+2. writes the full spec, opens the market, and proves the spec is immutable;
+3. trades 100 YES/NO pairs, closes the market, and proposes YES;
+4. opens a participant dispute, has the reviewer reject it, and finalizes;
+5. prints the seven-entry public hash-chained log, redacting the participant;
+6. verifies the chain, attempts an app-role write (rejected), performs an
+   owner-level tamper inside a transaction, shows the verifier catching it, and
+   rolls back;
+7. prints the admin audit trail with before/after state;
+8. reconciles the full ledger and market close-out.
+
 ## Known limits (pre-real-money)
 
 - **Settlement runs in one database transaction.** On the local PostgreSQL 16
@@ -534,10 +806,19 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
   test budget is 30 s. This is acceptable for play money, but it is a known
   pre-real-money item: real-money scale needs batched or chunked settlement
   with resumable state, or a settlement worker outside the request path.
+- **The tick loop is a single process.** Production should run it as a
+  scheduled job or leader-elected worker. The market-level idempotency keys make
+  duplicate ticks safe, but a stalled process relies on the `tick_stale` alert.
+- **The public log is only as strong as the database owner.** An owner who can
+  disable triggers can rewrite rows; the verifier still detects the break, but
+  immutable external anchoring is future work.
+- **M3 captures surveillance data only.** No detection, scoring, or alerting
+  logic is implemented.
 
-## Explicit M2 non-goals
+## Explicit M3 non-goals
 
-No real money, deposits, withdrawals, payment processors, AMM, market spec
-fields, dispute flow, public event log, permissions/auth function, `/quote`
-endpoint, faucet changes, UI, or production deployment hardening. The internal
-`order_events` table is not the M3 public log.
+No permissions/auth function, `/quote` endpoint, faucet changes, UI, real
+money, deposits, withdrawals, payment processors, AMM, external log anchoring,
+or surveillance detection. The M3 public log is public-read only; writes are
+append-only and server-side. The internal `order_events` table remains separate
+from the public log.

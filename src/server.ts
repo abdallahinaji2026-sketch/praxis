@@ -15,16 +15,30 @@ import {
 import {
   cancelOrder,
   closeMarket,
-  createMarket,
   getOrderBook,
   getPositions,
   getTrades,
   placeOrder,
-  resolveMarket,
+  type MarketSpecInput,
   type Outcome,
   type Resolution,
   type Side,
 } from "./market.js";
+import {
+  createDraftMarket,
+  createOpenMarket,
+  decideDispute,
+  emergencyVoid,
+  finalizeResolution,
+  getMarketLifecycle,
+  getPublicLog,
+  openDispute,
+  openMarket,
+  proposeResolution,
+  startTickLoop,
+  updateMarketSpec,
+  verifyPublicLog,
+} from "./lifecycle.js";
 import { reconcile } from "./reconcile.js";
 import { createPool } from "./db.js";
 import { loadConfig } from "./config.js";
@@ -117,6 +131,77 @@ function resolutionFrom(value: unknown): Resolution {
     throw new ValidationError("resolution must be YES, NO, or VOID");
   }
   return value;
+}
+
+function positiveNumber(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    throw new ValidationError(`${field} must be a positive number`);
+  }
+  return value;
+}
+
+function specFromBody(value: unknown): MarketSpecInput {
+  const body = bodyObject(value);
+  const cancellationRule = body.cancellationRule;
+  if (
+    cancellationRule !== "void_at_price" &&
+    cancellationRule !== "last_trade_before_close"
+  ) {
+    throw new ValidationError(
+      "spec.cancellationRule must be void_at_price or last_trade_before_close"
+    );
+  }
+
+  return {
+    question: requiredString(body.question, "spec.question"),
+    primarySourceName: requiredString(
+      body.primarySourceName,
+      "spec.primarySourceName"
+    ),
+    primarySourceUrl: requiredString(body.primarySourceUrl, "spec.primarySourceUrl"),
+    fallbackSourceName: requiredString(
+      body.fallbackSourceName,
+      "spec.fallbackSourceName"
+    ),
+    fallbackSourceUrl: requiredString(
+      body.fallbackSourceUrl,
+      "spec.fallbackSourceUrl"
+    ),
+    resolutionTimezone: requiredString(
+      body.resolutionTimezone,
+      "spec.resolutionTimezone"
+    ),
+    closeTime: requiredString(body.closeTime, "spec.closeTime"),
+    tieBreakRule: requiredString(body.tieBreakRule, "spec.tieBreakRule"),
+    postponementRule: requiredString(
+      body.postponementRule,
+      "spec.postponementRule"
+    ),
+    cancellationRule,
+    cancellationVoidPriceCents:
+      cancellationRule === "void_at_price"
+        ? parsePriceCents(body.cancellationVoidPriceCents)
+        : undefined,
+    lastTradeFallbackPriceCents:
+      body.lastTradeFallbackPriceCents === undefined
+        ? undefined
+        : parsePriceCents(body.lastTradeFallbackPriceCents),
+    maxResolutionTime: requiredString(
+      body.maxResolutionTime,
+      "spec.maxResolutionTime"
+    ),
+    disputeWindowMinutes: positiveNumber(
+      body.disputeWindowMinutes,
+      "spec.disputeWindowMinutes"
+    ),
+    disputeDecisionDeadlineMinutes:
+      body.disputeDecisionDeadlineMinutes === undefined
+        ? undefined
+        : positiveNumber(
+            body.disputeDecisionDeadlineMinutes,
+            "spec.disputeDecisionDeadlineMinutes"
+          ),
+  };
 }
 
 export function buildServer(options: ServerOptions): FastifyInstance {
@@ -227,14 +312,79 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const symbol = requiredString(body.symbol, "symbol");
     const takerFeeBps =
       body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
+    const actorId =
+      body.actorId === undefined ? undefined : requiredString(body.actorId, "actorId");
+    const spec =
+      body.spec === undefined ? undefined : specFromBody(body.spec);
 
-    const market = await createMarket(pool, {
+    const market = await createOpenMarket(pool, {
       symbol,
       takerFeeBps,
-      status: "open",
+      actorId,
+      spec,
     });
 
     return reply.status(201).send(market);
+  });
+
+  app.post("/v1/markets/drafts", async (request, reply) => {
+    const body = bodyObject(request.body);
+    const symbol = requiredString(body.symbol, "symbol");
+    const takerFeeBps =
+      body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
+    const actorId =
+      body.actorId === undefined ? undefined : requiredString(body.actorId, "actorId");
+    const spec =
+      body.spec === undefined ? undefined : specFromBody(body.spec);
+
+    const market = await createDraftMarket(pool, {
+      symbol,
+      takerFeeBps,
+      actorId,
+      spec,
+    });
+
+    return reply.status(201).send(market);
+  });
+
+  app.patch("/v1/markets/:marketId/spec", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+    const spec = await updateMarketSpec(pool, {
+      actorId: requiredString(body.actorId, "actorId"),
+      marketId,
+      spec: specFromBody(body.spec),
+    });
+    return { status: "draft", spec };
+  });
+
+  app.post("/v1/markets/:marketId/open", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+    return openMarket(pool, {
+      actorId: requiredString(body.actorId, "actorId"),
+      marketId,
+    });
+  });
+
+  app.get("/v1/markets/:marketId/lifecycle", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    return getMarketLifecycle(pool, marketId);
+  });
+
+  app.get("/v1/markets/:marketId/log", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    const { afterSequence } = request.query as { afterSequence?: string };
+    return {
+      entries: await getPublicLog(pool, marketId, {
+        afterSequence: afterSequence === undefined ? 0 : Number(afterSequence),
+      }),
+    };
+  });
+
+  app.get("/v1/markets/:marketId/log/verify", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    return verifyPublicLog(pool, marketId);
   });
 
   app.post("/v1/orders", async (request, reply) => {
@@ -279,22 +429,84 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return reply.status(replayed ? 200 : 200).send(result);
   });
 
-  app.post("/v1/markets/:marketId/resolve", async (request, reply) => {
+  app.post("/v1/markets/:marketId/proposals", async (request, reply) => {
     const { marketId } = request.params as { marketId: string };
     const body = bodyObject(request.body);
-    const resolution = resolutionFrom(body.resolution);
-    const voidPriceCents =
-      body.voidPriceCents === undefined ? undefined : Number(body.voidPriceCents);
 
-    const { result, replayed } = await resolveMarket(pool, {
+    const { result, replayed } = await proposeResolution(pool, {
       actorId: requiredString(body.actorId, "actorId"),
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
-      resolution,
-      voidPriceCents,
+      outcome: resolutionFrom(body.outcome),
+      evidenceUrl: requiredString(body.evidenceUrl, "evidenceUrl"),
+      notes: requiredString(body.notes, "notes"),
     });
 
     return reply.status(replayed ? 200 : 201).send(result);
+  });
+
+  app.post("/v1/markets/:marketId/disputes", async (request, reply) => {
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+
+    const { result, replayed } = await openDispute(pool, {
+      actorId: requiredString(body.actorId, "actorId"),
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      marketId,
+      reason: requiredString(body.reason, "reason"),
+    });
+
+    return reply.status(replayed ? 200 : 201).send(result);
+  });
+
+  app.post("/v1/markets/:marketId/disputes/decision", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+    const decision = body.decision;
+    if (decision !== "upheld" && decision !== "rejected") {
+      throw new ValidationError("decision must be upheld or rejected");
+    }
+
+    const { result } = await decideDispute(pool, {
+      actorId: requiredString(body.actorId, "actorId"),
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      marketId,
+      decision,
+      outcome:
+        body.outcome === undefined ? undefined : resolutionFrom(body.outcome),
+      reasoning: requiredString(body.reasoning, "reasoning"),
+    });
+
+    return result;
+  });
+
+  app.post("/v1/markets/:marketId/finalize", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+
+    // A caller-supplied `now` is deliberately ignored. Production finalization
+    // and the tick scheduler use the database clock only.
+    const { result } = await finalizeResolution(pool, {
+      actorId: requiredString(body.actorId, "actorId"),
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      marketId,
+    });
+
+    return result;
+  });
+
+  app.post("/v1/markets/:marketId/void", async (request) => {
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+
+    const { result } = await emergencyVoid(pool, {
+      actorId: requiredString(body.actorId, "actorId"),
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      marketId,
+      reason: requiredString(body.reason, "reason"),
+    });
+
+    return result;
   });
 
   app.get("/v1/markets/:marketId/book", async (request) => {
@@ -345,11 +557,15 @@ if (invokedPath === import.meta.url) {
   const config = loadConfig();
   const pool = createPool(config.appDatabaseUrl, "praxis-api");
   const app = buildServer({ pool, logger: true });
+  const stopTickLoop = startTickLoop(pool, {
+    onError: (error) => app.log.error(error),
+  });
 
   await app.listen({ host: config.host, port: config.port });
 
   const shutdown = async (signal: string) => {
     app.log.info({ signal }, "shutting down");
+    stopTickLoop();
     await app.close();
     await pool.end();
     process.exit(0);

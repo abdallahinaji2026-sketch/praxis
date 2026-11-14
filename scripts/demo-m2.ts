@@ -7,12 +7,13 @@ import { createPool } from "../src/db.js";
 import { resetDatabase } from "../src/dev.js";
 import { LedgerError, postLedgerTransaction } from "../src/ledger.js";
 import {
+  closeMarket,
   createMarket,
   getTrades,
   placeOrder,
-  resolveMarket,
   type Outcome,
 } from "../src/market.js";
+import { finalizeResolution, proposeResolution } from "../src/lifecycle.js";
 import { runMigrations } from "../src/migrate.js";
 import { reconcile } from "../src/reconcile.js";
 
@@ -279,18 +280,32 @@ async function main(): Promise<void> {
       "resting buy reserved 10 x (20c limit + 2c fee buffer) = 220 cents"
     );
 
-    const resolveKey = randomUUID();
-    const settled = await resolveMarket(appPool, {
+    const closed = await closeMarket(appPool, {
       actorId: SYSTEM_USER_ID,
-      idempotencyKey: resolveKey,
+      idempotencyKey: randomUUID(),
       marketId: market.marketId,
-      resolution: "VOID",
-      voidPriceCents: 50,
     });
     check(
-      settled.result.cancelledOrderIds.includes(resting.result.order.id),
-      "resolution cancelled the resting order before paying positions"
+      closed.result.cancelledOrderIds.includes(resting.result.order.id),
+      "closing the market cancelled the resting order before paying positions"
     );
+
+    await proposeResolution(appPool, {
+      actorId: "00000000-0000-0000-0000-000000000003",
+      idempotencyKey: randomUUID(),
+      marketId: market.marketId,
+      outcome: "VOID",
+      evidenceUrl: "https://example.com/demo-void",
+      notes: "Demo event was cancelled",
+    });
+
+    const resolveKey = randomUUID();
+    const settled = await finalizeResolution(appPool, {
+      actorId: "00000000-0000-0000-0000-000000000003",
+      idempotencyKey: resolveKey,
+      marketId: market.marketId,
+      effectiveNow: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+    });
     check(
       settled.result.settlement.totalPairs === "100" &&
         settled.result.settlement.totalPayoutCents === "10000",
@@ -306,12 +321,10 @@ async function main(): Promise<void> {
       "Carol and Bob received their VOID payouts; Alice's reservation was released"
     );
 
-    const replay = await resolveMarket(appPool, {
-      actorId: SYSTEM_USER_ID,
+    const replay = await finalizeResolution(appPool, {
+      actorId: "00000000-0000-0000-0000-000000000003",
       idempotencyKey: resolveKey,
       marketId: market.marketId,
-      resolution: "VOID",
-      voidPriceCents: 50,
     });
     let sameSettlement = true;
     try {
@@ -322,7 +335,7 @@ async function main(): Promise<void> {
     }
     check(
       replay.replayed && sameSettlement,
-      "exact resolve replay returned the stored settlement without paying twice"
+      "exact finalize replay returned the stored settlement without paying twice"
     );
 
     await expectFailure("order placement after resolution", () =>
