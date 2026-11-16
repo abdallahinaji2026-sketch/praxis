@@ -813,6 +813,156 @@ describe("M3 concurrency and audit", () => {
   });
 });
 
+describe("M3 hardening", () => {
+  it("captures append-only surveillance data for orders and trades", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+
+    const events = await ownerPool.query<{
+      event_type: string;
+      user_id: string | null;
+      order_id: string | null;
+      trade_id: string | null;
+    }>(
+      `SELECT event_type::text AS event_type, user_id, order_id, trade_id
+         FROM surveillance_events
+        WHERE market_id = $1
+        ORDER BY id`,
+      [marketId]
+    );
+    const types = events.rows.map((row) => row.event_type);
+    expect(types.filter((type) => type === "order_placed")).toHaveLength(2);
+    expect(types).toContain("order_updated");
+    expect(types).toContain("trade");
+    expect(
+      events.rows.some(
+        (row) =>
+          row.event_type === "order_placed" &&
+          row.user_id === yesUser!.userId &&
+          row.order_id !== null
+      )
+    ).toBe(true);
+    expect(
+      events.rows.some(
+        (row) => row.event_type === "trade" && row.trade_id !== null
+      )
+    ).toBe(true);
+
+    await expect(
+      appPool.query(
+        `UPDATE surveillance_events SET details = '{"tampered":true}'::jsonb
+          WHERE market_id = $1`,
+        [marketId]
+      )
+    ).rejects.toBeTruthy();
+  });
+
+  it("processes a due market once under repeated and concurrent ticks", async () => {
+    const first = await makeOpen({
+      closeTime: new Date(Date.now() + 5_000).toISOString(),
+      maxResolutionTime: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const firstTick = await tick(appPool, { now: new Date(Date.now() + 6_000) });
+    expect(
+      firstTick.actions.some(
+        (action) =>
+          action.marketId === first && action.phase === "close" && action.changed
+      )
+    ).toBe(true);
+
+    const repeated = await tick(appPool, {
+      now: new Date(Date.now() + 6_000),
+    });
+    expect(
+      repeated.actions.some(
+        (action) => action.marketId === first && action.phase === "close"
+      )
+    ).toBe(false);
+
+    const second = await makeOpen({
+      closeTime: new Date(Date.now() + 5_000).toISOString(),
+      maxResolutionTime: new Date(Date.now() + 60_000).toISOString(),
+    });
+    const [left, right] = await Promise.all([
+      tick(appPool, { now: new Date(Date.now() + 6_000) }),
+      tick(appPool, { now: new Date(Date.now() + 6_000) }),
+    ]);
+    expect(left.errors).toEqual([]);
+    expect(right.errors).toEqual([]);
+    const closeActions = [...left.actions, ...right.actions].filter(
+      (action) => action.marketId === second && action.phase === "close"
+    );
+    expect(closeActions.filter((action) => action.changed)).toHaveLength(1);
+
+    const lifecycle = await getMarketLifecycle(appPool, second);
+    expect(lifecycle.status).toBe("closed");
+    const log = await getPublicLog(appPool, second);
+    expect(
+      log.filter((entry) => entry.event_type === "market_closed")
+    ).toHaveLength(1);
+  });
+
+  it("snapshots the last trade price for VOID and falls back without a trade", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const traded = await makeOpen({
+      cancellationRule: "last_trade_before_close",
+      lastTradeFallbackPriceCents: 50,
+    });
+    // The NO order rests first; the YES taker mints at 100 - 40 = 60.
+    await placeOrder(appPool, {
+      actorId: noUser!.userId,
+      idempotencyKey: key(),
+      marketId: traded,
+      side: "buy",
+      outcome: "NO",
+      priceCents: 40,
+      quantity: 10n,
+    });
+    await placeOrder(appPool, {
+      actorId: yesUser!.userId,
+      idempotencyKey: key(),
+      marketId: traded,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 60,
+      quantity: 10n,
+    });
+
+    await closeAndPropose(traded, "VOID");
+    const tradedLifecycle = await getMarketLifecycle(appPool, traded);
+    expect(tradedLifecycle.proposal?.settlementPriceCents).toBe(60);
+    const tradedFinal = await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId: traded,
+      effectiveNow: afterDisputeWindow(),
+    });
+    expect(tradedFinal.result.status).toBe("voided");
+    expect(tradedFinal.result.settlement.settlementPriceCents).toBe(60);
+    expect(tradedFinal.result.settlement.totalPayoutCents).toBe("1000");
+    expect((await getMarketLifecycle(appPool, traded)).voidRecord?.source).toBe(
+      "proposal"
+    );
+
+    const untraded = await makeOpen({
+      cancellationRule: "last_trade_before_close",
+      lastTradeFallbackPriceCents: 47,
+    });
+    await closeAndPropose(untraded, "VOID");
+    const untradedLifecycle = await getMarketLifecycle(appPool, untraded);
+    expect(untradedLifecycle.proposal?.settlementPriceCents).toBe(47);
+    const untradedFinal = await finalizeResolution(appPool, {
+      actorId: RESOLVER_BOT_ID,
+      idempotencyKey: key(),
+      marketId: untraded,
+      effectiveNow: afterDisputeWindow(),
+    });
+    expect(untradedFinal.result.settlement.settlementPriceCents).toBe(47);
+    expect(untradedFinal.result.settlement.totalPairs).toBe("0");
+  });
+});
+
 describe("M3 HTTP surface", () => {
   it("ignores a public now field and uses the database clock", async () => {
     const [yesUser, noUser] = await fund(2);

@@ -1,7 +1,10 @@
 # M3 schema proposal — market spec, resolution lifecycle, public log, disputes, audit
 
-Status: **revised after approval of decisions 1–10 and additions 11–13.
-No M3 migration or M3 code has been written. Awaiting final sign-off.**
+Status: **implemented and verified.** The shipped schema lives in
+`migrations/008_m3_schema.sql` through `010_m3_privileges.sql`, the service in
+`src/lifecycle.ts`, and the coverage in `tests/m3-lifecycle.test.ts`. This
+document remains the design rationale and sign-off record; the README describes
+the final runtime behavior.
 
 This document covers the database design for M3 on top of the approved M1/M2
 schema. It deliberately keeps M2 accounting untouched: M3 resolution still

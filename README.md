@@ -747,7 +747,7 @@ test):
 - property/fuzz comparison against the independent reference model in
   `tests/reference-model.ts`, including explicit self-trade events
 
-M3 coverage (16 tests):
+M3 coverage (19 tests):
 
 - required spec fields, draft validation, and DB-enforced immutability after
   open
@@ -756,14 +756,17 @@ M3 coverage (16 tests):
 - upheld disputes overriding the proposal and rejected disputes keeping it
 - one dispute per market and conflict-of-interest rejection
 - timeout escalation with the cancellation price and `market_voids`
+- VOID at the last trade price, including the no-trade fallback
 - dispute decision-deadline auto-reject via `tick`
 - staleness alert written once for an overdue market
+- repeated and concurrent `tick` calls processing each due market once
 - hash-chain verification after an owner-only tamper
 - participant redaction and public admin actors
 - role separation for creator/resolver/reviewer
 - exactly-once settlement under concurrent finalize
 - concurrent settlement of two markets
 - append-only audit with before/after state
+- append-only surveillance capture for orders and trades
 - HTTP finalize ignoring a caller-supplied `now`
 
 M2/M3 tests share `closeProposeFinalize`, which drives the full lifecycle and
