@@ -76,7 +76,9 @@ async function createDemoUser(appPool: Pool): Promise<DemoUser> {
   ]);
   await appPool.query(
     `UPDATE user_profiles
-        SET kyc_status = 'verified', kyc_verified_at = clock_timestamp()
+        SET residency_region = 'NV',
+            kyc_status = 'verified',
+            kyc_verified_at = clock_timestamp()
       WHERE user_id = $1`,
     [userId]
   );

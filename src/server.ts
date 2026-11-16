@@ -52,13 +52,17 @@ import {
   authenticateRequest,
   getProfile,
   issueSession,
-  locationFromHeader,
+  locationFromHeaders,
+  login,
   revokeAllSessions,
   revokeSession,
+  rotateSession,
+  signup,
   updateKyc,
   updateSelfProfile,
   type AuthSession,
 } from "./auth.js";
+import { FixedWindowRateLimiter, RateLimitError } from "./rateLimit.js";
 import {
   PermissionDeniedError,
   assertCanDeposit,
@@ -267,6 +271,18 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ...options.auth,
   };
   const app = Fastify({ logger: options.logger ?? false });
+  const loginIpLimiter = new FixedWindowRateLimiter(
+    auth.loginRateLimitPerMinute,
+    60_000
+  );
+  const loginHandleLimiter = new FixedWindowRateLimiter(
+    auth.loginRateLimitPerMinute,
+    60_000
+  );
+  const signupIpLimiter = new FixedWindowRateLimiter(
+    auth.signupRateLimitPerHour,
+    3_600_000
+  );
 
   async function requireActor(
     request: FastifyRequest
@@ -274,13 +290,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return authenticateRequest(pool, request.headers.authorization);
   }
 
-  function locationFor(request: FastifyRequest): string | null {
-    if (auth.trustedCountryHeader === null) {
-      return null;
-    }
-    return locationFromHeader(
-      request.headers[auth.trustedCountryHeader],
-      auth.trustedCountryHeader
+  /**
+   * Location is taken only from headers named in server configuration. The
+   * client can never supply these through a request body or query string.
+   */
+  function locationFor(request: FastifyRequest): {
+    country: string | null;
+    region: string | null;
+  } {
+    return locationFromHeaders(
+      auth.trustedCountryHeader === null
+        ? undefined
+        : request.headers[auth.trustedCountryHeader],
+      auth.trustedCountryHeader,
+      auth.trustedRegionHeader === null
+        ? undefined
+        : request.headers[auth.trustedRegionHeader],
+      auth.trustedRegionHeader
     );
   }
 
@@ -297,10 +323,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     request: FastifyRequest,
     marketId: string
   ): Promise<PermissionDecision> {
+    const location = locationFor(request);
     const decision = await evaluatePermissions(pool, {
       userId: actor.userId,
       marketId,
-      locationCountry: locationFor(request),
+      locationCountry: location.country,
+      locationRegion: location.region,
     });
     if (!decision.can_view_market) {
       throw new PermissionDeniedError(
@@ -315,6 +343,112 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // -------------------------------------------------------------------------
   // Authentication and self-service identity
   // -------------------------------------------------------------------------
+
+  /**
+   * First-party signup. New accounts are unverified by default: a session is
+   * not trading permission. The caller receives an opaque bearer token once.
+   */
+  app.post("/v1/auth/signup", async (request, reply) => {
+    if (!signupIpLimiter.consume(request.ip)) {
+      throw new RateLimitError();
+    }
+    const body = bodyObject(request.body);
+    const result = await signup(pool, {
+      handle: requiredString(body.handle, "handle"),
+      password: body.password as string,
+      residencyCountry:
+        body.residencyCountry === undefined
+          ? undefined
+          : requiredString(body.residencyCountry, "residencyCountry"),
+      residencyRegion:
+        body.residencyRegion === undefined
+          ? undefined
+          : body.residencyRegion === null
+            ? null
+            : requiredString(body.residencyRegion, "residencyRegion"),
+      dateOfBirth:
+        body.dateOfBirth === undefined
+          ? undefined
+          : body.dateOfBirth === null
+            ? null
+            : requiredString(body.dateOfBirth, "dateOfBirth"),
+      ttlSeconds: auth.sessionTtlSeconds,
+      passwordMinLength: auth.passwordMinLength,
+      userAgent: request.headers["user-agent"] ?? null,
+      ip: request.ip,
+    });
+
+    return reply.status(201).send({
+      token: result.session.token,
+      tokenType: "Bearer",
+      sessionId: result.session.sessionId,
+      userId: result.user.id,
+      handle: result.user.handle,
+      issuedAt: result.session.issuedAt.toISOString(),
+      expiresAt: result.session.expiresAt.toISOString(),
+      profile: result.profile,
+    });
+  });
+
+  /**
+   * Login. Unknown handles, wrong passwords, and locked accounts return the
+   * same 401 invalid_credentials response. Only the rate limiter (429) is
+   * distinguishable before the account lookup.
+   */
+  app.post("/v1/auth/login", async (request) => {
+    if (!loginIpLimiter.consume(request.ip)) {
+      throw new RateLimitError();
+    }
+    const body = bodyObject(request.body);
+    const handleKey =
+      typeof body.handle === "string" ? body.handle.trim().toLowerCase() : "";
+    if (!loginHandleLimiter.consume(`handle:${handleKey}`)) {
+      throw new RateLimitError();
+    }
+
+    const result = await login(pool, {
+      handle: requiredString(body.handle, "handle"),
+      password: body.password as string,
+      ttlSeconds: auth.sessionTtlSeconds,
+      maxFailures: auth.loginMaxFailures,
+      lockoutSeconds: auth.lockoutSeconds,
+      userAgent: request.headers["user-agent"] ?? null,
+      ip: request.ip,
+    });
+
+    return {
+      token: result.session.token,
+      tokenType: "Bearer",
+      sessionId: result.session.sessionId,
+      userId: result.user.id,
+      handle: result.user.handle,
+      issuedAt: result.session.issuedAt.toISOString(),
+      expiresAt: result.session.expiresAt.toISOString(),
+      profile: result.profile,
+    };
+  });
+
+  /**
+   * Rotate the presented session: the old token is revoked and a new one is
+   * issued in one transaction. The old token stops working after commit.
+   */
+  app.post("/v1/auth/rotate", async (request) => {
+    const issued = await rotateSession(pool, {
+      authorization: request.headers.authorization,
+      ttlSeconds: auth.sessionTtlSeconds,
+      userAgent: request.headers["user-agent"] ?? null,
+      ip: request.ip,
+    });
+    return {
+      token: issued.token,
+      tokenType: "Bearer",
+      sessionId: issued.sessionId,
+      userId: issued.userId,
+      rotatedFrom: issued.rotatedFrom,
+      issuedAt: issued.issuedAt.toISOString(),
+      expiresAt: issued.expiresAt.toISOString(),
+    };
+  });
 
   app.post("/v1/auth/dev-session", async (request, reply) => {
     if (!auth.developmentIssuer) {
@@ -366,9 +500,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ]);
     const row = user.rows[0];
     const profile = await getProfile(pool, actor.userId);
+    const location = locationFor(request);
     const permissions = await evaluatePermissions(pool, {
       userId: actor.userId,
-      locationCountry: locationFor(request),
+      locationCountry: location.country,
+      locationRegion: location.region,
     });
     return {
       user: row
@@ -401,6 +537,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         body.residencyCountry === undefined
           ? undefined
           : requiredString(body.residencyCountry, "residencyCountry"),
+      residencyRegion:
+        body.residencyRegion === undefined
+          ? undefined
+          : body.residencyRegion === null
+            ? null
+            : requiredString(body.residencyRegion, "residencyRegion"),
       dateOfBirth:
         body.dateOfBirth === undefined
           ? undefined
@@ -410,11 +552,36 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     });
   });
 
+  /**
+   * Real-money funding is permanently unavailable in this play-money release.
+   * These routes exist so the deny is an explicit, stable API response rather
+   * than an absent endpoint. `faucet-grants` is the only simulated funding path.
+   */
+  app.post("/v1/wallet/deposits", async (request) => {
+    await requireActor(request);
+    throw new LedgerError(
+      "Real-money deposits are not enabled in this release",
+      "real_money_not_enabled",
+      403
+    );
+  });
+
+  app.post("/v1/wallet/withdrawals", async (request) => {
+    await requireActor(request);
+    throw new LedgerError(
+      "Real-money withdrawals are not enabled in this release",
+      "real_money_not_enabled",
+      403
+    );
+  });
+
   app.get("/v1/me/wallet", async (request) => {
     const actor = await requireActor(request);
+    const location = locationFor(request);
     const permission = await evaluatePermissions(pool, {
       userId: actor.userId,
-      locationCountry: locationFor(request),
+      locationCountry: location.country,
+      locationRegion: location.region,
     });
     if (!permission.can_view_wallet) {
       throw new PermissionDeniedError("The wallet is not available for this account");
@@ -445,6 +612,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       can_deposit: permission.can_deposit,
       can_withdraw: permission.can_withdraw,
       can_receive_payout: permission.can_receive_payout,
+      real_money_enabled: false,
+      real_money_error: "real_money_not_enabled",
       restriction_reason: permission.restriction_reason,
       currency: "PLAY",
       availableCents: available?.balance_cents ?? "0",
@@ -481,6 +650,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         body.residencyCountry === undefined
           ? undefined
           : requiredString(body.residencyCountry, "residencyCountry"),
+      residencyRegion:
+        body.residencyRegion === undefined
+          ? undefined
+          : body.residencyRegion === null
+            ? null
+            : requiredString(body.residencyRegion, "residencyRegion"),
     });
   });
 
@@ -494,9 +669,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     if (query.scope !== undefined && !marketScopes.has(query.scope)) {
       throw new ValidationError("scope must be all, global, or local");
     }
+    const location = locationFor(request);
     return listVisibleMarkets(pool, {
       userId: actor.userId,
-      locationCountry: locationFor(request),
+      locationCountry: location.country,
+      locationRegion: location.region,
       scope: (query.scope ?? "all") as "all" | "global" | "local",
     });
   });
@@ -504,10 +681,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/v1/markets/:marketId/eligibility", async (request) => {
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
+    const location = locationFor(request);
     return evaluatePermissions(pool, {
       userId: actor.userId,
       marketId,
-      locationCountry: locationFor(request),
+      locationCountry: location.country,
+      locationRegion: location.region,
     });
   });
 
@@ -528,11 +707,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/v1/markets/:marketId/positions", async (request) => {
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
-    const requestLocation = locationFor(request);
+    const location = locationFor(request);
     const decision = await evaluatePermissions(pool, {
       userId: actor.userId,
       marketId,
-      locationCountry: requestLocation,
+      locationCountry: location.country,
+      locationRegion: location.region,
     });
     if (!decision.can_view_market) {
       throw new PermissionDeniedError(
@@ -799,6 +979,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.post("/v1/orders", async (request, reply) => {
     const actor = await requireActor(request);
     const body = bodyObject(request.body);
+    const location = locationFor(request);
 
     const { result, replayed } = await placeOrder(pool, {
       actorId: actor.userId,
@@ -808,7 +989,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       outcome: outcomeFrom(body.outcome),
       priceCents: parsePriceCents(body.priceCents),
       quantity: parsePositiveInteger(body.quantity, "quantity"),
-      locationCountry: locationFor(request),
+      locationCountry: location.country,
+      locationRegion: location.region,
     });
 
     return reply.status(replayed ? 200 : 201).send(result);

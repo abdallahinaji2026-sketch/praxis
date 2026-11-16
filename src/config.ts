@@ -1,10 +1,22 @@
 export interface AuthConfig {
   /** Lifetime of newly issued opaque bearer sessions. */
   sessionTtlSeconds: number;
-  /** Only this trusted proxy header may supply actual location. */
+  /** Only this trusted proxy header may supply actual country. */
   trustedCountryHeader: string | null;
+  /** Only this trusted proxy header may supply actual state/region. */
+  trustedRegionHeader: string | null;
   /** Development-only username-less session issuer. Disable in production. */
   developmentIssuer: boolean;
+  /** Minimum first-party password length. */
+  passwordMinLength: number;
+  /** Failed logins before a temporary account lock. */
+  loginMaxFailures: number;
+  /** Account lock duration after too many failed logins. */
+  lockoutSeconds: number;
+  /** Login attempts allowed per IP and per handle in one minute. */
+  loginRateLimitPerMinute: number;
+  /** Signup attempts allowed per IP in one hour. */
+  signupRateLimitPerHour: number;
 }
 
 export interface Config {
@@ -31,33 +43,90 @@ function parseBoolean(value: string | undefined, field: string): boolean | null 
   throw new Error(`${field} must be true/false or 1/0`);
 }
 
+function parseInteger(
+  value: string | undefined,
+  field: string,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  const parsed = Number(value ?? fallback);
+  if (!Number.isInteger(parsed) || parsed < min || parsed > max) {
+    throw new Error(`${field} must be an integer between ${min} and ${max}`);
+  }
+  return parsed;
+}
+
+function parseHeader(value: string | undefined, field: string): string | null {
+  if (value === undefined || value.trim() === "") {
+    return null;
+  }
+  const header = value.trim().toLowerCase();
+  if (!/^[a-z0-9-]+$/.test(header)) {
+    throw new Error(`${field} must be a valid HTTP header name`);
+  }
+  return header;
+}
+
 export function loadAuthConfig(): AuthConfig {
-  const ttl = Number(process.env.AUTH_SESSION_TTL_SECONDS ?? "604800");
-  if (!Number.isInteger(ttl) || ttl < 1 || ttl > 31_536_000) {
-    throw new Error(
-      "AUTH_SESSION_TTL_SECONDS must be an integer between 1 and 31536000"
-    );
-  }
-
-  const headerValue = process.env.AUTH_TRUSTED_COUNTRY_HEADER;
-  const header =
-    headerValue === undefined || headerValue.trim() === ""
-      ? null
-      : headerValue.trim().toLowerCase();
-  if (header !== null && !/^[a-z0-9-]+$/.test(header)) {
-    throw new Error("AUTH_TRUSTED_COUNTRY_HEADER must be a valid HTTP header name");
-  }
-
   const configuredIssuer = parseBoolean(
     process.env.AUTH_DEV_SESSION_ISSUER,
     "AUTH_DEV_SESSION_ISSUER"
   );
 
   return {
-    sessionTtlSeconds: ttl,
-    trustedCountryHeader: header,
+    sessionTtlSeconds: parseInteger(
+      process.env.AUTH_SESSION_TTL_SECONDS,
+      "AUTH_SESSION_TTL_SECONDS",
+      604_800,
+      1,
+      31_536_000
+    ),
+    trustedCountryHeader: parseHeader(
+      process.env.AUTH_TRUSTED_COUNTRY_HEADER,
+      "AUTH_TRUSTED_COUNTRY_HEADER"
+    ),
+    trustedRegionHeader: parseHeader(
+      process.env.AUTH_TRUSTED_REGION_HEADER,
+      "AUTH_TRUSTED_REGION_HEADER"
+    ),
     developmentIssuer:
       configuredIssuer ?? process.env.NODE_ENV !== "production",
+    passwordMinLength: parseInteger(
+      process.env.AUTH_PASSWORD_MIN_LENGTH,
+      "AUTH_PASSWORD_MIN_LENGTH",
+      12,
+      8,
+      128
+    ),
+    loginMaxFailures: parseInteger(
+      process.env.AUTH_LOGIN_MAX_FAILURES,
+      "AUTH_LOGIN_MAX_FAILURES",
+      5,
+      1,
+      100
+    ),
+    lockoutSeconds: parseInteger(
+      process.env.AUTH_LOCKOUT_SECONDS,
+      "AUTH_LOCKOUT_SECONDS",
+      900,
+      1,
+      86_400
+    ),
+    loginRateLimitPerMinute: parseInteger(
+      process.env.AUTH_LOGIN_RATE_LIMIT_PER_MINUTE,
+      "AUTH_LOGIN_RATE_LIMIT_PER_MINUTE",
+      20,
+      1,
+      100_000
+    ),
+    signupRateLimitPerHour: parseInteger(
+      process.env.AUTH_SIGNUP_RATE_LIMIT_PER_HOUR,
+      "AUTH_SIGNUP_RATE_LIMIT_PER_HOUR",
+      10,
+      1,
+      100_000
+    ),
   };
 }
 

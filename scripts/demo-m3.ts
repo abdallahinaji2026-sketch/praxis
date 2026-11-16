@@ -86,7 +86,9 @@ async function createDemoUser(pool: Pool): Promise<DemoUser> {
   ]);
   await pool.query(
     `UPDATE user_profiles
-        SET kyc_status = 'verified', kyc_verified_at = clock_timestamp()
+        SET residency_region = 'NV',
+            kyc_status = 'verified',
+            kyc_verified_at = clock_timestamp()
       WHERE user_id = $1`,
     [userId]
   );
@@ -141,7 +143,7 @@ async function main(): Promise<void> {
   console.log("=== 1. Reset and migrate ===\n");
   await resetDatabase(ownerDatabaseUrl);
   await runMigrations(ownerDatabaseUrl);
-  pass("database reset and all 13 migrations applied");
+  pass("database reset and all 15 migrations applied");
 
   const ownerPool = createPool(ownerDatabaseUrl, "praxis-demo3-owner");
   const appPool = createPool(appDatabaseUrl, "praxis-demo3-app");

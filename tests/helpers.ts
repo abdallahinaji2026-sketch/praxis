@@ -26,6 +26,7 @@ export interface TestUser {
 export interface CreateUserOptions {
   verified?: boolean;
   residencyCountry?: string;
+  residencyRegion?: string | null;
   dailyTradeLimitCents?: bigint | null;
 }
 
@@ -38,18 +39,30 @@ export async function createUser(
   const reservedAccountId = randomUUID();
   const handle = `user_${userId.replace(/-/g, "").slice(0, 20)}`;
   const verified = options.verified ?? true;
+  const residencyCountry = options.residencyCountry ?? "US";
+  // US policy is state-level and fail-closed. Test users default to US-NV so
+  // they are eligible for every seeded product; a caller may pass `null`
+  // explicitly to prove that a missing state is denied.
+  const residencyRegion =
+    options.residencyRegion === undefined
+      ? residencyCountry === "US"
+        ? "NV"
+        : null
+      : options.residencyRegion;
 
   await pool.query("INSERT INTO users (id, handle) VALUES ($1, $2)", [userId, handle]);
   await pool.query(
     `UPDATE user_profiles
         SET residency_country = $2,
-            kyc_status = $3::kyc_status,
-            kyc_verified_at = CASE WHEN $3 = 'verified' THEN clock_timestamp() ELSE NULL END,
-            daily_trade_limit_cents = $4
+            residency_region = $3,
+            kyc_status = $4::kyc_status,
+            kyc_verified_at = CASE WHEN $4 = 'verified' THEN clock_timestamp() ELSE NULL END,
+            daily_trade_limit_cents = $5
       WHERE user_id = $1`,
     [
       userId,
-      options.residencyCountry ?? "US",
+      residencyCountry,
+      residencyRegion,
       verified ? "verified" : "unverified",
       options.dailyTradeLimitCents === undefined
         ? null

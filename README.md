@@ -7,9 +7,13 @@ public hash-chained event log, and an append-only admin audit trail. M4 adds
 authenticated actor identity and server-authoritative permissions: every market
 and money surface answers who is asking, what they may do in their jurisdiction
 and circumstances, and enforces the answer inside the same database transaction
-as the write. Everything is **play money only**: `currency` has exactly one
-value, `PLAY`. There are no real payments, deposits, withdrawals, AMMs, or UI in
-these milestones.
+as the write. M4 includes first-party signup/login with Argon2id passwords,
+rate limiting, database-backed lockout, rotating opaque sessions, and
+state/region-level jurisdiction policy (US policy is keyed by state, not by a
+country-wide default). Everything is **play money only**: `currency` has
+exactly one value, `PLAY`. Real-money deposits and withdrawals are permanently
+denied as `real_money_not_enabled`, and there are no payment rails, AMMs, or UI
+in these milestones.
 
 ## What is implemented
 
@@ -69,30 +73,43 @@ M3:
 
 M4:
 
+- First-party signup and login with Argon2id password hashes (19 MiB, t=2,
+  p=1), a 12-character default minimum, generic `401 invalid_credentials`
+  responses, database-backed lockout, and fixed-window rate limits.
 - Opaque bearer sessions. Only a SHA-256 digest of the token is stored; expired
-  and revoked sessions are indistinguishable to callers. Session issuance is a
-  development-only endpoint, ready to be replaced by an identity provider.
+  and revoked sessions are indistinguishable to callers. Sessions rotate
+  atomically, revoking the old token and linking `rotated_from`. The
+  development issuer remains a separate, production-disabled path.
 - An authenticated actor on every protected route. A request-body `actorId` is
   ignored, and the actor used for orders, ledger, and lifecycle actions comes
   from the session.
-- Per-account profiles with KYC state, verified residency, date of birth,
-  withdrawal status, and an optional daily trade limit.
+- Per-account profiles with KYC state, verified country and state/region,
+  date of birth, withdrawal status, and an optional daily trade limit.
 - A single permission evaluator that computes `can_view_market`, `can_simulate`,
   `can_trade`, `can_deposit`, `can_withdraw`, `can_view_wallet`,
-  `can_receive_payout`, eligibility, and `restriction_reason` from database
-  state. UI flags are only a projection of this result.
-- Jurisdiction policy per country and product type, checked against both
-  verified residency and an optional trusted actual-location header. A missing
-  policy is a deny.
+  `can_receive_payout`, eligibility, `real_money_enabled`, and
+  `restriction_reason` from database state. UI flags are only a projection of
+  this result.
+- Jurisdiction policy keyed by country, region/state, and product type
+  (`US-NV`, not a US-wide row). US policy has no `*` row; a US profile without
+  a verified state fails closed. Policy is checked against both verified
+  residency and an optional trusted actual-location header. A missing policy is
+  a deny.
 - Global and local market visibility. Local markets are exposed only to the
-  effective country, and visibility is immutable after the draft stage.
+  effective country, and visibility is immutable after the draft stage. There
+  are no country or region pages and no UI.
 - Account, product, and market restrictions with start/end windows. Expiry is
   evaluated server-side at read and write time.
-- Daily risk limits measured against today's taker notional plus the
-  prospective order. The trade guard runs on the same `PoolClient` and inside
-  the same transaction as reservations, matching, and ledger writes.
+- Daily risk limits measured against today's **total executed notional (maker
+  plus taker)** plus the prospective order. The trade guard runs on the same
+  `PoolClient` and inside the same transaction as reservations, matching, and
+  ledger writes.
 - `compliance` admin role and a KYC review route. Runtime roles cannot grant
   themselves a role or edit jurisdiction/restriction policy.
+- Permanent real-money denial: `POST /v1/wallet/deposits` and
+  `POST /v1/wallet/withdrawals` return `403 real_money_not_enabled`; the wallet
+  reports `real_money_enabled: false`. The play-money faucet is the only
+  funding path.
 - M4 test suite, `npm run demo:m4`, and
   `docs/M4_AUTH_PERMISSIONS_PROPOSAL.md`.
 
@@ -148,11 +165,19 @@ M4 settings (optional):
 $env:AUTH_SESSION_TTL_SECONDS = "604800"   # default: 7 days
 $env:AUTH_DEV_SESSION_ISSUER  = "false"    # default: enabled unless NODE_ENV=production
 $env:AUTH_TRUSTED_COUNTRY_HEADER = "x-praxis-country"  # default: disabled
+$env:AUTH_TRUSTED_REGION_HEADER  = "x-praxis-region"   # default: disabled
+$env:AUTH_PASSWORD_MIN_LENGTH = "12"       # default: 12 (allowed 8..128)
+$env:AUTH_LOGIN_MAX_FAILURES  = "5"        # default: 5
+$env:AUTH_LOCKOUT_SECONDS     = "900"      # default: 15 minutes
+$env:AUTH_LOGIN_RATE_LIMIT_PER_MINUTE = "20"
+$env:AUTH_SIGNUP_RATE_LIMIT_PER_HOUR  = "10"
 ```
 
-The trusted country header must be set only when a reverse proxy strips any
-client-supplied copy and injects its own. With the setting unset, PRAXIS uses
-verified residency and ignores location headers entirely.
+The trusted country and region headers must be set only when a reverse proxy
+strips any client-supplied copy and injects its own. With the country setting
+unset, PRAXIS uses verified residency and ignores location headers entirely. A
+region header without a country header is ignored. A US country-only location
+fails closed because state policy requires a region.
 
 ## Files
 
@@ -171,30 +196,33 @@ verified residency and ignores location headers entirely.
 | `migrations/011_m4_schema.sql` | Profiles, KYC, sessions, jurisdiction policy, restrictions, visibility |
 | `migrations/012_m4_invariants.sql` | Profile bootstrap, session immutability, visibility freeze, restriction history |
 | `migrations/013_m4_privileges.sql` | M4 runtime grants; policy/restrictions stay owner-managed |
+| `migrations/014_m4_regions.sql` | State/region-keyed jurisdiction policy; US state seed |
+| `migrations/015_m4_auth_credentials.sql` | Argon2id credentials, lockout counters, session rotation linkage |
 | `src/ledger.ts` | Cash posting, idempotency, locking, reversals, in-transaction posting |
 | `src/shareLedger.ts` | Share posting, locking, and share sufficiency checks |
 | `src/market.ts` | Market creation, order placement, matching, cancel, close, settlement engine |
 | `src/lifecycle.ts` | M3 spec/draft/open, proposals, disputes, finalize, void, log, tick, staleness |
-| `src/auth.ts` | Session hashing/issuance/revocation, profiles, self-service updates, KYC review |
+| `src/auth.ts` | Signup/login, Argon2id, lockout, sessions, profiles, self-service updates, KYC review |
 | `src/permissions.ts` | Authoritative eligibility, visibility, restrictions, jurisdictions, limits |
-| `src/countries.ts` | ISO 3166-1 alpha-2 normalization |
+| `src/countries.ts` | ISO alpha-2 normalization plus US state/territory validation |
+| `src/rateLimit.ts` | Per-process fixed-window auth rate limiter |
 | `src/m3Context.ts` | Seeded M3 actors, admin session context, public-log helpers and types |
 | `src/fees.ts` | Integer taker-fee and fee-buffer formulas |
 | `src/operations.ts` | Multi-transaction idempotency and database error mapping |
 | `src/reconcile.ts` | Full cash/share/order/collateral/settlement recompute |
-| `src/server.ts` | Fastify routes (M1–M4), bearer auth, and the tick loop |
+| `src/server.ts` | Fastify routes (M1–M4), bearer auth, rate limits, and the tick loop |
 | `src/migrate.ts` | Advisory-locked migration runner |
 | `scripts/demo.ts` | M1 test suite + tamper attempts + reconciliation |
 | `scripts/demo-m2.ts` | M2 lifecycle, share tamper attempts, VOID settlement, reconciliation |
 | `scripts/demo-m3.ts` | M3 lifecycle, public log, tamper attempt, disputes, audit, reconciliation |
-| `scripts/demo-m4.ts` | M4 sessions, KYC, jurisdiction, local visibility, restrictions, limits |
+| `scripts/demo-m4.ts` | M4 auth, KYC, state policy, visibility, restrictions, limits, real-money deny |
 | `scripts/run-vitest.mjs` | Test-tier runner (`fast`, `fuzz`, `scale`) |
 | `tests/ledger.test.ts` | 30 M1 integration tests against real PostgreSQL |
 | `tests/m2-market.test.ts` | M2 functional, concurrency, and tamper tests |
 | `tests/m2-scale.test.ts` | Isolated ~1000-position settlement scale test |
 | `tests/m2-fuzz.test.ts` | Property test against `tests/reference-model.ts` |
-| `tests/m3-lifecycle.test.ts` | M3 spec, transitions, disputes, log, audit, tick, HTTP tests |
-| `tests/m4-auth.test.ts` | M4 identity, KYC, jurisdiction, visibility, restriction, limit tests |
+| `tests/m3-lifecycle.test.ts` | 21 M3 spec, transitions, disputes, log, audit, tick, hardening tests |
+| `tests/m4-auth.test.ts` | 17 M4 identity, auth, KYC, state policy, visibility, restriction, limit tests |
 | `tests/reference-model.ts` | Independent plain-array/integer model of M2 |
 | `tests/m3-helpers.ts` | Lifecycle, role, and clock helpers for M2/M3 tests |
 
@@ -319,20 +347,31 @@ creator `...0004`, and dispute reviewer `...0005`.
 M4 adds:
 
 - `user_profiles` — one row per user, created automatically by a
-  `SECURITY DEFINER` trigger on `users`. Holds verified residency (`CHAR(2)`,
-  default `US`), `kyc_status` (default `unverified`), KYC verification time,
-  date of birth, withdrawal status, and an optional
-  `daily_trade_limit_cents`. Self-service residency changes reset KYC to
-  `unverified`; KYC status and limits are not self-service fields.
+  `SECURITY DEFINER` trigger on `users`. Holds verified residency country
+  (`CHAR(2)`, default `US`), verified state/region (`NV` for `US-NV`, or
+  `NULL`), `kyc_status` (default `unverified`), KYC verification time, date of
+  birth, withdrawal status, and an optional `daily_trade_limit_cents`.
+  Self-service residency changes reset KYC to `unverified`; KYC status and
+  limits are not self-service fields.
+- `user_credentials` — one Argon2id PHC password hash and lockout counters per
+  first-party account. The hash is constrained to start `$argon2id$`.
+  `failed_login_attempts`, `locked_until`, `last_failed_at`, and `last_login_at`
+  implement the database-backed lockout. The runtime cannot delete the row and
+  never returns the hash.
 - `auth_sessions` — opaque bearer sessions. `token_hash CHAR(64)` is the
   SHA-256 digest of the token; the plaintext token is never stored. Identity
-  fields (`id`, `user_id`, `token_hash`, `issued_at`, `expires_at`) are
-  immutable; revocation sets `revoked_at`, and authentication touches
-  `last_seen_at`. Expired and revoked sessions are rejected identically.
-- `jurisdiction_policies` — `(country_code, product_type)` primary key,
-  `allowed`, and a human-readable `reason`. **A missing row is a deny**, so a
-  new country cannot become available by omission. The table is seeded with
-  explicit allow rows plus deny rows for sanctioned jurisdictions.
+  fields (`id`, `user_id`, `token_hash`, `issued_at`, `expires_at`,
+  `rotated_from`) are immutable; revocation sets `revoked_at`, and
+  authentication touches `last_seen_at`. Expired and revoked sessions are
+  rejected identically.
+- `jurisdiction_policies` — primary key
+  `(country_code, region_code, product_type)`, `allowed`, and a human-readable
+  `reason`. `region_code` is a state/region or `*` for an explicit non-US
+  country-wide policy. A US `*` row is forbidden by CHECK. **A missing row is a
+  deny**, so a new country or state cannot become available by omission. The
+  seed covers event/sports contracts for every US state, DC, and territory,
+  financial contracts for `US-NV` and `US-NY` only, plus the non-US country-wide
+  rows.
 - `account_restrictions` — account-, product-, or market-scoped restrictions
   with `starts_at`/`ends_at` and a reason. The runtime may read them but not
   insert, update, or delete; ending a restriction means setting `ends_at`.
@@ -405,44 +444,57 @@ M4 invariants:
 | Invariant | Enforcement |
 | --- | --- |
 | Every user has a profile | `users_default_profile` trigger inserts one row with `kyc_status = 'unverified'`; runtime has no profile INSERT |
+| Passwords are Argon2id and unrecoverable | `user_credentials.password_hash` CHECK requires the `$argon2id$` PHC prefix; only the hash is stored and no route returns it |
 | Tokens are unrecoverable from the database | `auth_sessions.token_hash` stores only SHA-256; the plaintext token leaves the issuer once |
 | Sessions cannot be rewritten | `assert_session_immutable` trigger; the app may only update `revoked_at` and `last_seen_at` |
+| Rotation is atomic and auditable | `rotateSession` locks and revokes the old row, inserts the new row with `rotated_from`, and commits once |
 | Expired and revoked sessions cannot authenticate | Single `UPDATE ... WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()` |
-| Jurisdiction decisions fail closed | `jurisdiction_policies` has no default allow; a missing `(country, product)` row returns a deny reason |
+| Login lockout survives requests | `user_credentials` counters are committed on failure; the credential row lock serializes concurrent attempts |
+| Jurisdiction decisions fail closed by country and region | `jurisdiction_policies` primary key includes `region_code`; US `*` is forbidden; a missing exact row returns a deny reason |
 | Local markets have exactly one country | `markets_local_country` CHECK; global markets must have `country_code = NULL` |
 | Visibility cannot change after draft | `markets_visibility_immutable` trigger; `praxis_app` has no general `UPDATE` on `markets` |
 | Restrictions are history | `account_restrictions_no_delete` trigger; the app has `SELECT` only. Ending means `ends_at`; the window CHECK requires `ends_at > starts_at` |
 | KYC is not self-service | Identity fields are written only through `PATCH /v1/admin/users/:id/kyc`, which requires the `compliance` role |
-| Residency changes invalidate KYC | `update_self_profile` sets `kyc_status = 'unverified'` and clears `kyc_verified_at` when residency changes |
-| Trade permission shares the order snapshot | `assertCanTrade` runs on the same `PoolClient`, after the market advisory lock and before reservations/matching |
+| Residency changes invalidate KYC | `update_self_profile` sets `kyc_status = 'unverified'` and clears `kyc_verified_at` when country or region changes |
+| Trade permission shares the order snapshot | `assertCanTrade` runs on the same `PoolClient`, after the market advisory lock and profile row lock, before reservations/matching |
 | Concurrent orders cannot race the daily limit | `assertCanTrade` locks the user's `user_profiles` row `FOR UPDATE` before evaluating, serializing all order admission for that user across markets |
-| Daily limit counts only taker flow | Sum of `trade_legs.price_cents * quantity` for `role = 'taker'` in the current UTC day, plus the prospective order |
+| Daily limit counts total executed notional | Sum of `trade_legs.price_cents * quantity` for **all roles** in the current UTC day, plus the prospective order; open orders count only when executed |
 
 ## Global lock order
 
-Every M2 operation follows exactly one order:
+Every value-moving operation follows exactly one order:
 
 1. **Per-market transaction advisory lock** — `pg_advisory_xact_lock` keyed by
-   the market. This serializes placement, cancellation, closing, and resolution
-   for a market and makes matching deterministic.
-2. **Taker profile row (orders only)** — `SELECT ... FOR UPDATE` on
+   the market. This serializes placement, cancellation, closing, timeout
+   settlement, and resolution for a market and makes matching deterministic.
+2. **Market row (lifecycle only)** — `lockMarketForUpdate` takes the advisory
+   lock and then `SELECT ... FROM markets FOR UPDATE`. Lifecycle transitions
+   and `finalizeResolution` use it so their reads and writes observe one row
+   state under one lock.
+3. **Taker profile row (orders only)** — `SELECT ... FOR UPDATE` on
    `user_profiles`. This serializes all order admission for one user across
    markets, so concurrent orders cannot both consume the same daily limit, and
    an in-flight KYC or residency change cannot race the permission decision.
-3. **Cash accounts, ordered by `id`** — `lock_accounts(uuid[])` performs
+4. **Cash accounts, ordered by `id`** — `lock_accounts(uuid[])` performs
    `SELECT ... ORDER BY id FOR UPDATE` for the market's collateral/fee accounts
    and every participating user's available/reserved accounts.
-4. **Share accounts, ordered by `id`** — `lock_share_accounts(uuid[])` does the
+5. **Share accounts, ordered by `id`** — `lock_share_accounts(uuid[])` does the
    same for every participating position and the two issuer accounts.
 
-`lockOperationAccounts()` performs steps 3 and 4 after the advisory lock and
-after the participant set is known. An operation must never acquire a cash lock
-after a share lock. `postCashWithin` and `postShareWithin` are called only after
-the participant set has been pre-locked, so their internal locks are re-entrant.
+An operation may skip a step it does not need. Orders take 1, 3, 4, 5;
+lifecycle operations take 1, 2, then 4 and 5 when accounts are touched;
+timeout settlement takes 1, 4, 5; finalize takes 1, 2, 4, 5. Skipping is
+allowed; reordering is not. An operation must never acquire a cash lock after
+a share lock, and never acquire a profile or market row after an account lock.
+`lockOperationAccounts()` performs steps 4 and 5 after the participant set is
+known. `postCashWithin` and `postShareWithin` are called only after the
+participant set has been pre-locked, so their internal locks are re-entrant.
 
 Using the same global order for all markets prevents deadlocks when one user
 trades in several markets concurrently; the per-market advisory lock prevents
-two match engines from racing inside one book.
+two match engines from racing inside one book. The M3 hardening test mixes
+settlement and order placement on shared users under a barrier and requires all
+operations to complete.
 
 ## M1 posting flow (one database transaction)
 
@@ -616,31 +668,69 @@ only by the owner/migration role.
 ## M4 authentication and permissions
 
 M4 is deliberately a backend milestone. It provides identity and an
-authoritative decision, not a login UI, password store, KYC vendor, or real
-payment rail.
+authoritative decision, not a login UI, country page, KYC vendor, or real
+payment rail. All copy is English; there is no Arabic or other localization in
+this milestone.
 
 ### Identity and sessions
 
-`POST /v1/auth/dev-session` issues an opaque token in development. The token is
-32 random bytes encoded as base64url; the database stores only its SHA-256 hex
-digest. The response is `201` with `token`, `tokenType: "Bearer"`,
-`sessionId`, `userId`, `issuedAt`, and `expiresAt`. Production disables the
-issuer (`AUTH_DEV_SESSION_ISSUER=false`) and replaces it with an identity
-provider that performs its own authentication, then inserts the same session
-row. No password, email, cookie, or refresh token exists in PRAXIS.
+Two session issuers exist:
 
-Every protected route requires `Authorization: Bearer <token>`. Authentication
-is one statement that updates `last_seen_at` and returns the session only when
-the hash exists, the session is unrevoked, and `expires_at` is in the future.
-Expired and revoked tokens produce the same `401 authentication_required`.
+- `POST /v1/auth/signup` and `POST /v1/auth/login` are the first-party flow.
+  They create/verify an Argon2id password and return an opaque bearer token.
+- `POST /v1/auth/dev-session` is a development-only path for seeded bot and
+  demo actors. It issues a session by `userId` without a password. It is
+  enabled unless `NODE_ENV=production`, can be controlled with
+  `AUTH_DEV_SESSION_ISSUER`, and returns `403 auth_issuer_disabled` when off.
+
+A token is 32 random bytes encoded as base64url; the database stores only its
+SHA-256 hex digest. Every protected route requires
+`Authorization: Bearer <token>`. Authentication is one statement that updates
+`last_seen_at` and returns the session only when the hash exists, the session
+is unrevoked, and `expires_at` is in the future. Expired, revoked, and unknown
+tokens all produce the same `401 authentication_required`.
+
 `POST /v1/auth/revoke` revokes the current session;
 `POST /v1/auth/revoke-all` revokes every active session for the user.
+`POST /v1/auth/rotate` locks the presented session, revokes it, and inserts a
+new session with `rotated_from` set to the old id in one transaction. The old
+token stops working after commit; a replayed rotation returns `401`.
 
 `GET /v1/me` returns the user, profile, account-wide permissions, and session
 metadata. `GET /v1/me/profile` and `PATCH /v1/me/profile` expose self-service
-fields only: residency and date of birth. A residency change resets KYC to
-`unverified`; KYC status, verification time, withdrawal status, and daily limits
-cannot be set by the user.
+fields only: residency country/region and date of birth. A residency change
+resets KYC to `unverified`; KYC status, verification time, withdrawal status,
+and daily limits cannot be set by the user.
+
+### Signup, login, Argon2id, lockout, and rate limits
+
+`POST /v1/auth/signup` accepts `handle`, `password`, optional
+`residencyCountry`, `residencyRegion`, and `dateOfBirth`. Handles are trimmed,
+lowercased, and limited to 3–32 lowercase letters, digits, or underscore.
+Passwords are 12–128 characters by default; the minimum is configurable from 8
+to 128. The account starts `unverified`, so a session is never trading
+permission. Signup creates the user, credential, profile, available/reserved
+cash accounts, and first session in one transaction. A duplicate handle returns
+`409 handle_taken`.
+
+Passwords are stored only as Argon2id PHC strings using 19 MiB memory, time
+cost 2, parallelism 1, and a 32-byte output. The database rejects a hash that
+does not start `$argon2id$`. The unknown-handle login path performs a dummy
+Argon2 verification so it has the same cost class as a wrong password.
+
+`POST /v1/auth/login` returns the same
+`401 invalid_credentials` body for an unknown handle, a wrong password, and a
+locked account. Correct credentials are also rejected while a lock is active.
+A successful login resets the failure counter and clears the lock. The default
+policy is 5 failures and a 15-minute lock, configurable with
+`AUTH_LOGIN_MAX_FAILURES` and `AUTH_LOCKOUT_SECONDS`; counters live in
+`user_credentials` and survive the request.
+
+Rate limiting is a per-process fixed window: signup 10/hour per IP, login
+20/minute per IP, and login 20/minute per normalized handle. Exceeding a window
+returns `429 rate_limited` before the account lookup. The login limiter counts
+unknown handles too, so it is not an account-existence oracle. A multi-instance
+deployment must replace this in-memory limiter with a shared store.
 
 ### Permission result
 
@@ -653,11 +743,17 @@ permission flag.
 | `can_view_market` | Market is non-draft and either global or local to the effective country |
 | `can_simulate` | Market is visible and open (browsing the book and paper activity) |
 | `can_trade` | Visible + open + KYC verified + no active restriction + jurisdiction allowed + daily limit not exceeded |
-| `can_deposit` | KYC verified and no account-wide restriction. In this release it gates the play-money faucet; no real deposit endpoint exists |
+| `can_deposit` | KYC verified and no account-wide restriction. In this release it gates the play-money faucet only; real deposits do not exist |
 | `can_withdraw` | Always `false`; the play-money release has no withdrawal capability |
 | `can_view_wallet` | `true` for every authenticated user |
 | `can_receive_payout` | KYC verified and no account-wide restriction; with a market, also visible, unrestricted, and jurisdiction-allowed |
+| `real_money_enabled` | Always `false` |
 | `restriction_reason` | First applicable user-facing reason, in the precedence below |
+
+The preserved M4 flags are `can_view_market`, `can_simulate`, `can_trade`,
+`can_deposit`, `can_withdraw`, `can_view_wallet`, `can_receive_payout`, and
+`restriction_reason`. `real_money_enabled` and `real_money_error` are explicit
+play-money markers, not replacements for those flags.
 
 `eligibility` is one of `eligible`, `kyc_required`, `restricted`, or
 `unavailable`. `unavailable` means the market is not visible at all.
@@ -666,23 +762,35 @@ permission flag.
 
 The evaluator reads, inside the caller's database context:
 
-1. The authenticated user's profile: verified residency, KYC status, daily
-   limit.
+1. The authenticated user's profile: verified residency country, verified
+   state/region, KYC status, daily limit.
 2. The market's status, visibility, local country, and product type.
 3. Active account restrictions whose window contains `now`. A market-scoped
    restriction beats a product-scoped restriction, which beats an account-wide
    restriction.
-4. Jurisdiction policy for the product type in the verified residency country.
-   When a trusted actual location differs from residency, that location must
-   also have an allowing policy. A missing policy is a deny.
-5. Today's taker notional in UTC, plus the prospective order notional when
-   supplied.
+4. Jurisdiction policy for the exact `(country, region-or-*, product)` tuple.
+   For US residency, the state is part of the key; there is no country-wide US
+   fallback. When a trusted actual location differs from residency, that
+   location's exact policy must also allow. A missing row is a deny.
+5. Today's **total executed notional (maker plus taker)** in UTC, plus the
+   prospective order notional when supplied.
 
 The effective country is the trusted actual location when present, otherwise
-verified residency. The actual location comes **only** from the header named by
-`AUTH_TRUSTED_COUNTRY_HEADER`, and only when that setting is configured (it is
-disabled by default). A body field or query parameter is never read as a
-location.
+verified residency. The effective region is the actual region when a country is
+present, otherwise the profile region. There is no fallback from a country-only
+actual location to the profile region: `x-praxis-country: US` with no region
+has `effective_region: null` and fails closed at state-level policy. A region
+header without a country header is ignored.
+
+The actual location comes **only** from the headers named by
+`AUTH_TRUSTED_COUNTRY_HEADER` and `AUTH_TRUSTED_REGION_HEADER`, and only when
+those settings are configured (disabled by default). A body field or query
+parameter is never read as a location.
+
+US policy is seeded as state-level rows: event and sports contracts are allowed
+for all 50 states, DC, and territories; financial contracts are allowed only
+for `NV` and `NY`. The database forbids a US `region_code = '*'` row. A profile
+with `residency_country = 'US'` and no `residency_region` is denied.
 
 `restriction_reason` precedence is: hidden local market, active restriction,
 KYC state, jurisdiction policy, market not open, daily limit. `GET /v1/me`
@@ -699,7 +807,7 @@ BEGIN
   reject unless status = open
   lock the taker's user_profiles row (serializes per-user order admission)
   assertCanTrade(client, actor, market, location, price * quantity)
-  load and lock participants
+  load and lock participants (cash by id, then shares by id)
   reserve cash/shares, match, write trades
   write cash and share ledger transactions
   complete idempotency
@@ -714,6 +822,10 @@ makes the daily limit strict under concurrency. A denied order rolls back
 everything, including the idempotency row. The actor is always
 `session.userId`; `actorId` in an order body is ignored.
 
+The global lock order is market advisory → market row (lifecycle only) →
+profile row (orders only) → cash accounts by id → share accounts by id. An
+operation may skip a step it does not need; it may never reorder one.
+
 The play-money faucet is guarded by `assertCanDeposit` before posting, but it is
 not a real deposit rail. A production deposit flow must execute its permission
 check on the same transaction as the value write, as orders already do.
@@ -721,10 +833,11 @@ check on the same transaction as the value write, as orders already do.
 ### KYC review
 
 `PATCH /v1/admin/users/:userId/kyc` accepts `unverified`, `pending`,
-`verified`, or `rejected` and an optional verified residency. The caller must
-hold the `compliance` admin role; the runtime cannot grant roles, and a user
-cannot review themselves. `kyc_verified_at` is set only for `verified`.
-Withdrawals remain unavailable regardless of KYC state.
+`verified`, or `rejected`, an optional verified residency country, and an
+optional region. The caller must hold the `compliance` admin role; the runtime
+cannot grant roles, and a user cannot review themselves. `kyc_verified_at` is
+set only for `verified`. Withdrawals remain unavailable regardless of KYC
+state.
 
 ### Market visibility
 
@@ -733,17 +846,33 @@ the effective country and evaluates permissions for each. A local market is
 visible only when its `country_code` equals the effective country. Draft
 markets are never listed. Visibility and country are frozen once a market
 leaves `draft`. Public hash-chain log routes remain unauthenticated so an
-auditor can verify history without an account.
+auditor can verify history without an account. There are no country or region
+pages; the catalogue is JSON only.
 
 ### Daily risk limits
 
 The daily limit is an optional integer on the profile. The evaluator sums
-`price_cents * quantity` over the user's **taker** trade legs created since the
-start of the current UTC day, adds the prospective order notional, and denies
-when the total exceeds the limit. `daily_trade_remaining_cents` is reported as a
+`price_cents * quantity` over the user's **maker and taker** trade legs created
+since the start of the current UTC day, adds the prospective order notional,
+and denies when the total exceeds the limit. A maker fill consumes the same
+risk budget as a taker fill. `daily_trade_remaining_cents` is reported as a
 string. A limit of `0` blocks all trading; `null` means unlimited. Once today's
-taker notional has reached the limit, the no-order eligibility view also reports
-`can_trade: false` so the remaining size is not misrepresented as tradable.
+executed notional has reached the limit, the no-order eligibility view also
+reports `can_trade: false` so the remaining size is not misrepresented as
+tradable.
+
+Open orders are not counted until they execute. The chosen policy is executed
+notional, not reserved open-order exposure: reservations can be cancelled, and
+counting both a reservation and its execution would double-count the same risk.
+
+### Real-money denial
+
+`GET /v1/me/wallet` returns `real_money_enabled: false` and
+`real_money_error: "real_money_not_enabled"`. `POST /v1/wallet/deposits` and
+`POST /v1/wallet/withdrawals` authenticate the caller and then always return
+`403 real_money_not_enabled`. `can_withdraw` is always false. The only funding
+path is the simulated `POST /v1/ledger/faucet-grants`; there is no processor,
+custody, card, bank, or payout integration.
 
 ## Settlement and VOID
 
@@ -831,7 +960,7 @@ the full ledger.
 | `praxis` | Local schema owner / migrations | Superuser in the local Compose image; **never** use at runtime in production |
 | `praxis_ledger_writer` | NOLOGIN owner of balance-changing functions | `SELECT`, `UPDATE` on `accounts` and `share_accounts`; owns the balance/lock functions |
 | `praxis_m3_writer` | NOLOGIN owner of M3 trigger/write functions | `SELECT`, `INSERT` on public log, audit, and surveillance tables; owns append/audit functions |
-| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, M3 lifecycle writes, M4 session/profile/KYC updates, execute on the locking helpers |
+| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, M3 lifecycle writes, M4 session/profile/KYC/credential updates, execute on the locking helpers |
 
 `praxis_app` has no `UPDATE`, `DELETE`, or `TRUNCATE` on cash or share ledger
 rows, no `DELETE` on orders, and no direct `UPDATE` on `accounts` or
@@ -854,33 +983,46 @@ Idempotency-Key: <unique-key>   # on money-moving requests
 ```
 
 Public routes are `GET /health`, `GET /v1/markets/:marketId/log`,
-`GET /v1/markets/:marketId/log/verify`, and the development-only
-`POST /v1/auth/dev-session`. Everything else requires a bearer token. Actor ids
-in request bodies are ignored; the actor is always the session user.
+`GET /v1/markets/:marketId/log/verify`, `POST /v1/auth/signup`,
+`POST /v1/auth/login`, and the development-only `POST /v1/auth/dev-session`.
+Everything else requires a bearer token. Actor ids in request bodies are
+ignored; the actor is always the session user.
 
 M1 and M4 identity/wallet:
 
 ```http
-POST /v1/auth/dev-session
-{ "userId": "..." }                       # development issuer only
+POST /v1/auth/signup
+{ "handle": "alice_01", "password": "at least twelve characters",
+  "residencyCountry": "US", "residencyRegion": "US-NV" }
 
-POST /v1/auth/revoke                      # current session
-POST /v1/auth/revoke-all                  # every session for the user
+POST /v1/auth/login
+{ "handle": "alice_01", "password": "..." }
+
+POST /v1/auth/rotate                    # requires the current bearer token
+POST /v1/auth/revoke                    # current session
+POST /v1/auth/revoke-all                # every session for the user
+
+POST /v1/auth/dev-session
+{ "userId": "..." }                     # development issuer only
 
 GET  /v1/me
 GET  /v1/me/profile
 PATCH /v1/me/profile
-{ "residencyCountry": "MA", "dateOfBirth": "1990-01-01" }
+{ "residencyCountry": "US", "residencyRegion": "CA",
+  "dateOfBirth": "1990-01-01" }
 
 GET  /v1/me/wallet
 
-PATCH /v1/admin/users/:userId/kyc         # compliance role required
-{ "kycStatus": "verified", "residencyCountry": "US" }
+POST /v1/wallet/deposits                # always 403 real_money_not_enabled
+POST /v1/wallet/withdrawals             # always 403 real_money_not_enabled
+
+PATCH /v1/admin/users/:userId/kyc       # compliance role required
+{ "kycStatus": "verified", "residencyCountry": "US", "residencyRegion": "NV" }
 
 POST /v1/ledger/faucet-grants
-{ "amountCents": "10000" }                # self-service; userId only for system actor
+{ "amountCents": "10000" }              # self-service; userId only for system actor
 
-POST /v1/ledger/transactions              # system actor only
+POST /v1/ledger/transactions            # system actor only
 {
   "txType": "order_reserve",
   "currency": "PLAY",
@@ -890,11 +1032,11 @@ POST /v1/ledger/transactions              # system actor only
   ]
 }
 
-POST /v1/ledger/reversals                 # system actor only
+POST /v1/ledger/reversals               # system actor only
 { "transactionId": "..." }
 
-GET /v1/accounts/:accountId/balance       # own account, or any account for system
-GET /v1/reconciliation                    # system actor only
+GET /v1/accounts/:accountId/balance     # own account, or any account for system
+GET /v1/reconciliation                  # system actor only
 GET /health
 ```
 
@@ -970,7 +1112,10 @@ return `201`; idempotent replays return `200`. Domain error codes include
 and `transaction_not_found`. M3 adds `market_spec_error`,
 `admin_role_required`, `invalid_transition`, `dispute_error`,
 `conflict_of_interest`, and `public_log_integrity`. M4 adds
-`authentication_required` (`401`) and `permission_denied` (`403`).
+`authentication_required` (`401`), `invalid_credentials` (`401`),
+`handle_taken` (`409`), `weak_password` (`400`), `rate_limited` (`429`),
+`real_money_not_enabled` (`403`), `auth_issuer_disabled` (`403`), and
+`permission_denied` (`403`).
 
 A foreign account balance returns `404` so account ids are not enumerable.
 Foreign positions require the system actor and return `403` otherwise. Raw
@@ -981,10 +1126,10 @@ clock.
 
 ## Tests and demos
 
-`npm test` resets the public schema, applies all thirteen migrations, and runs
+`npm test` resets the public schema, applies all fifteen migrations, and runs
 against real PostgreSQL. The fast tier runs fuzz with 50 cases and excludes the
-isolated 1000-position scale test. The suite currently has **82 tests** across
-five files.
+isolated 1000-position scale test. The suite currently has **91 tests** across
+five files (the fuzz file is one property test that runs many cases).
 
 M1 coverage (30 tests): seed/system/currency checks; posting and replay;
 per-actor scoping and conflicts; canonical entry ordering; rollback on failed
@@ -1015,7 +1160,7 @@ test):
 - property/fuzz comparison against the independent reference model in
   `tests/reference-model.ts`, including explicit self-trade events
 
-M3 coverage (19 tests):
+M3 coverage (21 tests):
 
 - required spec fields, draft validation, and DB-enforced immutability after
   open
@@ -1028,6 +1173,9 @@ M3 coverage (19 tests):
 - dispute decision-deadline auto-reject via `tick`
 - staleness alert written once for an overdue market
 - repeated and concurrent `tick` calls processing each due market once
+- exactly-once timeout settlement under forced replay, proving one settlement
+  row and zero collateral regardless of the reported `changed` flag
+- mixed settlement and order placement on shared users without deadlock
 - hash-chain verification after an owner-only tamper
 - participant redaction and public admin actors
 - role separation for creator/resolver/reviewer
@@ -1037,22 +1185,39 @@ M3 coverage (19 tests):
 - append-only surveillance capture for orders and trades
 - HTTP finalize ignoring a caller-supplied `now`
 
-M4 coverage (10 tests):
+M4 coverage (17 tests):
 
 - missing, invalid, expired, and revoked bearer sessions are rejected
 - only the token hash is stored; expiry and revocation are enforced
 - a body `actorId` cannot impersonate another user on an order
 - wallet and balance views are scoped to the authenticated account, with the
   raw ledger and reconciliation restricted to the system actor
+- first-party signup normalizes the handle, creates a US-NV profile, stores an
+  Argon2id PHC hash, and never exposes the hash over HTTP
+- duplicate handles return `409 handle_taken`; short passwords return
+  `400 weak_password`; an invalid US region is rejected
+- wrong passwords, unknown handles, and locked accounts return the same
+  `401 invalid_credentials` body
+- five failed logins (configurable) lock the account for the configured window;
+  success after expiry resets the counters
+- signup and login rate limits return `429 rate_limited`
+- rotation revokes the old token atomically, links `rotated_from`, and rejects
+  a replayed rotation
+- real-money deposit/withdrawal routes return `403 real_money_not_enabled` and
+  the wallet reports `real_money_enabled: false`
 - unverified users may view and simulate but cannot trade or use the faucet
 - a compliance reviewer (and only a compliance reviewer) can verify KYC
 - residency, product policy, and a trusted actual-location header each deny
-  ineligible trades; disabling the trusted header ignores a client country
+  ineligible trades; disabling the trusted headers ignores client values
+- US policy is keyed by state: missing state fails closed, `US-NV` allows the
+  seeded event and financial products, `US-CA` denies financial contracts, a
+  country-only actual location fails closed, and a US `*` policy row is
+  rejected by the database
 - local markets appear only from their country in both the catalogue and market
   routes
-- active restrictions deny trading and expire server-side; today's taker
-  notional is enforced against the daily limit; closed markets stay viewable
-  but not tradable
+- active restrictions deny trading and expire server-side; today's total
+  executed notional (including maker fills) is enforced against the daily
+  limit; closed markets stay viewable but not tradable
 - concurrent orders on two markets cannot both race past one daily limit
 
 M2/M3 tests share `closeProposeFinalize`, which drives the full lifecycle and
@@ -1091,19 +1256,26 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
 `npm run demo:m4` resets the database, then:
 
 1. seeds an unverified Alice, Bob, a compliance reviewer, and a French trader;
-2. issues opaque sessions, shows only the token hash is stored, and revokes one;
-3. denies an unverified faucet grant and order, verifies Alice through the
+2. signs up a first-party account, proves the password is an Argon2id PHC hash,
+   and shows the hash is never returned by HTTP;
+3. shows wrong-password and unknown-handle logins return the same generic 401;
+4. logs in, rotates the session, shows the old token is dead, then forces a
+   lockout and a `429 rate_limited` window;
+5. issues dev-only sessions for the seeded accounts, shows only the token hash
+   is stored, and revokes one;
+6. denies an unverified faucet grant and order, verifies Alice through the
    compliance route, then accepts the deposit and order;
-4. denies a financial contract for France, and denies Alice when a trusted
-   location header places her in a sanctioned jurisdiction; shows that an
-   unconfigured proxy header is ignored;
-5. hides a Morocco-only market from the US catalogue and reveals it from a
+7. denies a financial contract for France, allows `US-NV`, denies `US-CA` via
+   both residency and a trusted actual-location header, and shows that a
+   country-only US location fails closed;
+8. hides a Morocco-only market from the US catalogue and reveals it from a
    trusted Morocco location;
-6. blocks Alice with an active compliance restriction, then expires it;
-7. consumes Alice's 600-cent daily limit with a taker trade and denies the next
-   order;
-8. reports wallet capabilities, rejects the raw ledger for a normal user, and
-   reconciles the full ledger.
+9. blocks Alice with an active compliance restriction, then expires it;
+10. consumes Alice's 600-cent daily limit with a taker trade, confirms Bob's
+    maker fill also counted, and denies the next order;
+11. reports wallet capabilities, permanently denies real-money deposit and
+    withdrawal, rejects the raw ledger for a normal user, and reconciles the
+    full ledger.
 
 ## Known limits (pre-real-money)
 
@@ -1120,11 +1292,16 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
   immutable external anchoring is future work.
 - **M3 captures surveillance data only.** No detection, scoring, or alerting
   logic is implemented.
-- **M4 session issuance is a development stand-in.** There is no password,
-  email, OAuth/OIDC, MFA, recovery, device, or rate-limit implementation.
-  Production must disable `AUTH_DEV_SESSION_ISSUER` and issue sessions only
-  after its identity provider authenticates the user. A stolen token remains
-  usable until expiry or revocation; expired session rows are retained.
+- **First-party auth is intentionally small.** It has no email verification,
+  password reset, MFA, OAuth/OIDC, recovery codes, cookies, or refresh tokens.
+  A stolen bearer token remains usable until expiry or revocation. Password
+  hashes are Argon2id, but there is no rehash-on-login migration path yet: a
+  future parameter change must add one. The development session issuer must
+  stay disabled in production.
+- **Rate limiting is per process and in memory.** A multi-instance deployment
+  needs a shared limiter (for example Redis) and a trusted client-IP
+  configuration. Lockout is database-backed, but it is keyed to the account,
+  not to a device or IP.
 - **KYC is a manual reviewer workflow.** There is no document, liveness,
   sanctions, PEP, or adverse-media vendor. A `verified` flag means a compliance
   operator recorded that decision. Withdrawals stay unavailable regardless of
@@ -1132,31 +1309,43 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
   written to `admin_audit_log`; that trail currently covers market and
   resolution actions only. Production compliance needs a separate append-only
   decision log before real-money use.
-- **Actual location is only as trustworthy as the proxy.** PRAXIS reads one
-  configured header (`AUTH_TRUSTED_COUNTRY_HEADER`) and has no IP geolocation.
-  If the edge does not strip client-supplied copies of that header, a client
-  can spoof its location.
-- **Jurisdiction policy is static seed data.** It is not legal advice, has no
-  subnational rules, and a missing policy is a deny.
+- **Actual location is only as trustworthy as the proxy.** PRAXIS reads the two
+  configured headers (`AUTH_TRUSTED_COUNTRY_HEADER` and
+  `AUTH_TRUSTED_REGION_HEADER`) and has no IP geolocation. If the edge does not
+  strip client-supplied copies of those headers, a client can spoof its
+  location. A country-only US location deliberately fails closed instead of
+  falling back to the profile state.
+- **Jurisdiction policy is static seed data.** It is keyed by country, region,
+  and product, with US policy at state level. The seed is illustrative, not
+  legal advice, and a missing row is a deny. Production must replace the seed
+  after state-by-state review.
 - **No real deposits, withdrawals, payouts, or payment processor.** The faucet
   is play money, `can_deposit` only gates that faucet, `can_withdraw` is always
   false, and `can_receive_payout` describes play-money settlement only. The
   faucet permission check runs before its posting transaction rather than in
   the same transaction; a real deposit rail must use an in-transaction guard.
+  The real-money deposit and withdrawal routes are explicit permanent denies.
 - **Restrictions and KYC updates are not serialized with order admission
   except through the profile row.** A profile lock makes KYC/residency changes
   and daily-limit admission coherent. A concurrently inserted restriction is
   read at the order's snapshot; the next order sees it. Restriction rows are
   owner-managed and never deleted.
-- **The daily limit counts taker notional only** in the UTC day. It does not
-  limit maker fills, open exposure, position size, losses, deposits, or
-  withdrawal velocity.
+- **The daily limit counts total executed notional (maker plus taker)** in the
+  UTC day. It does not count reserved open-order exposure, position size,
+  losses, deposits, or withdrawal velocity. Open orders count when they fill.
+- **M3 settlement is exactly-once in the database, not in external systems.**
+  The settlement row, ledger postings, and market status commit together, and
+  the market advisory lock plus `settlements.market_id` prevent a second
+  settlement. Any future external side effect needs its own outbox/idempotency
+  design.
 
 ## Explicit M4 non-goals
 
 No real-money deposits, withdrawals, payment processors, custody, external
-identity provider, passwords, OAuth/OIDC, MFA, email, KYC vendor, sanctions
-screening, tax calculation, AML transaction monitoring, UI, or AMM. The public
-log remains public-read only, and M4 does not expose a `/quote` endpoint or a
+identity provider, OAuth/OIDC, MFA, email verification, password recovery, KYC
+vendor, sanctions screening, tax calculation, AML transaction monitoring, UI,
+country/region pages, Arabic or other localization, or AMM. The public log
+remains public-read only, and M4 does not expose a `/quote` endpoint or a
 separate simulation engine. `can_simulate` reports whether the market is
 viewable and open; paper trading still uses the same order and ledger paths.
+All eligibility decisions are server-side and English-only in this milestone.

@@ -12,6 +12,7 @@ import {
   closeMarketWithin,
   createMarket,
   insertMarketSpec,
+  lockMarketForUpdate,
   settleMarketWithin,
   type CreateMarketInput,
   type MarketSpecInput,
@@ -433,15 +434,8 @@ export async function updateMarketSpec(
     await requireRole(client, actorId, "market_creator");
     await setAdminContext(client, actorId, "market_creator", "market.spec.update");
 
-    const market = await client.query<{ status: MarketStatus }>(
-      `SELECT status FROM markets WHERE id = $1 FOR UPDATE`,
-      [marketId]
-    );
-    const status = market.rows[0]?.status;
-    if (!status) {
-      throw new MarketNotFoundError(marketId);
-    }
-    if (status !== "draft") {
+    const market = await lockMarketForUpdate(client, marketId);
+    if (market.status !== "draft") {
       throw new MarketSpecError("A market spec is immutable after the market leaves draft");
     }
 
@@ -487,14 +481,7 @@ export async function openMarket(
     await requireRole(client, actorId, "market_creator");
     await setAdminContext(client, actorId, "market_creator", "market.open");
 
-    const market = await client.query<{ status: MarketStatus; symbol: string }>(
-      `SELECT status, symbol FROM markets WHERE id = $1 FOR UPDATE`,
-      [marketId]
-    );
-    const row = market.rows[0];
-    if (!row) {
-      throw new MarketNotFoundError(marketId);
-    }
+    const row = await lockMarketForUpdate(client, marketId);
     if (row.status === "open") {
       await client.query("COMMIT");
       return { marketId, status: "open" };
@@ -575,14 +562,7 @@ export async function proposeResolution(
       await requireRole(context.client, actorId, "resolver");
       await setAdminContext(context.client, actorId, "resolver", "resolution.propose");
 
-      const market = await context.client.query<{
-        status: MarketStatus;
-        symbol: string;
-      }>(`SELECT status, symbol FROM markets WHERE id = $1 FOR UPDATE`, [marketId]);
-      const marketRow = market.rows[0];
-      if (!marketRow) {
-        throw new MarketNotFoundError(marketId);
-      }
+      const marketRow = await lockMarketForUpdate(context.client, marketId);
       if (marketRow.status !== "closed") {
         throw new LifecycleTransitionError(
           `A resolution can be proposed only for a closed market (market is ${marketRow.status})`
@@ -987,14 +967,7 @@ export async function finalizeResolution(
       const role = await requireAnyRole(context.client, actorId);
       await setAdminContext(context.client, actorId, role, "resolution.finalize");
 
-      const market = await context.client.query<{ status: MarketStatus }>(
-        `SELECT status FROM markets WHERE id = $1 FOR UPDATE`,
-        [marketId]
-      );
-      const marketRow = market.rows[0];
-      if (!marketRow) {
-        throw new MarketNotFoundError(marketId);
-      }
+      const marketRow = await lockMarketForUpdate(context.client, marketId);
 
       if (marketRow.status === "resolved" || marketRow.status === "voided") {
         const existing = await context.client.query<{

@@ -45,6 +45,7 @@ async function createDemoUser(
   pool: Pool,
   options: {
     residencyCountry?: string;
+    residencyRegion?: string | null;
     verified?: boolean;
     label: string;
   }
@@ -53,6 +54,13 @@ async function createDemoUser(
   const availableAccountId = randomUUID();
   const reservedAccountId = randomUUID();
   const verified = options.verified ?? true;
+  const residencyCountry = options.residencyCountry ?? "US";
+  const residencyRegion =
+    options.residencyRegion === undefined
+      ? residencyCountry === "US"
+        ? "NV"
+        : null
+      : options.residencyRegion;
 
   await pool.query("INSERT INTO users (id, handle) VALUES ($1, $2)", [
     userId,
@@ -61,13 +69,19 @@ async function createDemoUser(
   await pool.query(
     `UPDATE user_profiles
         SET residency_country = $2,
-            kyc_status = $3::kyc_status,
+            residency_region = $3,
+            kyc_status = $4::kyc_status,
             kyc_verified_at = CASE
-              WHEN $3 = 'verified' THEN clock_timestamp()
+              WHEN $4 = 'verified' THEN clock_timestamp()
               ELSE NULL
             END
       WHERE user_id = $1`,
-    [userId, options.residencyCountry ?? "US", verified ? "verified" : "unverified"]
+    [
+      userId,
+      residencyCountry,
+      residencyRegion,
+      verified ? "verified" : "unverified",
+    ]
   );
   await pool.query(
     `INSERT INTO accounts (id, account_type, user_id)
@@ -192,7 +206,7 @@ async function main(): Promise<void> {
   console.log("=== 1. Reset, migrate, seed identities ===\n");
   await resetDatabase(ownerDatabaseUrl);
   await runMigrations(ownerDatabaseUrl);
-  pass("database reset and all 13 migrations applied");
+  pass("database reset and all 15 migrations applied");
 
   const ownerPool = createPool(ownerDatabaseUrl, "praxis-demo4-owner");
   const appPool = createPool(appDatabaseUrl, "praxis-demo4-app");
@@ -227,18 +241,181 @@ async function main(): Promise<void> {
       auth: {
         developmentIssuer: true,
         trustedCountryHeader: "x-praxis-country",
+        trustedRegionHeader: "x-praxis-region",
         sessionTtlSeconds: 3600,
       },
     }) as unknown as DemoServer;
+
+    console.log("\n=== 2. First-party signup, Argon2id, login, rotation ===\n");
+
+    const demoPassword = "correct horse battery staple";
+    const signup = await server.inject({
+      method: "POST",
+      url: "/v1/auth/signup",
+      payload: {
+        handle: "Demo_Signup",
+        password: demoPassword,
+        residencyCountry: "US",
+        residencyRegion: "US-NV",
+      },
+    });
+    const signupBody = signup.json() as {
+      token: string;
+      sessionId: string;
+      handle: string;
+      profile: { residencyRegion: string | null; kycStatus: string };
+    };
+    check(
+      signup.statusCode === 201 &&
+        signupBody.handle === "demo_signup" &&
+        signupBody.profile.residencyRegion === "NV" &&
+        signupBody.profile.kycStatus === "unverified",
+      "signup created an unverified US-NV account and normalized the handle"
+    );
+
+    const credentials = await ownerPool.query<{ password_hash: string }>(
+      `SELECT password_hash FROM user_credentials WHERE user_id = (
+         SELECT id FROM users WHERE handle = 'demo_signup'
+       )`
+    );
+    const storedHash = credentials.rows[0]?.password_hash ?? "";
+    check(
+      storedHash.startsWith("$argon2id$") &&
+        !storedHash.includes(demoPassword) &&
+        !JSON.stringify(signupBody).includes("$argon2"),
+      "the password is stored as an Argon2id PHC hash and never returned by HTTP"
+    );
+
+    const wrongLogin = await server.inject({
+      method: "POST",
+      url: "/v1/auth/login",
+      payload: { handle: "demo_signup", password: "wrong password" },
+    });
+    const unknownLogin = await server.inject({
+      method: "POST",
+      url: "/v1/auth/login",
+      payload: { handle: "unknown_handle", password: "wrong password" },
+    });
+    check(
+      wrongLogin.statusCode === 401 &&
+        unknownLogin.statusCode === 401 &&
+        JSON.stringify(wrongLogin.json()) === JSON.stringify(unknownLogin.json()) &&
+        (wrongLogin.json() as JsonObject).error === "invalid_credentials",
+      "wrong passwords and unknown handles return the same generic 401"
+    );
+
+    const login = await server.inject({
+      method: "POST",
+      url: "/v1/auth/login",
+      payload: { handle: "Demo_Signup", password: demoPassword },
+    });
+    const loginBody = login.json() as { token: string };
+    check(
+      login.statusCode === 200 && loginBody.token !== signupBody.token,
+      "login issued a fresh opaque bearer session"
+    );
+
+    const rotated = await server.inject({
+      method: "POST",
+      url: "/v1/auth/rotate",
+      headers: bearer(signupBody.token),
+    });
+    const rotatedBody = rotated.json() as {
+      token: string;
+      rotatedFrom: string;
+    };
+    const oldAfterRotate = await server.inject({
+      method: "GET",
+      url: "/v1/me",
+      headers: bearer(signupBody.token),
+    });
+    const newAfterRotate = await server.inject({
+      method: "GET",
+      url: "/v1/me",
+      headers: bearer(rotatedBody.token),
+    });
+    check(
+      rotated.statusCode === 200 &&
+        rotatedBody.rotatedFrom === signupBody.sessionId &&
+        oldAfterRotate.statusCode === 401 &&
+        newAfterRotate.statusCode === 200,
+      "rotation revoked the old token atomically and the new token works"
+    );
+
+    const lockoutServer = buildServer({
+      pool: appPool,
+      auth: {
+        developmentIssuer: true,
+        trustedCountryHeader: "x-praxis-country",
+        trustedRegionHeader: "x-praxis-region",
+        sessionTtlSeconds: 3600,
+        loginMaxFailures: 2,
+        lockoutSeconds: 900,
+        loginRateLimitPerMinute: 1000,
+      },
+    }) as unknown as DemoServer;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await lockoutServer.inject({
+          method: "POST",
+          url: "/v1/auth/login",
+          payload: { handle: "demo_signup", password: "wrong password" },
+        });
+      }
+      const locked = await lockoutServer.inject({
+        method: "POST",
+        url: "/v1/auth/login",
+        payload: { handle: "demo_signup", password: demoPassword },
+      });
+      check(
+        locked.statusCode === 401 &&
+          (locked.json() as JsonObject).error === "invalid_credentials",
+        "two failed logins locked the account, and even the right password is denied"
+      );
+    } finally {
+      await lockoutServer.close();
+    }
+
+    const rateServer = buildServer({
+      pool: appPool,
+      auth: {
+        developmentIssuer: true,
+        trustedCountryHeader: "x-praxis-country",
+        trustedRegionHeader: "x-praxis-region",
+        sessionTtlSeconds: 3600,
+        loginRateLimitPerMinute: 2,
+      },
+    }) as unknown as DemoServer;
+    try {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        await rateServer.inject({
+          method: "POST",
+          url: "/v1/auth/login",
+          payload: { handle: "demo_signup", password: "wrong password" },
+        });
+      }
+      const rateLimited = await rateServer.inject({
+        method: "POST",
+        url: "/v1/auth/login",
+        payload: { handle: "demo_signup", password: demoPassword },
+      });
+      check(
+        rateLimited.statusCode === 429 &&
+          (rateLimited.json() as JsonObject).error === "rate_limited",
+        "the third login in a two-per-minute window returned 429 rate_limited"
+      );
+    } finally {
+      await rateServer.close();
+    }
 
     const aliceToken = await issueToken(server, aliceBase.userId);
     const bobToken = await issueToken(server, bobBase.userId);
     const reviewerToken = await issueToken(server, reviewerBase.userId);
     const frenchToken = await issueToken(server, frenchBase.userId);
     const alice: DemoUser = { ...aliceBase, token: aliceToken };
-    pass("issued opaque bearer sessions through the development issuer");
+    pass("issued dev-only sessions for the pre-seeded demo accounts");
 
-    console.log("\n=== 2. Sessions are hashed and revocable ===\n");
+    console.log("\n=== 3. Sessions are hashed and revocable ===\n");
 
     const anonymous = await server.inject({ method: "GET", url: "/v1/me" });
     check(
@@ -289,7 +466,7 @@ async function main(): Promise<void> {
       "a revoked session can no longer authenticate"
     );
 
-    console.log("\n=== 3. KYC gates deposits and trading ===\n");
+    console.log("\n=== 4. KYC gates deposits and trading ===\n");
 
     const eventMarket = await openMarket(appPool);
     pass(`created global event market ${eventMarket.slice(0, 8)}…`);
@@ -356,7 +533,7 @@ async function main(): Promise<void> {
       method: "PATCH",
       url: `/v1/admin/users/${alice.userId}/kyc`,
       headers: bearer(reviewerToken),
-      payload: { kycStatus: "verified", residencyCountry: "US" },
+      payload: { kycStatus: "verified", residencyCountry: "US", residencyRegion: "NV" },
     });
     check(
       approved.statusCode === 200 &&
@@ -397,11 +574,48 @@ async function main(): Promise<void> {
       "the order was accepted and owned by Alice, not the body actorId"
     );
 
-    console.log("\n=== 4. Residency product policy and actual location ===\n");
+    console.log("\n=== 5. Residency state policy and actual location ===\n");
 
     const financialMarket = await openMarket(appPool, {
       productType: "financial_contract",
     });
+
+    const nevadaFinancial = await eligibility(
+      server,
+      alice.token,
+      financialMarket
+    );
+    check(
+      nevadaFinancial.residency_region === "NV" &&
+        nevadaFinancial.can_trade === true,
+      "US-NV residency permits the seeded financial-contract policy"
+    );
+
+    const californiaFinancial = await eligibility(
+      server,
+      alice.token,
+      financialMarket,
+      { "x-praxis-country": "US", "x-praxis-region": "CA" }
+    );
+    check(
+      californiaFinancial.location_region === "CA" &&
+        californiaFinancial.effective_region === "CA" &&
+        californiaFinancial.can_trade === false &&
+        String(californiaFinancial.restriction_reason).includes("US-CA"),
+      "actual location US-CA denies financial contracts even for a US-NV resident"
+    );
+
+    const countryOnly = await eligibility(server, alice.token, eventMarket, {
+      "x-praxis-country": "US",
+    });
+    check(
+      countryOnly.location_country === "US" &&
+        countryOnly.location_region === null &&
+        countryOnly.effective_region === null &&
+        countryOnly.can_trade === false,
+      "a US country-only location fails closed because no state was supplied"
+    );
+
     const frenchFinancial = await eligibility(
       server,
       frenchToken,
@@ -429,6 +643,7 @@ async function main(): Promise<void> {
       auth: {
         developmentIssuer: true,
         trustedCountryHeader: null,
+        trustedRegionHeader: null,
         sessionTtlSeconds: 3600,
       },
     }) as unknown as DemoServer;
@@ -436,19 +651,24 @@ async function main(): Promise<void> {
       const ignoredHeader = await noTrustedHeaderServer.inject({
         method: "GET",
         url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: { ...bearer(alice.token), "x-praxis-country": "KP" },
+        headers: {
+          ...bearer(alice.token),
+          "x-praxis-country": "KP",
+          "x-praxis-region": "NV",
+        },
       });
       const ignoredBody = ignoredHeader.json() as JsonObject;
       check(
         ignoredBody.location_country === null &&
+          ignoredBody.location_region === null &&
           ignoredBody.can_trade === true,
-        "with no trusted proxy configured, a client country header is ignored"
+        "with no trusted proxy configured, client country and region headers are ignored"
       );
     } finally {
       await noTrustedHeaderServer.close();
     }
 
-    console.log("\n=== 5. Local markets follow the effective country ===\n");
+    console.log("\n=== 6. Local markets follow the effective country ===\n");
 
     const localMarket = await openMarket(appPool, {
       visibility: "local",
@@ -504,7 +724,7 @@ async function main(): Promise<void> {
       "the local market is visible and tradable from Morocco"
     );
 
-    console.log("\n=== 6. Restrictions are authoritative and expire ===\n");
+    console.log("\n=== 7. Restrictions are authoritative and expire ===\n");
 
     await ownerPool.query(
       `INSERT INTO account_restrictions
@@ -546,7 +766,7 @@ async function main(): Promise<void> {
       "the expired restriction no longer affects eligibility"
     );
 
-    console.log("\n=== 7. Daily risk limits use today's taker notional ===\n");
+    console.log("\n=== 8. Daily limits use total executed notional ===\n");
 
     const riskMarket = await openMarket(appPool);
     const bobRest = await server.inject({
@@ -570,6 +790,24 @@ async function main(): Promise<void> {
 
     await ownerPool.query(
       `UPDATE user_profiles
+          SET daily_trade_limit_cents = 400
+        WHERE user_id = $1`,
+      [bobBase.userId]
+    );
+    const bobAtLimit = await eligibility(server, bobToken, riskMarket);
+    check(
+      bobAtLimit.can_trade === false &&
+        bobAtLimit.daily_trade_notional_cents === "400" &&
+        bobAtLimit.daily_trade_remaining_cents === "0",
+      "Bob's 400-cent maker fill counted against his 400-cent limit"
+    );
+    await ownerPool.query(
+      `UPDATE user_profiles SET daily_trade_limit_cents = NULL WHERE user_id = $1`,
+      [bobBase.userId]
+    );
+
+    await ownerPool.query(
+      `UPDATE user_profiles
           SET daily_trade_limit_cents = 600
         WHERE user_id = $1`,
       [alice.userId]
@@ -581,7 +819,7 @@ async function main(): Promise<void> {
         atLimit.daily_trade_notional_cents === "600" &&
         atLimit.daily_trade_remaining_cents === "0" &&
         String(atLimit.restriction_reason).includes("daily trading limit"),
-      "today's 600-cent taker notional consumed the 600-cent limit"
+      "Alice's 600-cent taker notional consumed the 600-cent limit"
     );
 
     const overLimit = await server.inject({
@@ -605,7 +843,7 @@ async function main(): Promise<void> {
       "removing the limit restores eligibility"
     );
 
-    console.log("\n=== 8. Wallet flags and privileged surfaces ===\n");
+    console.log("\n=== 9. Wallet flags and privileged surfaces ===\n");
 
     const wallet = await server.inject({
       method: "GET",
@@ -617,9 +855,26 @@ async function main(): Promise<void> {
         (wallet.json() as JsonObject).can_view_wallet === true &&
         (wallet.json() as JsonObject).can_deposit === true &&
         (wallet.json() as JsonObject).can_withdraw === false &&
-        (wallet.json() as JsonObject).can_receive_payout === true,
-      "the wallet reports the play-money capabilities: deposit yes, withdraw no"
+        (wallet.json() as JsonObject).can_receive_payout === true &&
+        (wallet.json() as JsonObject).real_money_enabled === false &&
+        (wallet.json() as JsonObject).real_money_error ===
+          "real_money_not_enabled",
+      "the wallet reports play-money deposit yes, withdrawal no, and real money disabled"
     );
+
+    for (const path of ["/v1/wallet/deposits", "/v1/wallet/withdrawals"]) {
+      const realMoney = await server.inject({
+        method: "POST",
+        url: path,
+        headers: { ...bearer(alice.token), ...idempotency() },
+        payload: { amountCents: "1000", currency: "USD" },
+      });
+      check(
+        realMoney.statusCode === 403 &&
+          (realMoney.json() as JsonObject).error === "real_money_not_enabled",
+        `${path} is permanently denied with real_money_not_enabled`
+      );
+    }
 
     const rawLedger = await server.inject({
       method: "POST",
@@ -665,7 +920,7 @@ async function main(): Promise<void> {
     return;
   }
   console.log(
-    "\nDEMO PASSED: authentication, KYC, jurisdiction, visibility, restrictions, and limits are server-authoritative.\n"
+    "\nDEMO PASSED: first-party auth, Argon2id, KYC, state-level jurisdiction, visibility, restrictions, total executed notional, and permanent real-money denial are server-authoritative.\n"
   );
 }
 

@@ -97,6 +97,8 @@ export interface PlaceOrderInput {
   quantity: bigint;
   /** Trusted server-derived country; never accepted from an order body. */
   locationCountry?: string | null;
+  /** Trusted server-derived state/region; never accepted from an order body. */
+  locationRegion?: string | null;
 }
 
 export interface CancelOrderInput {
@@ -338,6 +340,32 @@ async function advisoryLockMarket(client: PoolClient, marketId: string): Promise
   );
 }
 
+/**
+ * The single market lock entry point for lifecycle mutations. Every operation
+ * that needs a market row lock takes the market advisory lock first, then the
+ * row. This keeps the global order:
+ *   market advisory -> market row -> profile row -> cash accounts -> share accounts.
+ */
+export async function lockMarketForUpdate(
+  client: PoolClient,
+  marketId: string
+): Promise<{ id: string; status: MarketStatus; symbol: string }> {
+  await advisoryLockMarket(client, marketId);
+  const result = await client.query<{
+    id: string;
+    status: MarketStatus;
+    symbol: string;
+  }>(
+    `SELECT id, status, symbol FROM markets WHERE id = $1 FOR UPDATE`,
+    [marketId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    throw new MarketNotFoundError(marketId);
+  }
+  return row;
+}
+
 async function loadMarketForWrite(
   client: PoolClient,
   marketId: string
@@ -410,14 +438,19 @@ async function ensureShareAccounts(
 }
 
 /**
- * Enforce the single global lock order for every M2 operation:
+ * Enforce the single global lock order for every value-moving operation:
  *
  *   1. per-market transaction advisory lock
- *   2. cash accounts, ordered by id (lock_accounts)
- *   3. share accounts, ordered by id (lock_share_accounts)
+ *   2. market row (lifecycle transitions and finalize only)
+ *   3. per-user profile row (order admission only)
+ *   4. cash accounts, ordered by id (lock_accounts)
+ *   5. share accounts, ordered by id (lock_share_accounts)
  *
- * No operation may acquire a cash lock after a share lock. Call this once,
- * after the market lock and after the participant set is known.
+ * An operation may skip a step it does not need, but it may never acquire an
+ * earlier step after a later one. In particular, no operation may take a cash
+ * lock after a share lock. Call this after the market lock, after the profile
+ * lock when the operation admits an order, and after the participant set is
+ * known.
  */
 async function lockOperationAccounts(
   client: PoolClient,
@@ -1382,6 +1415,7 @@ export async function placeOrder(
         actorId,
         marketId,
         locationCountry: input.locationCountry ?? null,
+        locationRegion: input.locationRegion ?? null,
         prospectiveNotionalCents: BigInt(priceCents) * quantity,
       });
 

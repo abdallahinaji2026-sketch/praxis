@@ -905,6 +905,212 @@ describe("M3 hardening", () => {
     ).toHaveLength(1);
   });
 
+  it("settles exactly once under concurrent timeout ticks, independent of changed", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen({
+      closeTime: new Date(Date.now() + 5_000).toISOString(),
+      maxResolutionTime: new Date(Date.now() + 8_000).toISOString(),
+    });
+    await tradePair(marketId, yesUser!, noUser!, 10n);
+    await closeMarket(appPool, {
+      actorId: SYSTEM_USER_ID,
+      idempotencyKey: key(),
+      marketId,
+    });
+
+    // Hold the market advisory lock so both tick transactions fetch the same
+    // due row and then queue behind the lock. The first one to acquire it
+    // settles; the second replays the stored operation and must report
+    // changed=false without touching the settlement again.
+    const lockClient = await appPool.connect();
+    try {
+      await lockClient.query(
+        `SELECT pg_advisory_lock(
+           hashtextextended('praxis:market:' || $1::text, 0)
+         )`,
+        [marketId]
+      );
+
+      const now = new Date(Date.now() + 9_000);
+      const first = tick(appPool, { now });
+      const second = tick(appPool, { now });
+
+      let waiters = 0;
+      for (let attempt = 0; attempt < 100 && waiters < 2; attempt += 1) {
+        const waiting = await ownerPool.query<{ count: number }>(
+          `SELECT count(*)::int AS count
+             FROM pg_locks
+            WHERE NOT granted`
+        );
+        waiters = waiting.rows[0]?.count ?? 0;
+        if (waiters < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+      expect(waiters).toBeGreaterThanOrEqual(2);
+
+      await lockClient.query(
+        `SELECT pg_advisory_unlock(
+           hashtextextended('praxis:market:' || $1::text, 0)
+         )`,
+        [marketId]
+      );
+
+      const [left, right] = await Promise.all([first, second]);
+      expect(left.errors).toEqual([]);
+      expect(right.errors).toEqual([]);
+      const actions = [...left.actions, ...right.actions].filter(
+        (action) => action.marketId === marketId && action.phase === "timeout"
+      );
+      expect(actions).toHaveLength(2);
+      expect(actions.map((action) => action.changed).sort()).toEqual([
+        false,
+        true,
+      ]);
+
+      const settlement = await ownerPool.query<{
+        count: number;
+        total_pairs: string;
+        total_payout_cents: string;
+      }>(
+        `SELECT count(*)::int AS count,
+                max(total_pairs)::text AS total_pairs,
+                max(total_payout_cents)::text AS total_payout_cents
+           FROM settlements WHERE market_id = $1`,
+        [marketId]
+      );
+      expect(settlement.rows[0]).toMatchObject({
+        count: 1,
+        total_pairs: "10",
+        total_payout_cents: "1000",
+      });
+
+      const collateral = await ownerPool.query<{ balance: string }>(
+        `SELECT COALESCE(SUM(balance_cents), 0)::text AS balance
+           FROM accounts
+          WHERE market_id = $1 AND account_type = 'market_collateral'`,
+        [marketId]
+      );
+      expect(collateral.rows[0]?.balance).toBe("0");
+
+      const lifecycle = await getMarketLifecycle(appPool, marketId);
+      expect(lifecycle.status).toBe("voided");
+      const log = await getPublicLog(appPool, marketId);
+      expect(
+        log.filter((entry) => entry.event_type === "settlement_completed")
+      ).toHaveLength(1);
+      expect(
+        log.filter((entry) => entry.event_type === "market_voided")
+      ).toHaveLength(1);
+    } finally {
+      try {
+        await lockClient.query(
+          `SELECT pg_advisory_unlock(
+             hashtextextended('praxis:market:' || $1::text, 0)
+           )`,
+          [marketId]
+        );
+      } catch {
+        // The lock may already be released.
+      }
+      lockClient.release();
+    }
+  });
+
+  it("mixes settlement and order placement on shared users without deadlock", async () => {
+    const [alice, bob] = await fund(2);
+    const settlementMarkets: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const marketId = await makeOpen();
+      await tradePair(marketId, alice!, bob!, 5n);
+      await closeAndPropose(marketId, "YES");
+      settlementMarkets.push(marketId);
+    }
+    const orderMarkets: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      orderMarkets.push(await makeOpen());
+    }
+
+    // Force both operation families to contend on the same user: settlement
+    // needs Alice's cash/share accounts; order admission needs her profile row
+    // and then the same cash accounts. The global order is market advisory ->
+    // market row -> profile -> cash by id -> share by id, so releasing the
+    // barrier cannot produce a cycle.
+    const barrier = await ownerPool.connect();
+    try {
+      await barrier.query("BEGIN");
+      await barrier.query(
+        `SELECT 1 FROM user_profiles WHERE user_id = $1 FOR UPDATE`,
+        [alice!.userId]
+      );
+      await barrier.query(
+        `SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE`,
+        [alice!.availableAccountId]
+      );
+
+      const settlements = settlementMarkets.map((marketId) =>
+        finalizeResolution(appPool, {
+          actorId: RESOLVER_BOT_ID,
+          idempotencyKey: key(),
+          marketId,
+          effectiveNow: afterDisputeWindow(),
+        })
+      );
+      const orders = orderMarkets.map((marketId) =>
+        placeOrder(appPool, {
+          actorId: alice!.userId,
+          idempotencyKey: key(),
+          marketId,
+          side: "buy",
+          outcome: "YES",
+          priceCents: 50,
+          quantity: 5n,
+        })
+      );
+
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      await barrier.query("COMMIT");
+
+      const results = await Promise.allSettled([...settlements, ...orders]);
+      expect(results.map((result) => result.status)).toEqual([
+        "fulfilled",
+        "fulfilled",
+        "fulfilled",
+        "fulfilled",
+      ]);
+    } finally {
+      try {
+        await barrier.query("ROLLBACK");
+      } catch {
+        // Already committed.
+      }
+      barrier.release();
+    }
+
+    for (const marketId of settlementMarkets) {
+      const settlement = await ownerPool.query<{ count: number }>(
+        `SELECT count(*)::int AS count FROM settlements WHERE market_id = $1`,
+        [marketId]
+      );
+      expect(settlement.rows[0]?.count).toBe(1);
+      const collateral = await ownerPool.query<{ balance: string }>(
+        `SELECT COALESCE(SUM(balance_cents), 0)::text AS balance
+           FROM accounts
+          WHERE market_id = $1 AND account_type = 'market_collateral'`,
+        [marketId]
+      );
+      expect(collateral.rows[0]?.balance).toBe("0");
+    }
+    for (const marketId of orderMarkets) {
+      const order = await ownerPool.query<{ count: number }>(
+        `SELECT count(*)::int AS count
+           FROM orders WHERE market_id = $1 AND user_id = $2`,
+        [marketId, alice!.userId]
+      );
+      expect(order.rows[0]?.count).toBe(1);
+    }
+  });
+
   it("snapshots the last trade price for VOID and falls back without a trade", async () => {
     const [yesUser, noUser] = await fund(2);
     const traded = await makeOpen({

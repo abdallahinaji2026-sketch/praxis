@@ -18,6 +18,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@node-rs/argon2": "^2.2.2",
     "fastify": "^5.12.8",
     "pg": "^8.16.3"
   },

@@ -3,7 +3,7 @@ import type { MarketStatus, ProductType } from "./market.js";
 import { MarketNotFoundError } from "./marketErrors.js";
 import { LedgerError, ValidationError, isUuid } from "./ledger.js";
 import { getProfile, type KycStatus, type UserProfile } from "./auth.js";
-import { normalizeCountryCode } from "./countries.js";
+import { normalizeCountryCode, normalizeRegionCode } from "./countries.js";
 
 type Db = Pool | PoolClient;
 
@@ -25,8 +25,11 @@ export interface PermissionDecision {
   market_id: string | null;
   kyc_status: KycStatus;
   residency_country: string;
+  residency_region: string | null;
   location_country: string | null;
+  location_region: string | null;
   effective_country: string;
+  effective_region: string | null;
   product_type: ProductType | null;
   market_visibility: MarketVisibility | null;
   market_status: MarketStatus | null;
@@ -38,6 +41,7 @@ export interface PermissionDecision {
   can_withdraw: boolean;
   can_view_wallet: boolean;
   can_receive_payout: boolean;
+  real_money_enabled: boolean;
   restriction_reason: string | null;
   daily_trade_limit_cents: string | null;
   daily_trade_notional_cents: string;
@@ -62,6 +66,7 @@ interface RestrictionRow {
 
 interface PolicyRow {
   country_code: string;
+  region_code: string;
   allowed: boolean;
   reason: string;
 }
@@ -76,6 +81,8 @@ export interface EvaluatePermissionsInput {
   marketId?: string | null;
   /** Only ever supplied by the server from a trusted proxy header. */
   locationCountry?: string | null;
+  /** Only ever supplied by the server from a trusted proxy header. */
+  locationRegion?: string | null;
   /** Optional order size for a pre-trade daily-limit check. */
   prospectiveNotionalCents?: bigint;
   now?: Date;
@@ -84,19 +91,26 @@ export interface EvaluatePermissionsInput {
 async function policyFor(
   db: Db,
   countryCode: string,
+  regionCode: string | null,
   productType: ProductType
 ): Promise<JurisdictionResult> {
+  const policyRegion = regionCode ?? "*";
   const result = await db.query<PolicyRow>(
-    `SELECT country_code, allowed, reason
+    `SELECT country_code, region_code, allowed, reason
        FROM jurisdiction_policies
-      WHERE country_code = $1 AND product_type = $2`,
-    [countryCode, productType]
+      WHERE country_code = $1
+        AND region_code = $2
+        AND product_type = $3`,
+    [countryCode, policyRegion, productType]
   );
   const policy = result.rows[0];
   if (!policy) {
     return {
       allowed: false,
-      reason: `This product is not available in ${countryCode}.`,
+      reason:
+        regionCode === null
+          ? `This product is not available in ${countryCode}.`
+          : `This product is not available in ${countryCode}-${regionCode}.`,
     };
   }
   return {
@@ -108,7 +122,9 @@ async function policyFor(
 async function jurisdictionFor(
   db: Db,
   residencyCountry: string,
+  residencyRegion: string | null,
   locationCountry: string | null,
+  locationRegion: string | null,
   productType: ProductType | null
 ): Promise<JurisdictionResult> {
   if (productType === null) {
@@ -118,12 +134,26 @@ async function jurisdictionFor(
     };
   }
 
-  const residency = await policyFor(db, residencyCountry, productType);
+  const residency = await policyFor(
+    db,
+    residencyCountry,
+    residencyRegion,
+    productType
+  );
   if (!residency.allowed) {
     return residency;
   }
-  if (locationCountry !== null && locationCountry !== residencyCountry) {
-    const location = await policyFor(db, locationCountry, productType);
+  if (
+    locationCountry !== null &&
+    (locationCountry !== residencyCountry ||
+      locationRegion !== residencyRegion)
+  ) {
+    const location = await policyFor(
+      db,
+      locationCountry,
+      locationRegion,
+      productType
+    );
     if (!location.allowed) {
       return location;
     }
@@ -174,6 +204,11 @@ async function activeRestrictions(
   return result.rows;
 }
 
+/**
+ * Total executed notional for the user in the current UTC day. Both maker and
+ * taker legs count: maker fills consume the same daily risk budget as taker
+ * fills. Open orders are not counted until they execute.
+ */
 async function dailyNotional(
   db: Db,
   userId: string,
@@ -185,7 +220,6 @@ async function dailyNotional(
        JOIN orders o ON o.id = tl.order_id
        JOIN trades t ON t.id = tl.trade_id
       WHERE o.user_id = $1
-        AND tl.role = 'taker'
         AND t.created_at >= date_trunc('day', $2::timestamptz)
         AND t.created_at < date_trunc('day', $2::timestamptz) + interval '1 day'`,
     [userId, now.toISOString()]
@@ -234,6 +268,16 @@ export async function evaluatePermissions(
     input.locationCountry === undefined || input.locationCountry === null
       ? null
       : normalizeCountryCode(input.locationCountry, "locationCountry");
+  const locationRegion =
+    locationCountry === null ||
+    input.locationRegion === undefined ||
+    input.locationRegion === null
+      ? null
+      : normalizeRegionCode(
+          input.locationRegion,
+          locationCountry,
+          "locationRegion"
+        );
   const now = input.now ?? new Date();
 
   const profile: UserProfile = await getProfile(db, input.userId);
@@ -241,6 +285,10 @@ export async function evaluatePermissions(
     marketId === null ? null : await loadMarketForPermission(db, marketId);
   const productType = market?.product_type ?? null;
   const effectiveCountry = locationCountry ?? profile.residencyCountry;
+  // If an actual location is supplied, do not fall back to the profile region:
+  // a country-only location must fail closed at state level for US policy.
+  const effectiveRegion =
+    locationCountry === null ? profile.residencyRegion : locationRegion;
 
   const restrictions = await activeRestrictions(db, {
     userId: input.userId,
@@ -258,7 +306,9 @@ export async function evaluatePermissions(
   const jurisdiction = await jurisdictionFor(
     db,
     profile.residencyCountry,
+    profile.residencyRegion,
     locationCountry,
+    locationRegion,
     productType
   );
 
@@ -354,8 +404,11 @@ export async function evaluatePermissions(
     market_id: marketId,
     kyc_status: profile.kycStatus,
     residency_country: profile.residencyCountry,
+    residency_region: profile.residencyRegion,
     location_country: locationCountry,
+    location_region: locationRegion,
     effective_country: effectiveCountry,
+    effective_region: effectiveRegion,
     product_type: productType,
     market_visibility: market?.visibility ?? null,
     market_status: market?.status ?? null,
@@ -368,6 +421,8 @@ export async function evaluatePermissions(
     can_withdraw: false,
     can_view_wallet: true,
     can_receive_payout: canReceivePayout,
+    // Real-money deposit/withdraw is a permanent deny in this release.
+    real_money_enabled: false,
     restriction_reason: restrictionReason,
     daily_trade_limit_cents: profile.dailyTradeLimitCents,
     daily_trade_notional_cents: notional.toString(),
@@ -379,6 +434,7 @@ export interface AssertCanTradeInput {
   actorId: string;
   marketId: string;
   locationCountry?: string | null;
+  locationRegion?: string | null;
   prospectiveNotionalCents?: bigint;
 }
 
@@ -395,7 +451,8 @@ export async function assertCanTrade(
   // two concurrent orders on different markets could both read yesterday's
   // notional and both pass the daily limit. The profile row is also the
   // authoritative KYC/residency record, so an in-flight KYC change cannot race
-  // the permission decision.
+  // the permission decision. This is step 3 of the global lock order: market
+  // advisory -> market row -> profile -> cash by id -> share by id.
   await client.query(
     `SELECT 1 FROM user_profiles WHERE user_id = $1 FOR UPDATE`,
     [input.actorId]
@@ -405,6 +462,7 @@ export async function assertCanTrade(
     userId: input.actorId,
     marketId: input.marketId,
     locationCountry: input.locationCountry ?? null,
+    locationRegion: input.locationRegion ?? null,
     prospectiveNotionalCents: input.prospectiveNotionalCents,
   });
   if (!decision.can_trade) {
@@ -442,13 +500,18 @@ export interface MarketCatalogueItem {
 export interface ListMarketsInput {
   userId: string;
   locationCountry?: string | null;
+  locationRegion?: string | null;
   scope?: "all" | "global" | "local";
 }
 
 export async function listVisibleMarkets(
   db: Db,
   input: ListMarketsInput
-): Promise<{ country: string; markets: MarketCatalogueItem[] }> {
+): Promise<{
+  country: string;
+  region: string | null;
+  markets: MarketCatalogueItem[];
+}> {
   if (!isUuid(input.userId)) {
     throw new ValidationError("userId must be a UUID");
   }
@@ -462,7 +525,19 @@ export async function listVisibleMarkets(
     input.locationCountry === undefined || input.locationCountry === null
       ? null
       : normalizeCountryCode(input.locationCountry, "locationCountry");
+  const locationRegion =
+    locationCountry === null ||
+    input.locationRegion === undefined ||
+    input.locationRegion === null
+      ? null
+      : normalizeRegionCode(
+          input.locationRegion,
+          locationCountry,
+          "locationRegion"
+        );
   const country = locationCountry ?? profile.residencyCountry;
+  const region =
+    locationCountry === null ? profile.residencyRegion : locationRegion;
 
   const result = await db.query<{
     id: string;
@@ -499,9 +574,10 @@ export async function listVisibleMarkets(
         userId: input.userId,
         marketId: row.id,
         locationCountry,
+        locationRegion,
       }),
     });
   }
 
-  return { country, markets };
+  return { country, region, markets };
 }
