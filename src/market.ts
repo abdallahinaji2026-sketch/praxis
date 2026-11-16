@@ -10,6 +10,7 @@ import {
   type LedgerTransactionType,
 } from "./ledger.js";
 import {
+  AdminRoleRequiredError,
   MarketAlreadyResolvedError,
   MarketInvariantError,
   MarketNotFoundError,
@@ -19,6 +20,8 @@ import {
 } from "./marketErrors.js";
 import { runIdempotentOperation, translateM2DatabaseError, type OperationContext } from "./operations.js";
 import { InsufficientSharesError, postShareWithin } from "./shareLedger.js";
+import { assertCanTrade } from "./permissions.js";
+import { normalizeCountryCode, optionalCountryCode } from "./countries.js";
 import {
   MARKET_CREATOR_BOT_ID,
   SYSTEM_USER_ID,
@@ -41,6 +44,11 @@ export type Side = "buy" | "sell";
 export type Outcome = "YES" | "NO";
 export type Resolution = "YES" | "NO" | "VOID";
 export type OrderStatus = "open" | "partially_filled" | "filled" | "cancelled";
+export type ProductType =
+  | "event_contract"
+  | "sports_contract"
+  | "financial_contract";
+export type MarketVisibility = "global" | "local";
 
 export interface MarketAccounts {
   marketId: string;
@@ -51,6 +59,7 @@ export interface MarketAccounts {
 }
 
 export interface MarketSpecInput {
+  productType?: ProductType;
   question: string;
   primarySourceName: string;
   primarySourceUrl: string;
@@ -73,6 +82,8 @@ export interface CreateMarketInput {
   takerFeeBps?: number;
   status?: MarketStatus;
   actorId?: string;
+  visibility?: MarketVisibility;
+  countryCode?: string | null;
   spec?: Partial<MarketSpecInput>;
 }
 
@@ -84,6 +95,8 @@ export interface PlaceOrderInput {
   outcome: Outcome;
   priceCents: number;
   quantity: bigint;
+  /** Trusted server-derived country; never accepted from an order body. */
+  locationCountry?: string | null;
 }
 
 export interface CancelOrderInput {
@@ -1104,6 +1117,19 @@ function isoTime(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : value;
 }
 
+function assertProductType(value: unknown): ProductType {
+  if (
+    value !== "event_contract" &&
+    value !== "sports_contract" &&
+    value !== "financial_contract"
+  ) {
+    throw new ValidationError(
+      "productType must be event_contract, sports_contract, or financial_contract"
+    );
+  }
+  return value;
+}
+
 function defaultMarketSpec(
   symbol: string,
   overrides: Partial<MarketSpecInput> | undefined
@@ -1117,6 +1143,7 @@ function defaultMarketSpec(
     new Date(closeMillis + 24 * 60 * 60 * 1000);
 
   return {
+    productType: overrides?.productType ?? "event_contract",
     question: `Will ${symbol} resolve YES?`,
     primarySourceName: "Test primary source",
     primarySourceUrl: "https://example.com/primary",
@@ -1141,17 +1168,19 @@ export async function insertMarketSpec(
   marketId: string,
   spec: MarketSpecInput
 ): Promise<void> {
+  const productType = assertProductType(spec.productType ?? "event_contract");
   await client.query(
     `INSERT INTO market_specs
-       (market_id, question, primary_source_name, primary_source_url,
-        fallback_source_name, fallback_source_url, resolution_timezone,
-        close_time, tie_break_rule, postponement_rule, cancellation_rule,
-        cancellation_void_price_cents, last_trade_fallback_price_cents,
-        max_resolution_time, dispute_window_minutes,
-        dispute_decision_deadline_minutes)
+       (market_id, product_type, question, primary_source_name,
+        primary_source_url, fallback_source_name, fallback_source_url,
+        resolution_timezone, close_time, tie_break_rule, postponement_rule,
+        cancellation_rule, cancellation_void_price_cents,
+        last_trade_fallback_price_cents, max_resolution_time,
+        dispute_window_minutes, dispute_decision_deadline_minutes)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-             $14, $15, $16)
+             $14, $15, $16, $17)
      ON CONFLICT (market_id) DO UPDATE SET
+       product_type = EXCLUDED.product_type,
        question = EXCLUDED.question,
        primary_source_name = EXCLUDED.primary_source_name,
        primary_source_url = EXCLUDED.primary_source_url,
@@ -1170,6 +1199,7 @@ export async function insertMarketSpec(
        updated_at = now()`,
     [
       marketId,
+      productType,
       spec.question,
       spec.primarySourceName,
       spec.primarySourceUrl,
@@ -1204,6 +1234,20 @@ export async function createMarket(
     throw new ValidationError("createMarket supports only draft or open status");
   }
   const actorId = input.actorId ?? MARKET_CREATOR_BOT_ID;
+  const visibility = input.visibility ?? "global";
+  if (visibility !== "global" && visibility !== "local") {
+    throw new ValidationError("visibility must be global or local");
+  }
+  let countryCode: string | null = null;
+  if (visibility === "local") {
+    countryCode = normalizeCountryCode(input.countryCode, "countryCode");
+  } else if (
+    input.countryCode !== undefined &&
+    input.countryCode !== null &&
+    input.countryCode !== ""
+  ) {
+    throw new ValidationError("countryCode is only allowed for local markets");
+  }
   const spec =
     input.spec === undefined && status === "draft"
       ? null
@@ -1212,13 +1256,19 @@ export async function createMarket(
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    const creatorRole = await getAdminRole(client, actorId);
+    if (creatorRole !== "market_creator" && creatorRole !== "system") {
+      throw new AdminRoleRequiredError(
+        "Only a market_creator or the system actor may create markets"
+      );
+    }
     await setAdminContext(client, actorId, "market_creator", "market.create");
 
     const market = await client.query<{ id: string }>(
-      `INSERT INTO markets (symbol, status, taker_fee_bps)
-       VALUES ($1, 'draft', $2)
+      `INSERT INTO markets (symbol, status, taker_fee_bps, visibility, country_code)
+       VALUES ($1, 'draft', $2, $3, $4)
        RETURNING id`,
-      [input.symbol, feeBps]
+      [input.symbol, feeBps, visibility, countryCode]
     );
     const marketId = market.rows[0]?.id;
     if (!marketId) {
@@ -1324,6 +1374,16 @@ export async function placeOrder(
       if (market.status !== "open") {
         throw new MarketNotOpenError(market.status);
       }
+
+      // This is the authorization gate, not the UI. It shares the order
+      // transaction and therefore the same snapshot as reservations, trades,
+      // and the ledger writes that follow.
+      await assertCanTrade(context.client, {
+        actorId,
+        marketId,
+        locationCountry: input.locationCountry ?? null,
+        prospectiveNotionalCents: BigInt(priceCents) * quantity,
+      });
 
       const candidates = await crossingOrders(
         context.client,
@@ -1576,8 +1636,10 @@ export async function closeMarket(
     },
     async (context) => {
       const role = await getAdminRole(context.client, actorId);
-      if (!role) {
-        throw new MarketInvariantError("Actor does not hold an admin role");
+      if (role !== "market_creator" && role !== "system") {
+        throw new AdminRoleRequiredError(
+          "Only a market_creator or the system actor may close markets"
+        );
       }
       await setAdminContext(context.client, actorId, role, "market.close");
 

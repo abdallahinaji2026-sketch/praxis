@@ -27,6 +27,8 @@ import { buildServer } from "../src/server.js";
 import {
   SYSTEM_USER_ID,
   appDatabaseUrl,
+  bearerHeaders,
+  issueTestToken,
   ownerDatabaseUrl,
   resetAndMigrate,
   type TestUser,
@@ -971,13 +973,16 @@ describe("M3 HTTP surface", () => {
     await closeAndPropose(marketId, "YES");
 
     const server = buildServer({ pool: appPool });
+    const token = await issueTestToken(appPool, RESOLVER_BOT_ID);
     try {
       const response = await server.inject({
         method: "POST",
         url: `/v1/markets/${marketId}/finalize`,
-        headers: { "idempotency-key": key() },
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
         payload: {
-          actorId: RESOLVER_BOT_ID,
           now: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
         },
       });

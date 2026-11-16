@@ -1,12 +1,15 @@
-# PRAXIS backend core — M1 ledger, M2 market engine, M3 lifecycle
+# PRAXIS backend core — M1 ledger, M2 market engine, M3 lifecycle, M4 auth
 
 M1 is the PostgreSQL money foundation for PRAXIS; M2 adds limit orders, a
 separate share ledger, price-time matching, fees, and settlement; M3 adds the
 market rulebook, a database-enforced resolution state machine, disputes, a
-public hash-chained event log, and an append-only admin audit trail. Everything
-is **play money only**: `currency` has exactly one value, `PLAY`. There are no
-real payments, deposits, withdrawals, AMMs, authentication, or UI in these
-milestones.
+public hash-chained event log, and an append-only admin audit trail. M4 adds
+authenticated actor identity and server-authoritative permissions: every market
+and money surface answers who is asking, what they may do in their jurisdiction
+and circumstances, and enforces the answer inside the same database transaction
+as the write. Everything is **play money only**: `currency` has exactly one
+value, `PLAY`. There are no real payments, deposits, withdrawals, AMMs, or UI in
+these milestones.
 
 ## What is implemented
 
@@ -64,6 +67,35 @@ M3:
 - M3 test suite, `npm test` / `npm run test:fuzz` / `npm run test:scale` tiers,
   and `npm run demo:m3`.
 
+M4:
+
+- Opaque bearer sessions. Only a SHA-256 digest of the token is stored; expired
+  and revoked sessions are indistinguishable to callers. Session issuance is a
+  development-only endpoint, ready to be replaced by an identity provider.
+- An authenticated actor on every protected route. A request-body `actorId` is
+  ignored, and the actor used for orders, ledger, and lifecycle actions comes
+  from the session.
+- Per-account profiles with KYC state, verified residency, date of birth,
+  withdrawal status, and an optional daily trade limit.
+- A single permission evaluator that computes `can_view_market`, `can_simulate`,
+  `can_trade`, `can_deposit`, `can_withdraw`, `can_view_wallet`,
+  `can_receive_payout`, eligibility, and `restriction_reason` from database
+  state. UI flags are only a projection of this result.
+- Jurisdiction policy per country and product type, checked against both
+  verified residency and an optional trusted actual-location header. A missing
+  policy is a deny.
+- Global and local market visibility. Local markets are exposed only to the
+  effective country, and visibility is immutable after the draft stage.
+- Account, product, and market restrictions with start/end windows. Expiry is
+  evaluated server-side at read and write time.
+- Daily risk limits measured against today's taker notional plus the
+  prospective order. The trade guard runs on the same `PoolClient` and inside
+  the same transaction as reservations, matching, and ledger writes.
+- `compliance` admin role and a KYC review route. Runtime roles cannot grant
+  themselves a role or edit jurisdiction/restriction policy.
+- M4 test suite, `npm run demo:m4`, and
+  `docs/M4_AUTH_PERMISSIONS_PROPOSAL.md`.
+
 ## Quick start
 
 Requirements: Node.js 22.12+ and Docker Compose.
@@ -81,6 +113,7 @@ npm test
 npm run demo
 npm run demo:m2
 npm run demo:m3
+npm run demo:m4
 ```
 
 Test tiers:
@@ -109,6 +142,18 @@ npm run db:reset  # DROP SCHEMA public CASCADE + recreate; local only
 `docker-compose.yml` uses a dedicated volume (Compose prefixes it with the
 project name) and sets both PostgreSQL and the container timezone to UTC.
 
+M4 settings (optional):
+
+```powershell
+$env:AUTH_SESSION_TTL_SECONDS = "604800"   # default: 7 days
+$env:AUTH_DEV_SESSION_ISSUER  = "false"    # default: enabled unless NODE_ENV=production
+$env:AUTH_TRUSTED_COUNTRY_HEADER = "x-praxis-country"  # default: disabled
+```
+
+The trusted country header must be set only when a reverse proxy strips any
+client-supplied copy and injects its own. With the setting unset, PRAXIS uses
+verified residency and ignores location headers entirely.
+
 ## Files
 
 | Path | Purpose |
@@ -123,25 +168,33 @@ project name) and sets both PostgreSQL and the container timezone to UTC.
 | `migrations/008_m3_schema.sql` | Specs, proposals, disputes, voids, public log, audit, alerts |
 | `migrations/009_m3_invariants.sql` | State-machine trigger, spec immutability, hash chain, audit triggers |
 | `migrations/010_m3_privileges.sql` | M3 writer/app grants; audit is owner/migration-only |
+| `migrations/011_m4_schema.sql` | Profiles, KYC, sessions, jurisdiction policy, restrictions, visibility |
+| `migrations/012_m4_invariants.sql` | Profile bootstrap, session immutability, visibility freeze, restriction history |
+| `migrations/013_m4_privileges.sql` | M4 runtime grants; policy/restrictions stay owner-managed |
 | `src/ledger.ts` | Cash posting, idempotency, locking, reversals, in-transaction posting |
 | `src/shareLedger.ts` | Share posting, locking, and share sufficiency checks |
 | `src/market.ts` | Market creation, order placement, matching, cancel, close, settlement engine |
 | `src/lifecycle.ts` | M3 spec/draft/open, proposals, disputes, finalize, void, log, tick, staleness |
+| `src/auth.ts` | Session hashing/issuance/revocation, profiles, self-service updates, KYC review |
+| `src/permissions.ts` | Authoritative eligibility, visibility, restrictions, jurisdictions, limits |
+| `src/countries.ts` | ISO 3166-1 alpha-2 normalization |
 | `src/m3Context.ts` | Seeded M3 actors, admin session context, public-log helpers and types |
 | `src/fees.ts` | Integer taker-fee and fee-buffer formulas |
 | `src/operations.ts` | Multi-transaction idempotency and database error mapping |
 | `src/reconcile.ts` | Full cash/share/order/collateral/settlement recompute |
-| `src/server.ts` | Fastify routes (M1, M2, M3) and the tick loop |
+| `src/server.ts` | Fastify routes (M1–M4), bearer auth, and the tick loop |
 | `src/migrate.ts` | Advisory-locked migration runner |
 | `scripts/demo.ts` | M1 test suite + tamper attempts + reconciliation |
 | `scripts/demo-m2.ts` | M2 lifecycle, share tamper attempts, VOID settlement, reconciliation |
 | `scripts/demo-m3.ts` | M3 lifecycle, public log, tamper attempt, disputes, audit, reconciliation |
+| `scripts/demo-m4.ts` | M4 sessions, KYC, jurisdiction, local visibility, restrictions, limits |
 | `scripts/run-vitest.mjs` | Test-tier runner (`fast`, `fuzz`, `scale`) |
 | `tests/ledger.test.ts` | 30 M1 integration tests against real PostgreSQL |
 | `tests/m2-market.test.ts` | M2 functional, concurrency, and tamper tests |
 | `tests/m2-scale.test.ts` | Isolated ~1000-position settlement scale test |
 | `tests/m2-fuzz.test.ts` | Property test against `tests/reference-model.ts` |
 | `tests/m3-lifecycle.test.ts` | M3 spec, transitions, disputes, log, audit, tick, HTTP tests |
+| `tests/m4-auth.test.ts` | M4 identity, KYC, jurisdiction, visibility, restriction, limit tests |
 | `tests/reference-model.ts` | Independent plain-array/integer model of M2 |
 | `tests/m3-helpers.ts` | Lifecycle, role, and clock helpers for M2/M3 tests |
 
@@ -187,6 +240,13 @@ M3 adds `admin_role`, `cancellation_rule`, `proposal_status`,
 `dispute_status`, `void_source`, `public_actor_kind`,
 `public_log_event_type`, `admin_action_type`, `surveillance_event_type`, and
 `ops_alert_type`.
+
+M4 adds `kyc_status = ('unverified', 'pending', 'verified', 'rejected')`,
+`product_type = ('event_contract', 'sports_contract',
+'financial_contract')`, `market_visibility = ('global', 'local')`,
+`withdrawal_status = ('unavailable', 'pending', 'approved', 'rejected')`, and
+`restriction_type = ('compliance', 'risk', 'account')`. `admin_role` gains
+`compliance`.
 
 M1 tables (unchanged in purpose):
 
@@ -246,8 +306,8 @@ M3 adds:
   `actor_id = NULL`; the hash covers the redacted representation.
 - `admin_audit_log` — append-only who/what/when/before/after rows written by
   triggers. Only the owner/migration role may read or grant access.
-- `admin_roles` — `market_creator`, `resolver`, and `dispute_reviewer`;
-  authorization checks live in the service transaction.
+- `admin_roles` — `market_creator`, `resolver`, `dispute_reviewer`, and
+  `compliance`; authorization checks live in the service transaction.
 - `ops_alerts` — tick staleness alerts (`tick_stale`). M3 captures the data but
   intentionally ships no detection logic.
 - `surveillance_events` — reserved append-only capture table for M3
@@ -255,6 +315,33 @@ M3 adds:
 
 The seeded M3 bot actors are system `...0001`, resolver `...0003`, market
 creator `...0004`, and dispute reviewer `...0005`.
+
+M4 adds:
+
+- `user_profiles` — one row per user, created automatically by a
+  `SECURITY DEFINER` trigger on `users`. Holds verified residency (`CHAR(2)`,
+  default `US`), `kyc_status` (default `unverified`), KYC verification time,
+  date of birth, withdrawal status, and an optional
+  `daily_trade_limit_cents`. Self-service residency changes reset KYC to
+  `unverified`; KYC status and limits are not self-service fields.
+- `auth_sessions` — opaque bearer sessions. `token_hash CHAR(64)` is the
+  SHA-256 digest of the token; the plaintext token is never stored. Identity
+  fields (`id`, `user_id`, `token_hash`, `issued_at`, `expires_at`) are
+  immutable; revocation sets `revoked_at`, and authentication touches
+  `last_seen_at`. Expired and revoked sessions are rejected identically.
+- `jurisdiction_policies` — `(country_code, product_type)` primary key,
+  `allowed`, and a human-readable `reason`. **A missing row is a deny**, so a
+  new country cannot become available by omission. The table is seeded with
+  explicit allow rows plus deny rows for sanctioned jurisdictions.
+- `account_restrictions` — account-, product-, or market-scoped restrictions
+  with `starts_at`/`ends_at` and a reason. The runtime may read them but not
+  insert, update, or delete; ending a restriction means setting `ends_at`.
+  Rows are historical records and cannot be deleted.
+
+`markets` gains `visibility` (`global` by default) and `country_code`
+(required only for `local`). `market_specs` gains `product_type` (default
+`event_contract`). Visibility and country are immutable after the market leaves
+`draft`; the database enforces both shapes.
 
 `position_lots` is deliberately absent. M2 does not track purchase basis; VOID
 settlement pays every pair from the single collateral pool (see below).
@@ -313,6 +400,24 @@ M3 invariants:
 | Role separation and conflicts | Service checks inside the operation transaction; the DB also constrains roles and one-dispute rules |
 | Overdue markets are surfaced | `ops_alerts` `tick_stale` row when the oldest due market is unprocessed for more than 5 minutes |
 
+M4 invariants:
+
+| Invariant | Enforcement |
+| --- | --- |
+| Every user has a profile | `users_default_profile` trigger inserts one row with `kyc_status = 'unverified'`; runtime has no profile INSERT |
+| Tokens are unrecoverable from the database | `auth_sessions.token_hash` stores only SHA-256; the plaintext token leaves the issuer once |
+| Sessions cannot be rewritten | `assert_session_immutable` trigger; the app may only update `revoked_at` and `last_seen_at` |
+| Expired and revoked sessions cannot authenticate | Single `UPDATE ... WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()` |
+| Jurisdiction decisions fail closed | `jurisdiction_policies` has no default allow; a missing `(country, product)` row returns a deny reason |
+| Local markets have exactly one country | `markets_local_country` CHECK; global markets must have `country_code = NULL` |
+| Visibility cannot change after draft | `markets_visibility_immutable` trigger; `praxis_app` has no general `UPDATE` on `markets` |
+| Restrictions are history | `account_restrictions_no_delete` trigger; the app has `SELECT` only. Ending means `ends_at`; the window CHECK requires `ends_at > starts_at` |
+| KYC is not self-service | Identity fields are written only through `PATCH /v1/admin/users/:id/kyc`, which requires the `compliance` role |
+| Residency changes invalidate KYC | `update_self_profile` sets `kyc_status = 'unverified'` and clears `kyc_verified_at` when residency changes |
+| Trade permission shares the order snapshot | `assertCanTrade` runs on the same `PoolClient`, after the market advisory lock and before reservations/matching |
+| Concurrent orders cannot race the daily limit | `assertCanTrade` locks the user's `user_profiles` row `FOR UPDATE` before evaluating, serializing all order admission for that user across markets |
+| Daily limit counts only taker flow | Sum of `trade_legs.price_cents * quantity` for `role = 'taker'` in the current UTC day, plus the prospective order |
+
 ## Global lock order
 
 Every M2 operation follows exactly one order:
@@ -320,13 +425,17 @@ Every M2 operation follows exactly one order:
 1. **Per-market transaction advisory lock** — `pg_advisory_xact_lock` keyed by
    the market. This serializes placement, cancellation, closing, and resolution
    for a market and makes matching deterministic.
-2. **Cash accounts, ordered by `id`** — `lock_accounts(uuid[])` performs
+2. **Taker profile row (orders only)** — `SELECT ... FOR UPDATE` on
+   `user_profiles`. This serializes all order admission for one user across
+   markets, so concurrent orders cannot both consume the same daily limit, and
+   an in-flight KYC or residency change cannot race the permission decision.
+3. **Cash accounts, ordered by `id`** — `lock_accounts(uuid[])` performs
    `SELECT ... ORDER BY id FOR UPDATE` for the market's collateral/fee accounts
    and every participating user's available/reserved accounts.
-3. **Share accounts, ordered by `id`** — `lock_share_accounts(uuid[])` does the
+4. **Share accounts, ordered by `id`** — `lock_share_accounts(uuid[])` does the
    same for every participating position and the two issuer accounts.
 
-`lockOperationAccounts()` performs steps 2 and 3 after the advisory lock and
+`lockOperationAccounts()` performs steps 3 and 4 after the advisory lock and
 after the participant set is known. An operation must never acquire a cash lock
 after a share lock. `postCashWithin` and `postShareWithin` are called only after
 the participant set has been pre-locked, so their internal locks are re-entrant.
@@ -504,6 +613,138 @@ before state, after state, and timestamp. The service sets the actor context in
 the same transaction as the change. The audit table is append-only and readable
 only by the owner/migration role.
 
+## M4 authentication and permissions
+
+M4 is deliberately a backend milestone. It provides identity and an
+authoritative decision, not a login UI, password store, KYC vendor, or real
+payment rail.
+
+### Identity and sessions
+
+`POST /v1/auth/dev-session` issues an opaque token in development. The token is
+32 random bytes encoded as base64url; the database stores only its SHA-256 hex
+digest. The response is `201` with `token`, `tokenType: "Bearer"`,
+`sessionId`, `userId`, `issuedAt`, and `expiresAt`. Production disables the
+issuer (`AUTH_DEV_SESSION_ISSUER=false`) and replaces it with an identity
+provider that performs its own authentication, then inserts the same session
+row. No password, email, cookie, or refresh token exists in PRAXIS.
+
+Every protected route requires `Authorization: Bearer <token>`. Authentication
+is one statement that updates `last_seen_at` and returns the session only when
+the hash exists, the session is unrevoked, and `expires_at` is in the future.
+Expired and revoked tokens produce the same `401 authentication_required`.
+`POST /v1/auth/revoke` revokes the current session;
+`POST /v1/auth/revoke-all` revokes every active session for the user.
+
+`GET /v1/me` returns the user, profile, account-wide permissions, and session
+metadata. `GET /v1/me/profile` and `PATCH /v1/me/profile` expose self-service
+fields only: residency and date of birth. A residency change resets KYC to
+`unverified`; KYC status, verification time, withdrawal status, and daily limits
+cannot be set by the user.
+
+### Permission result
+
+`evaluatePermissions` is the single source of truth. REST responses and the
+in-transaction order guard call it; no route accepts a client-supplied
+permission flag.
+
+| Flag | Meaning |
+| --- | --- |
+| `can_view_market` | Market is non-draft and either global or local to the effective country |
+| `can_simulate` | Market is visible and open (browsing the book and paper activity) |
+| `can_trade` | Visible + open + KYC verified + no active restriction + jurisdiction allowed + daily limit not exceeded |
+| `can_deposit` | KYC verified and no account-wide restriction. In this release it gates the play-money faucet; no real deposit endpoint exists |
+| `can_withdraw` | Always `false`; the play-money release has no withdrawal capability |
+| `can_view_wallet` | `true` for every authenticated user |
+| `can_receive_payout` | KYC verified and no account-wide restriction; with a market, also visible, unrestricted, and jurisdiction-allowed |
+| `restriction_reason` | First applicable user-facing reason, in the precedence below |
+
+`eligibility` is one of `eligible`, `kyc_required`, `restricted`, or
+`unavailable`. `unavailable` means the market is not visible at all.
+
+### Evaluation inputs and precedence
+
+The evaluator reads, inside the caller's database context:
+
+1. The authenticated user's profile: verified residency, KYC status, daily
+   limit.
+2. The market's status, visibility, local country, and product type.
+3. Active account restrictions whose window contains `now`. A market-scoped
+   restriction beats a product-scoped restriction, which beats an account-wide
+   restriction.
+4. Jurisdiction policy for the product type in the verified residency country.
+   When a trusted actual location differs from residency, that location must
+   also have an allowing policy. A missing policy is a deny.
+5. Today's taker notional in UTC, plus the prospective order notional when
+   supplied.
+
+The effective country is the trusted actual location when present, otherwise
+verified residency. The actual location comes **only** from the header named by
+`AUTH_TRUSTED_COUNTRY_HEADER`, and only when that setting is configured (it is
+disabled by default). A body field or query parameter is never read as a
+location.
+
+`restriction_reason` precedence is: hidden local market, active restriction,
+KYC state, jurisdiction policy, market not open, daily limit. `GET /v1/me`
+omits market-specific reasons because no market is selected.
+
+### Trade guard inside the transaction
+
+`placeOrder` runs:
+
+```
+BEGIN
+  idempotency placeholder
+  market advisory lock + load market/accounts
+  reject unless status = open
+  lock the taker's user_profiles row (serializes per-user order admission)
+  assertCanTrade(client, actor, market, location, price * quantity)
+  load and lock participants
+  reserve cash/shares, match, write trades
+  write cash and share ledger transactions
+  complete idempotency
+COMMIT
+```
+
+`assertCanTrade` receives the same `PoolClient` as every write below it, so the
+profile, restriction, policy, market, and daily-notional reads share the order's
+snapshot. The market advisory lock serializes concurrent placement on a market;
+the profile row lock serializes placement by one user across markets, which
+makes the daily limit strict under concurrency. A denied order rolls back
+everything, including the idempotency row. The actor is always
+`session.userId`; `actorId` in an order body is ignored.
+
+The play-money faucet is guarded by `assertCanDeposit` before posting, but it is
+not a real deposit rail. A production deposit flow must execute its permission
+check on the same transaction as the value write, as orders already do.
+
+### KYC review
+
+`PATCH /v1/admin/users/:userId/kyc` accepts `unverified`, `pending`,
+`verified`, or `rejected` and an optional verified residency. The caller must
+hold the `compliance` admin role; the runtime cannot grant roles, and a user
+cannot review themselves. `kyc_verified_at` is set only for `verified`.
+Withdrawals remain unavailable regardless of KYC state.
+
+### Market visibility
+
+`GET /v1/markets?scope=all|global|local` returns non-draft markets visible from
+the effective country and evaluates permissions for each. A local market is
+visible only when its `country_code` equals the effective country. Draft
+markets are never listed. Visibility and country are frozen once a market
+leaves `draft`. Public hash-chain log routes remain unauthenticated so an
+auditor can verify history without an account.
+
+### Daily risk limits
+
+The daily limit is an optional integer on the profile. The evaluator sums
+`price_cents * quantity` over the user's **taker** trade legs created since the
+start of the current UTC day, adds the prospective order notional, and denies
+when the total exceeds the limit. `daily_trade_remaining_cents` is reported as a
+string. A limit of `0` blocks all trading; `null` means unlimited. Once today's
+taker notional has reached the limit, the no-order eligibility view also reports
+`can_trade: false` so the remaining size is not misrepresented as tradable.
+
 ## Settlement and VOID
 
 Settlement price `v` is the payout per YES share; NO receives `100 - v`.
@@ -590,30 +831,57 @@ the full ledger.
 | `praxis` | Local schema owner / migrations | Superuser in the local Compose image; **never** use at runtime in production |
 | `praxis_ledger_writer` | NOLOGIN owner of balance-changing functions | `SELECT`, `UPDATE` on `accounts` and `share_accounts`; owns the balance/lock functions |
 | `praxis_m3_writer` | NOLOGIN owner of M3 trigger/write functions | `SELECT`, `INSERT` on public log, audit, and surveillance tables; owns append/audit functions |
-| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, M3 lifecycle writes, execute on the locking helpers |
+| `praxis_app` | Runtime API role | Insert-only ledger and share rows, read-only balances, operational order/state updates, M3 lifecycle writes, M4 session/profile/KYC updates, execute on the locking helpers |
 
 `praxis_app` has no `UPDATE`, `DELETE`, or `TRUNCATE` on cash or share ledger
 rows, no `DELETE` on orders, and no direct `UPDATE` on `accounts` or
 `share_accounts`. Positions and balances change only through
-`SECURITY DEFINER` trigger functions owned by `praxis_ledger_writer`.
+`SECURITY DEFINER` trigger functions owned by `praxis_ledger_writer`. It can
+read jurisdiction policies and restrictions but cannot write them; compliance
+and other admin roles are owner data, and the runtime cannot grant roles.
 
 Local credentials in Compose and `.env.example` are development-only. A real
 deployment must use managed secrets, a non-superuser migration role, and a
 separate writer role; do not ship the default `praxis_app` password.
 
-## HTTP API (no authentication yet)
+## HTTP API
 
-Send `Idempotency-Key` on every money-moving request.
-
-M1:
+Every protected route requires:
 
 ```http
-POST /v1/ledger/faucet-grants
-{ "userId": "...", "amountCents": "10000" }
+Authorization: Bearer <opaque-session-token>
+Idempotency-Key: <unique-key>   # on money-moving requests
+```
 
-POST /v1/ledger/transactions
+Public routes are `GET /health`, `GET /v1/markets/:marketId/log`,
+`GET /v1/markets/:marketId/log/verify`, and the development-only
+`POST /v1/auth/dev-session`. Everything else requires a bearer token. Actor ids
+in request bodies are ignored; the actor is always the session user.
+
+M1 and M4 identity/wallet:
+
+```http
+POST /v1/auth/dev-session
+{ "userId": "..." }                       # development issuer only
+
+POST /v1/auth/revoke                      # current session
+POST /v1/auth/revoke-all                  # every session for the user
+
+GET  /v1/me
+GET  /v1/me/profile
+PATCH /v1/me/profile
+{ "residencyCountry": "MA", "dateOfBirth": "1990-01-01" }
+
+GET  /v1/me/wallet
+
+PATCH /v1/admin/users/:userId/kyc         # compliance role required
+{ "kycStatus": "verified", "residencyCountry": "US" }
+
+POST /v1/ledger/faucet-grants
+{ "amountCents": "10000" }                # self-service; userId only for system actor
+
+POST /v1/ledger/transactions              # system actor only
 {
-  "actorId": "...",
   "txType": "order_reserve",
   "currency": "PLAY",
   "entries": [
@@ -622,23 +890,23 @@ POST /v1/ledger/transactions
   ]
 }
 
-POST /v1/ledger/reversals
-{ "actorId": "...", "transactionId": "..." }
+POST /v1/ledger/reversals                 # system actor only
+{ "transactionId": "..." }
 
-GET /v1/accounts/:accountId/balance
-GET /v1/reconciliation
+GET /v1/accounts/:accountId/balance       # own account, or any account for system
+GET /v1/reconciliation                    # system actor only
 GET /health
 ```
 
-M2:
+M2 and M3:
 
 ```http
 POST /v1/markets
-{ "symbol": "MKT_EXAMPLE", "takerFeeBps": 700, "spec": { ... } }
+{ "symbol": "MKT_EXAMPLE", "takerFeeBps": 700,
+  "visibility": "global|local", "countryCode": "MA", "spec": { ... } }
 
 POST /v1/orders
 {
-  "actorId": "...",
   "marketId": "...",
   "side": "buy",
   "outcome": "YES",
@@ -647,28 +915,23 @@ POST /v1/orders
 }
 
 POST /v1/orders/:orderId/cancel
-{ "actorId": "..." }
-
 POST /v1/markets/:marketId/close
-{ "actorId": "..." }
 
+GET /v1/markets
+GET /v1/markets/:marketId/eligibility
 GET /v1/markets/:marketId/book
-GET /v1/markets/:marketId/positions?userId=...
+GET /v1/markets/:marketId/positions      # own; system may add ?userId=...
 GET /v1/markets/:marketId/trades
-```
+GET /v1/markets/:marketId/lifecycle
+GET /v1/markets/:marketId/log?afterSequence=0
+GET /v1/markets/:marketId/log/verify
 
-`POST /v1/markets` builds a draft with the optional spec and opens it. Without a
-spec it uses the documented default rulebook. `/v1/markets/drafts` creates a
-draft without opening it.
-
-M3:
-
-```http
 POST /v1/markets/drafts
-{ "symbol": "MKT_EXAMPLE", "actorId": "..." }
+{ "symbol": "MKT_EXAMPLE" }
 
 PATCH /v1/markets/:marketId/spec
-{ "actorId": "...", "spec": {
+{ "spec": {
+    "productType": "event_contract|sports_contract|financial_contract",
     "question": "...",
     "primarySourceName": "...", "primarySourceUrl": "...",
     "fallbackSourceName": "...", "fallbackSourceUrl": "...",
@@ -679,21 +942,23 @@ PATCH /v1/markets/:marketId/spec
     "disputeDecisionDeadlineMinutes": 4320
 } }
 
-POST  /v1/markets/:marketId/open       { "actorId": "..." }
-POST  /v1/markets/:marketId/proposals  { "actorId": "...", "outcome": "YES", "evidenceUrl": "...", "notes": "..." }
-POST  /v1/markets/:marketId/disputes   { "actorId": "...", "reason": "..." }
-POST  /v1/markets/:marketId/disputes/decision
-      { "actorId": "...", "decision": "upheld|rejected", "outcome": "YES", "reasoning": "..." }
-POST  /v1/markets/:marketId/finalize   { "actorId": "..." }
-POST  /v1/markets/:marketId/void       { "actorId": "...", "reason": "..." }
-
-GET /v1/markets/:marketId/lifecycle
-GET /v1/markets/:marketId/log?afterSequence=0
-GET /v1/markets/:marketId/log/verify
+POST /v1/markets/:marketId/open
+POST /v1/markets/:marketId/proposals
+     { "outcome": "YES", "evidenceUrl": "...", "notes": "..." }
+POST /v1/markets/:marketId/disputes
+     { "reason": "..." }
+POST /v1/markets/:marketId/disputes/decision
+     { "decision": "upheld|rejected", "outcome": "YES", "reasoning": "..." }
+POST /v1/markets/:marketId/finalize
+POST /v1/markets/:marketId/void
+     { "reason": "..." }
 ```
 
-Every money-moving request needs `Idempotency-Key`. Finalize deliberately
-ignores a request-supplied `now` and uses the database clock.
+`POST /v1/markets` builds a draft with the optional spec and opens it. Without a
+spec it uses the documented default rulebook. `/v1/markets/drafts` creates a
+draft without opening it. Market creation, open, proposal, dispute decision,
+finalize, and void still require the corresponding M3 admin role; the token
+identifies the actor, but does not replace the role check.
 
 Cent and share amounts are strings in JSON in both directions. First writes
 return `201`; idempotent replays return `200`. Domain error codes include
@@ -704,19 +969,22 @@ return `201`; idempotent replays return `200`. Domain error codes include
 `reversal_of_reversal`, `transaction_already_reversed`, `account_not_found`,
 and `transaction_not_found`. M3 adds `market_spec_error`,
 `admin_role_required`, `invalid_transition`, `dispute_error`,
-`conflict_of_interest`, and `public_log_integrity`.
+`conflict_of_interest`, and `public_log_integrity`. M4 adds
+`authentication_required` (`401`) and `permission_denied` (`403`).
 
-M2/M3 have no authentication: the actor comes from the request (or is the
-seeded system user for faucet grants and admin resolution). M4 will replace
-that with authenticated actor identity, and its permission check must join the
-**same** database transaction as the ledger write. Role checks in M3 are
-transaction-scoped admin-role lookups, not authentication.
+A foreign account balance returns `404` so account ids are not enumerable.
+Foreign positions require the system actor and return `403` otherwise. Raw
+ledger transactions, reversals, and reconciliation are system-actor-only; the
+public hash-chain log remains read-only and unauthenticated for auditability.
+Finalize deliberately ignores a request-supplied `now` and uses the database
+clock.
 
 ## Tests and demos
 
-`npm test` resets the public schema, applies all ten migrations, and runs
+`npm test` resets the public schema, applies all thirteen migrations, and runs
 against real PostgreSQL. The fast tier runs fuzz with 50 cases and excludes the
-isolated 1000-position scale test.
+isolated 1000-position scale test. The suite currently has **82 tests** across
+five files.
 
 M1 coverage (30 tests): seed/system/currency checks; posting and replay;
 per-actor scoping and conflicts; canonical entry ordering; rollback on failed
@@ -769,6 +1037,24 @@ M3 coverage (19 tests):
 - append-only surveillance capture for orders and trades
 - HTTP finalize ignoring a caller-supplied `now`
 
+M4 coverage (10 tests):
+
+- missing, invalid, expired, and revoked bearer sessions are rejected
+- only the token hash is stored; expiry and revocation are enforced
+- a body `actorId` cannot impersonate another user on an order
+- wallet and balance views are scoped to the authenticated account, with the
+  raw ledger and reconciliation restricted to the system actor
+- unverified users may view and simulate but cannot trade or use the faucet
+- a compliance reviewer (and only a compliance reviewer) can verify KYC
+- residency, product policy, and a trusted actual-location header each deny
+  ineligible trades; disabling the trusted header ignores a client country
+- local markets appear only from their country in both the catalogue and market
+  routes
+- active restrictions deny trading and expire server-side; today's taker
+  notional is enforced against the daily limit; closed markets stay viewable
+  but not tradable
+- concurrent orders on two markets cannot both race past one daily limit
+
 M2/M3 tests share `closeProposeFinalize`, which drives the full lifecycle and
 uses the injectable clock only inside tests.
 
@@ -802,6 +1088,23 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
 7. prints the admin audit trail with before/after state;
 8. reconciles the full ledger and market close-out.
 
+`npm run demo:m4` resets the database, then:
+
+1. seeds an unverified Alice, Bob, a compliance reviewer, and a French trader;
+2. issues opaque sessions, shows only the token hash is stored, and revokes one;
+3. denies an unverified faucet grant and order, verifies Alice through the
+   compliance route, then accepts the deposit and order;
+4. denies a financial contract for France, and denies Alice when a trusted
+   location header places her in a sanctioned jurisdiction; shows that an
+   unconfigured proxy header is ignored;
+5. hides a Morocco-only market from the US catalogue and reveals it from a
+   trusted Morocco location;
+6. blocks Alice with an active compliance restriction, then expires it;
+7. consumes Alice's 600-cent daily limit with a taker trade and denies the next
+   order;
+8. reports wallet capabilities, rejects the raw ledger for a normal user, and
+   reconciles the full ledger.
+
 ## Known limits (pre-real-money)
 
 - **Settlement runs in one database transaction.** On the local PostgreSQL 16
@@ -817,11 +1120,43 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
   immutable external anchoring is future work.
 - **M3 captures surveillance data only.** No detection, scoring, or alerting
   logic is implemented.
+- **M4 session issuance is a development stand-in.** There is no password,
+  email, OAuth/OIDC, MFA, recovery, device, or rate-limit implementation.
+  Production must disable `AUTH_DEV_SESSION_ISSUER` and issue sessions only
+  after its identity provider authenticates the user. A stolen token remains
+  usable until expiry or revocation; expired session rows are retained.
+- **KYC is a manual reviewer workflow.** There is no document, liveness,
+  sanctions, PEP, or adverse-media vendor. A `verified` flag means a compliance
+  operator recorded that decision. Withdrawals stay unavailable regardless of
+  KYC. KYC, residency, and restriction changes update current state but are not
+  written to `admin_audit_log`; that trail currently covers market and
+  resolution actions only. Production compliance needs a separate append-only
+  decision log before real-money use.
+- **Actual location is only as trustworthy as the proxy.** PRAXIS reads one
+  configured header (`AUTH_TRUSTED_COUNTRY_HEADER`) and has no IP geolocation.
+  If the edge does not strip client-supplied copies of that header, a client
+  can spoof its location.
+- **Jurisdiction policy is static seed data.** It is not legal advice, has no
+  subnational rules, and a missing policy is a deny.
+- **No real deposits, withdrawals, payouts, or payment processor.** The faucet
+  is play money, `can_deposit` only gates that faucet, `can_withdraw` is always
+  false, and `can_receive_payout` describes play-money settlement only. The
+  faucet permission check runs before its posting transaction rather than in
+  the same transaction; a real deposit rail must use an in-transaction guard.
+- **Restrictions and KYC updates are not serialized with order admission
+  except through the profile row.** A profile lock makes KYC/residency changes
+  and daily-limit admission coherent. A concurrently inserted restriction is
+  read at the order's snapshot; the next order sees it. Restriction rows are
+  owner-managed and never deleted.
+- **The daily limit counts taker notional only** in the UTC day. It does not
+  limit maker fills, open exposure, position size, losses, deposits, or
+  withdrawal velocity.
 
-## Explicit M3 non-goals
+## Explicit M4 non-goals
 
-No permissions/auth function, `/quote` endpoint, faucet changes, UI, real
-money, deposits, withdrawals, payment processors, AMM, external log anchoring,
-or surveillance detection. The M3 public log is public-read only; writes are
-append-only and server-side. The internal `order_events` table remains separate
-from the public log.
+No real-money deposits, withdrawals, payment processors, custody, external
+identity provider, passwords, OAuth/OIDC, MFA, email, KYC vendor, sanctions
+screening, tax calculation, AML transaction monitoring, UI, or AMM. The public
+log remains public-read only, and M4 does not expose a `/quote` endpoint or a
+separate simulation engine. `can_simulate` reports whether the market is
+viewable and open; paper trading still uses the same order and ledger paths.

@@ -10,6 +10,7 @@ export type AdminRole =
   | "market_creator"
   | "resolver"
   | "dispute_reviewer"
+  | "compliance"
   | "system";
 
 export type AdminAction =

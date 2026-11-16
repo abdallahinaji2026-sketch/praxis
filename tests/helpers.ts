@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { LOCAL_APP_DATABASE_URL, LOCAL_OWNER_DATABASE_URL } from "../src/config.js";
 import { resetDatabase } from "../src/dev.js";
+import { issueSession } from "../src/auth.js";
 import type { LedgerTransactionType } from "../src/ledger.js";
 import { runMigrations } from "../src/migrate.js";
 
@@ -22,13 +23,41 @@ export interface TestUser {
   reservedAccountId: string;
 }
 
-export async function createUser(pool: Pool): Promise<TestUser> {
+export interface CreateUserOptions {
+  verified?: boolean;
+  residencyCountry?: string;
+  dailyTradeLimitCents?: bigint | null;
+}
+
+export async function createUser(
+  pool: Pool,
+  options: CreateUserOptions = {}
+): Promise<TestUser> {
   const userId = randomUUID();
   const availableAccountId = randomUUID();
   const reservedAccountId = randomUUID();
   const handle = `user_${userId.replace(/-/g, "").slice(0, 20)}`;
+  const verified = options.verified ?? true;
 
   await pool.query("INSERT INTO users (id, handle) VALUES ($1, $2)", [userId, handle]);
+  await pool.query(
+    `UPDATE user_profiles
+        SET residency_country = $2,
+            kyc_status = $3::kyc_status,
+            kyc_verified_at = CASE WHEN $3 = 'verified' THEN clock_timestamp() ELSE NULL END,
+            daily_trade_limit_cents = $4
+      WHERE user_id = $1`,
+    [
+      userId,
+      options.residencyCountry ?? "US",
+      verified ? "verified" : "unverified",
+      options.dailyTradeLimitCents === undefined
+        ? null
+        : options.dailyTradeLimitCents === null
+          ? null
+          : options.dailyTradeLimitCents.toString(),
+    ]
+  );
   await pool.query(
     `INSERT INTO accounts (id, account_type, user_id)
      VALUES ($1, 'user_cash_available', $2),
@@ -37,6 +66,19 @@ export async function createUser(pool: Pool): Promise<TestUser> {
   );
 
   return { userId, availableAccountId, reservedAccountId };
+}
+
+export async function issueTestToken(
+  pool: Pool,
+  userId: string,
+  ttlSeconds = 3600
+): Promise<string> {
+  const session = await issueSession(pool, { userId, ttlSeconds });
+  return session.token;
+}
+
+export function bearerHeaders(token: string): { authorization: string } {
+  return { authorization: `Bearer ${token}` };
 }
 
 export async function readBalance(pool: Pool, accountId: string): Promise<bigint> {

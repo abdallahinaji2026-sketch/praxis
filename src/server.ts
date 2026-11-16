@@ -1,12 +1,16 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, {
+  type FastifyInstance,
+  type FastifyRequest,
+} from "fastify";
 import type { Pool } from "pg";
 import {
   AccountNotFoundError,
   LedgerError,
   ValidationError,
   getAccountBalance,
+  isUuid,
   postLedgerTransaction,
   reverseLedgerTransaction,
   type Currency,
@@ -20,7 +24,9 @@ import {
   getTrades,
   placeOrder,
   type MarketSpecInput,
+  type MarketVisibility,
   type Outcome,
+  type ProductType,
   type Resolution,
   type Side,
 } from "./market.js";
@@ -41,7 +47,26 @@ import {
 } from "./lifecycle.js";
 import { reconcile } from "./reconcile.js";
 import { createPool } from "./db.js";
-import { loadConfig } from "./config.js";
+import { loadAuthConfig, loadConfig, type AuthConfig } from "./config.js";
+import {
+  authenticateRequest,
+  getProfile,
+  issueSession,
+  locationFromHeader,
+  revokeAllSessions,
+  revokeSession,
+  updateKyc,
+  updateSelfProfile,
+  type AuthSession,
+} from "./auth.js";
+import {
+  PermissionDeniedError,
+  assertCanDeposit,
+  evaluatePermissions,
+  listVisibleMarkets,
+  type MarketCatalogueItem,
+  type PermissionDecision,
+} from "./permissions.js";
 
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
@@ -57,9 +82,16 @@ const transactionTypes = new Set<LedgerTransactionType>([
   "reversal",
 ]);
 
+const marketScopes = new Set(["all", "global", "local"]);
+
 export interface ServerOptions {
   pool: Pool;
   logger?: boolean;
+  /**
+   * Tests and local demos may override auth settings. The standalone server
+   * uses the environment-backed defaults from `loadAuthConfig`.
+   */
+  auth?: Partial<AuthConfig>;
 }
 
 function bodyObject(body: unknown): Record<string, unknown> {
@@ -133,6 +165,26 @@ function resolutionFrom(value: unknown): Resolution {
   return value;
 }
 
+function productTypeFrom(value: unknown): ProductType {
+  if (
+    value !== "event_contract" &&
+    value !== "sports_contract" &&
+    value !== "financial_contract"
+  ) {
+    throw new ValidationError(
+      "productType must be event_contract, sports_contract, or financial_contract"
+    );
+  }
+  return value;
+}
+
+function visibilityFrom(value: unknown): MarketVisibility {
+  if (value !== "global" && value !== "local") {
+    throw new ValidationError("visibility must be global or local");
+  }
+  return value;
+}
+
 function positiveNumber(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
     throw new ValidationError(`${field} must be a positive number`);
@@ -153,6 +205,10 @@ function specFromBody(value: unknown): MarketSpecInput {
   }
 
   return {
+    productType:
+      body.productType === undefined
+        ? "event_contract"
+        : productTypeFrom(body.productType),
     question: requiredString(body.question, "spec.question"),
     primarySourceName: requiredString(
       body.primarySourceName,
@@ -206,170 +262,301 @@ function specFromBody(value: unknown): MarketSpecInput {
 
 export function buildServer(options: ServerOptions): FastifyInstance {
   const { pool } = options;
+  const auth: AuthConfig = {
+    ...loadAuthConfig(),
+    ...options.auth,
+  };
   const app = Fastify({ logger: options.logger ?? false });
+
+  async function requireActor(
+    request: FastifyRequest
+  ): Promise<AuthSession> {
+    return authenticateRequest(pool, request.headers.authorization);
+  }
+
+  function locationFor(request: FastifyRequest): string | null {
+    if (auth.trustedCountryHeader === null) {
+      return null;
+    }
+    return locationFromHeader(
+      request.headers[auth.trustedCountryHeader],
+      auth.trustedCountryHeader
+    );
+  }
+
+  function requireSystem(actor: AuthSession): void {
+    if (actor.userId !== SYSTEM_USER_ID) {
+      throw new PermissionDeniedError(
+        "This endpoint is restricted to the system actor"
+      );
+    }
+  }
+
+  async function requireMarketView(
+    actor: AuthSession,
+    request: FastifyRequest,
+    marketId: string
+  ): Promise<PermissionDecision> {
+    const decision = await evaluatePermissions(pool, {
+      userId: actor.userId,
+      marketId,
+      locationCountry: locationFor(request),
+    });
+    if (!decision.can_view_market) {
+      throw new PermissionDeniedError(
+        decision.restriction_reason ?? "This market is not visible to your account"
+      );
+    }
+    return decision;
+  }
 
   app.get("/health", async () => ({ status: "ok", currency: "PLAY" }));
 
-  app.post("/v1/ledger/faucet-grants", async (request, reply) => {
+  // -------------------------------------------------------------------------
+  // Authentication and self-service identity
+  // -------------------------------------------------------------------------
+
+  app.post("/v1/auth/dev-session", async (request, reply) => {
+    if (!auth.developmentIssuer) {
+      throw new LedgerError(
+        "The development session issuer is disabled",
+        "auth_issuer_disabled",
+        403
+      );
+    }
     const body = bodyObject(request.body);
     const userId = requiredString(body.userId, "userId");
-    const amountCents = parseCents(body.amountCents, "amountCents");
-    if (amountCents <= 0n) {
-      throw new ValidationError("amountCents must be positive");
+    const issued = await issueSession(pool, {
+      userId,
+      ttlSeconds: auth.sessionTtlSeconds,
+      userAgent: request.headers["user-agent"] ?? null,
+      ip: request.ip,
+    });
+    return reply.status(201).send({
+      token: issued.token,
+      tokenType: "Bearer",
+      sessionId: issued.sessionId,
+      userId: issued.userId,
+      issuedAt: issued.issuedAt.toISOString(),
+      expiresAt: issued.expiresAt.toISOString(),
+    });
+  });
+
+  app.post("/v1/auth/revoke", async (request) => {
+    const actor = await requireActor(request);
+    await revokeSession(pool, actor.sessionId);
+    return { revoked: true };
+  });
+
+  app.post("/v1/auth/revoke-all", async (request) => {
+    const actor = await requireActor(request);
+    const revoked = await revokeAllSessions(pool, actor.userId);
+    return { revoked };
+  });
+
+  app.get("/v1/me", async (request) => {
+    const actor = await requireActor(request);
+    const user = await pool.query<{
+      id: string;
+      handle: string;
+      is_bot: boolean;
+      created_at: Date;
+    }>("SELECT id, handle, is_bot, created_at FROM users WHERE id = $1", [
+      actor.userId,
+    ]);
+    const row = user.rows[0];
+    const profile = await getProfile(pool, actor.userId);
+    const permissions = await evaluatePermissions(pool, {
+      userId: actor.userId,
+      locationCountry: locationFor(request),
+    });
+    return {
+      user: row
+        ? {
+            id: row.id,
+            handle: row.handle,
+            isBot: row.is_bot,
+            createdAt: row.created_at.toISOString(),
+          }
+        : { id: actor.userId },
+      profile,
+      permissions,
+      session: {
+        id: actor.sessionId,
+        expiresAt: actor.expiresAt.toISOString(),
+      },
+    };
+  });
+
+  app.get("/v1/me/profile", async (request) => {
+    const actor = await requireActor(request);
+    return getProfile(pool, actor.userId);
+  });
+
+  app.patch("/v1/me/profile", async (request) => {
+    const actor = await requireActor(request);
+    const body = bodyObject(request.body);
+    return updateSelfProfile(pool, actor.userId, {
+      residencyCountry:
+        body.residencyCountry === undefined
+          ? undefined
+          : requiredString(body.residencyCountry, "residencyCountry"),
+      dateOfBirth:
+        body.dateOfBirth === undefined
+          ? undefined
+          : body.dateOfBirth === null
+            ? null
+            : requiredString(body.dateOfBirth, "dateOfBirth"),
+    });
+  });
+
+  app.get("/v1/me/wallet", async (request) => {
+    const actor = await requireActor(request);
+    const permission = await evaluatePermissions(pool, {
+      userId: actor.userId,
+      locationCountry: locationFor(request),
+    });
+    if (!permission.can_view_wallet) {
+      throw new PermissionDeniedError("The wallet is not available for this account");
     }
 
-    const actorId =
-      body.actorId === undefined ? SYSTEM_USER_ID : requiredString(body.actorId, "actorId");
-
-    const accountResult = await pool.query<{ id: string }>(
-      `SELECT id
+    const accounts = await pool.query<{
+      id: string;
+      account_type: string;
+      currency: Currency;
+      balance_cents: string;
+    }>(
+      `SELECT id, account_type, currency, balance_cents::text AS balance_cents
          FROM accounts
         WHERE user_id = $1
-          AND account_type = 'user_cash_available'
-        LIMIT 1`,
-      [userId]
+          AND account_type IN ('user_cash_available', 'user_cash_reserved')
+        ORDER BY account_type`,
+      [actor.userId]
     );
-    const account = accountResult.rows[0];
-    if (!account) {
-      throw new AccountNotFoundError(`available cash account for user ${userId}`);
-    }
+    const available = accounts.rows.find(
+      (row) => row.account_type === "user_cash_available"
+    );
+    const reserved = accounts.rows.find(
+      (row) => row.account_type === "user_cash_reserved"
+    );
 
-    const result = await postLedgerTransaction(pool, {
-      actorId,
-      idempotencyKey: idempotencyKeyFrom(request.headers),
-      operation: "faucet.grant",
-      path: "/v1/ledger/faucet-grants",
-      txType: "faucet_grant",
+    return {
+      can_view_wallet: permission.can_view_wallet,
+      can_deposit: permission.can_deposit,
+      can_withdraw: permission.can_withdraw,
+      can_receive_payout: permission.can_receive_payout,
+      restriction_reason: permission.restriction_reason,
       currency: "PLAY",
-      entries: [
-        { accountId: SYSTEM_FAUCET_ACCOUNT_ID, amountCents: -amountCents },
-        { accountId: account.id, amountCents },
-      ],
-    });
-
-    return reply.status(result.replayed ? 200 : 201).send(result);
+      availableCents: available?.balance_cents ?? "0",
+      reservedCents: reserved?.balance_cents ?? "0",
+      accounts: accounts.rows.map((row) => ({
+        accountId: row.id,
+        accountType: row.account_type,
+        currency: row.currency,
+        balanceCents: row.balance_cents,
+      })),
+    };
   });
 
-  app.post("/v1/ledger/transactions", async (request, reply) => {
+  app.patch("/v1/admin/users/:userId/kyc", async (request) => {
+    const actor = await requireActor(request);
+    const { userId } = request.params as { userId: string };
     const body = bodyObject(request.body);
-    if (!Array.isArray(body.entries)) {
-      throw new ValidationError("entries must be an array");
+    const status = requiredString(body.kycStatus, "kycStatus");
+    if (
+      status !== "unverified" &&
+      status !== "pending" &&
+      status !== "verified" &&
+      status !== "rejected"
+    ) {
+      throw new ValidationError(
+        "kycStatus must be unverified, pending, verified, or rejected"
+      );
     }
-
-    const entries = body.entries.map((rawEntry, index) => {
-      const entry = bodyObject(rawEntry);
-      return {
-        accountId: requiredString(entry.accountId, `entries[${index}].accountId`),
-        amountCents: parseCents(entry.amountCents, `entries[${index}].amountCents`),
-      };
-    });
-
-    const currency =
-      body.currency === undefined ? "PLAY" : (requiredString(body.currency, "currency") as Currency);
-
-    const result = await postLedgerTransaction(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
-      idempotencyKey: idempotencyKeyFrom(request.headers),
-      operation: "ledger.post",
-      path: "/v1/ledger/transactions",
-      txType: transactionTypeFrom(body.txType),
-      currency,
-      entries,
-      reversesTransactionId:
-        body.reversesTransactionId === undefined
+    return updateKyc(pool, {
+      actorId: actor.userId,
+      userId,
+      kycStatus: status,
+      residencyCountry:
+        body.residencyCountry === undefined
           ? undefined
-          : requiredString(body.reversesTransactionId, "reversesTransactionId"),
+          : requiredString(body.residencyCountry, "residencyCountry"),
     });
-
-    return reply.status(result.replayed ? 200 : 201).send(result);
   });
 
-  app.post("/v1/ledger/reversals", async (request, reply) => {
-    const body = bodyObject(request.body);
+  // -------------------------------------------------------------------------
+  // Market discovery and eligibility
+  // -------------------------------------------------------------------------
 
-    const result = await reverseLedgerTransaction(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
-      idempotencyKey: idempotencyKeyFrom(request.headers),
-      operation: "ledger.reverse",
-      path: "/v1/ledger/reversals",
-      transactionId: requiredString(body.transactionId, "transactionId"),
-    });
-
-    return reply.status(result.replayed ? 200 : 201).send(result);
-  });
-
-  app.get("/v1/accounts/:accountId/balance", async (request, reply) => {
-    const { accountId } = request.params as { accountId: string };
-    const balance = await getAccountBalance(pool, accountId);
-    if (!balance) {
-      return reply.status(404).send({ error: "account_not_found", message: "Account not found" });
+  app.get("/v1/markets", async (request) => {
+    const actor = await requireActor(request);
+    const query = request.query as { scope?: string };
+    if (query.scope !== undefined && !marketScopes.has(query.scope)) {
+      throw new ValidationError("scope must be all, global, or local");
     }
-    return balance;
-  });
-
-  app.post("/v1/markets", async (request, reply) => {
-    const body = bodyObject(request.body);
-    const symbol = requiredString(body.symbol, "symbol");
-    const takerFeeBps =
-      body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
-    const actorId =
-      body.actorId === undefined ? undefined : requiredString(body.actorId, "actorId");
-    const spec =
-      body.spec === undefined ? undefined : specFromBody(body.spec);
-
-    const market = await createOpenMarket(pool, {
-      symbol,
-      takerFeeBps,
-      actorId,
-      spec,
+    return listVisibleMarkets(pool, {
+      userId: actor.userId,
+      locationCountry: locationFor(request),
+      scope: (query.scope ?? "all") as "all" | "global" | "local",
     });
-
-    return reply.status(201).send(market);
   });
 
-  app.post("/v1/markets/drafts", async (request, reply) => {
-    const body = bodyObject(request.body);
-    const symbol = requiredString(body.symbol, "symbol");
-    const takerFeeBps =
-      body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
-    const actorId =
-      body.actorId === undefined ? undefined : requiredString(body.actorId, "actorId");
-    const spec =
-      body.spec === undefined ? undefined : specFromBody(body.spec);
-
-    const market = await createDraftMarket(pool, {
-      symbol,
-      takerFeeBps,
-      actorId,
-      spec,
-    });
-
-    return reply.status(201).send(market);
-  });
-
-  app.patch("/v1/markets/:marketId/spec", async (request) => {
+  app.get("/v1/markets/:marketId/eligibility", async (request) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
-    const body = bodyObject(request.body);
-    const spec = await updateMarketSpec(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+    return evaluatePermissions(pool, {
+      userId: actor.userId,
       marketId,
-      spec: specFromBody(body.spec),
-    });
-    return { status: "draft", spec };
-  });
-
-  app.post("/v1/markets/:marketId/open", async (request) => {
-    const { marketId } = request.params as { marketId: string };
-    const body = bodyObject(request.body);
-    return openMarket(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
-      marketId,
+      locationCountry: locationFor(request),
     });
   });
 
   app.get("/v1/markets/:marketId/lifecycle", async (request) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
+    await requireMarketView(actor, request, marketId);
     return getMarketLifecycle(pool, marketId);
+  });
+
+  app.get("/v1/markets/:marketId/book", async (request) => {
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    await requireMarketView(actor, request, marketId);
+    return getOrderBook(pool, marketId);
+  });
+
+  app.get("/v1/markets/:marketId/positions", async (request) => {
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    const requestLocation = locationFor(request);
+    const decision = await evaluatePermissions(pool, {
+      userId: actor.userId,
+      marketId,
+      locationCountry: requestLocation,
+    });
+    if (!decision.can_view_market) {
+      throw new PermissionDeniedError(
+        decision.restriction_reason ?? "This market is not visible to your account"
+      );
+    }
+    const query = request.query as { userId?: string };
+    let targetUserId = actor.userId;
+    if (query.userId !== undefined && query.userId !== actor.userId) {
+      requireSystem(actor);
+      targetUserId = query.userId;
+    }
+    return {
+      positions: await getPositions(pool, marketId, targetUserId),
+    };
+  });
+
+  app.get("/v1/markets/:marketId/trades", async (request) => {
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    await requireMarketView(actor, request, marketId);
+    return {
+      trades: await getTrades(pool, marketId),
+    };
   });
 
   app.get("/v1/markets/:marketId/log", async (request) => {
@@ -387,54 +574,275 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return verifyPublicLog(pool, marketId);
   });
 
+  // -------------------------------------------------------------------------
+  // Ledger and wallet routes
+  // -------------------------------------------------------------------------
+
+  app.post("/v1/ledger/faucet-grants", async (request, reply) => {
+    const actor = await requireActor(request);
+    const body = bodyObject(request.body);
+
+    let userId: string;
+    if (actor.userId === SYSTEM_USER_ID) {
+      userId = requiredString(body.userId, "userId");
+    } else {
+      if (body.userId !== undefined && body.userId !== actor.userId) {
+        throw new PermissionDeniedError(
+          "A user may only request a faucet grant for their own account"
+        );
+      }
+      await assertCanDeposit(pool, actor.userId);
+      userId = actor.userId;
+    }
+
+    const amountCents = parseCents(body.amountCents, "amountCents");
+    if (amountCents <= 0n) {
+      throw new ValidationError("amountCents must be positive");
+    }
+
+    const accountResult = await pool.query<{ id: string }>(
+      `SELECT id
+         FROM accounts
+        WHERE user_id = $1
+          AND account_type = 'user_cash_available'
+        LIMIT 1`,
+      [userId]
+    );
+    const account = accountResult.rows[0];
+    if (!account) {
+      throw new AccountNotFoundError(`available cash account for user ${userId}`);
+    }
+
+    const result = await postLedgerTransaction(pool, {
+      actorId: actor.userId,
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      operation: "faucet.grant",
+      path: "/v1/ledger/faucet-grants",
+      txType: "faucet_grant",
+      currency: "PLAY",
+      entries: [
+        { accountId: SYSTEM_FAUCET_ACCOUNT_ID, amountCents: -amountCents },
+        { accountId: account.id, amountCents },
+      ],
+    });
+
+    return reply.status(result.replayed ? 200 : 201).send(result);
+  });
+
+  app.post("/v1/ledger/transactions", async (request, reply) => {
+    const actor = await requireActor(request);
+    requireSystem(actor);
+    const body = bodyObject(request.body);
+    if (!Array.isArray(body.entries)) {
+      throw new ValidationError("entries must be an array");
+    }
+
+    const entries = body.entries.map((rawEntry, index) => {
+      const entry = bodyObject(rawEntry);
+      return {
+        accountId: requiredString(entry.accountId, `entries[${index}].accountId`),
+        amountCents: parseCents(entry.amountCents, `entries[${index}].amountCents`),
+      };
+    });
+
+    const currency =
+      body.currency === undefined ? "PLAY" : (requiredString(body.currency, "currency") as Currency);
+
+    const result = await postLedgerTransaction(pool, {
+      actorId: actor.userId,
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      operation: "ledger.post",
+      path: "/v1/ledger/transactions",
+      txType: transactionTypeFrom(body.txType),
+      currency,
+      entries,
+      reversesTransactionId:
+        body.reversesTransactionId === undefined
+          ? undefined
+          : requiredString(body.reversesTransactionId, "reversesTransactionId"),
+    });
+
+    return reply.status(result.replayed ? 200 : 201).send(result);
+  });
+
+  app.post("/v1/ledger/reversals", async (request, reply) => {
+    const actor = await requireActor(request);
+    requireSystem(actor);
+    const body = bodyObject(request.body);
+
+    const result = await reverseLedgerTransaction(pool, {
+      actorId: actor.userId,
+      idempotencyKey: idempotencyKeyFrom(request.headers),
+      operation: "ledger.reverse",
+      path: "/v1/ledger/reversals",
+      transactionId: requiredString(body.transactionId, "transactionId"),
+    });
+
+    return reply.status(result.replayed ? 200 : 201).send(result);
+  });
+
+  app.get("/v1/accounts/:accountId/balance", async (request, reply) => {
+    const actor = await requireActor(request);
+    const { accountId } = request.params as { accountId: string };
+    if (!isUuid(accountId)) {
+      throw new ValidationError("accountId must be a UUID");
+    }
+
+    const owner = await pool.query<{ user_id: string | null }>(
+      "SELECT user_id FROM accounts WHERE id = $1",
+      [accountId]
+    );
+    const row = owner.rows[0];
+    if (!row || (actor.userId !== SYSTEM_USER_ID && row.user_id !== actor.userId)) {
+      return reply.status(404).send({
+        error: "account_not_found",
+        message: "Account not found",
+      });
+    }
+
+    const balance = await getAccountBalance(pool, accountId);
+    if (!balance) {
+      return reply.status(404).send({
+        error: "account_not_found",
+        message: "Account not found",
+      });
+    }
+    return balance;
+  });
+
+  app.get("/v1/reconciliation", async (request, reply) => {
+    const actor = await requireActor(request);
+    requireSystem(actor);
+    const report = await reconcile(pool);
+    return reply.status(report.ok ? 200 : 409).send(report);
+  });
+
+  // -------------------------------------------------------------------------
+  // Market creation and lifecycle actions
+  // -------------------------------------------------------------------------
+
+  app.post("/v1/markets", async (request, reply) => {
+    const actor = await requireActor(request);
+    const body = bodyObject(request.body);
+    const symbol = requiredString(body.symbol, "symbol");
+    const takerFeeBps =
+      body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
+    const spec =
+      body.spec === undefined ? undefined : specFromBody(body.spec);
+    const visibility =
+      body.visibility === undefined ? "global" : visibilityFrom(body.visibility);
+    const countryCode =
+      body.countryCode === undefined
+        ? null
+        : requiredString(body.countryCode, "countryCode");
+
+    const market = await createOpenMarket(pool, {
+      symbol,
+      takerFeeBps,
+      actorId: actor.userId,
+      visibility,
+      countryCode,
+      spec,
+    });
+
+    return reply.status(201).send(market);
+  });
+
+  app.post("/v1/markets/drafts", async (request, reply) => {
+    const actor = await requireActor(request);
+    const body = bodyObject(request.body);
+    const symbol = requiredString(body.symbol, "symbol");
+    const takerFeeBps =
+      body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
+    const spec =
+      body.spec === undefined ? undefined : specFromBody(body.spec);
+    const visibility =
+      body.visibility === undefined ? "global" : visibilityFrom(body.visibility);
+    const countryCode =
+      body.countryCode === undefined
+        ? null
+        : requiredString(body.countryCode, "countryCode");
+
+    const market = await createDraftMarket(pool, {
+      symbol,
+      takerFeeBps,
+      actorId: actor.userId,
+      visibility,
+      countryCode,
+      spec,
+    });
+
+    return reply.status(201).send(market);
+  });
+
+  app.patch("/v1/markets/:marketId/spec", async (request) => {
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    const body = bodyObject(request.body);
+    const spec = await updateMarketSpec(pool, {
+      actorId: actor.userId,
+      marketId,
+      spec: specFromBody(body.spec),
+    });
+    return { status: "draft", spec };
+  });
+
+  app.post("/v1/markets/:marketId/open", async (request) => {
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    return openMarket(pool, {
+      actorId: actor.userId,
+      marketId,
+    });
+  });
+
   app.post("/v1/orders", async (request, reply) => {
+    const actor = await requireActor(request);
     const body = bodyObject(request.body);
 
     const { result, replayed } = await placeOrder(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId: requiredString(body.marketId, "marketId"),
       side: sideFrom(body.side),
       outcome: outcomeFrom(body.outcome),
       priceCents: parsePriceCents(body.priceCents),
       quantity: parsePositiveInteger(body.quantity, "quantity"),
+      locationCountry: locationFor(request),
     });
 
     return reply.status(replayed ? 200 : 201).send(result);
   });
 
-  app.post("/v1/orders/:orderId/cancel", async (request, reply) => {
+  app.post("/v1/orders/:orderId/cancel", async (request) => {
+    const actor = await requireActor(request);
     const { orderId } = request.params as { orderId: string };
-    const body = bodyObject(request.body);
-
-    const { result, replayed } = await cancelOrder(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+    const { result } = await cancelOrder(pool, {
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       orderId,
     });
-
-    return reply.status(200).send(result);
+    return result;
   });
 
-  app.post("/v1/markets/:marketId/close", async (request, reply) => {
+  app.post("/v1/markets/:marketId/close", async (request) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
-    const body = bodyObject(request.body);
-
-    const { result, replayed } = await closeMarket(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+    const { result } = await closeMarket(pool, {
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
     });
-
-    return reply.status(replayed ? 200 : 200).send(result);
+    return result;
   });
 
   app.post("/v1/markets/:marketId/proposals", async (request, reply) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const body = bodyObject(request.body);
 
     const { result, replayed } = await proposeResolution(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
       outcome: resolutionFrom(body.outcome),
@@ -446,11 +854,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.post("/v1/markets/:marketId/disputes", async (request, reply) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const body = bodyObject(request.body);
 
     const { result, replayed } = await openDispute(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
       reason: requiredString(body.reason, "reason"),
@@ -460,6 +869,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.post("/v1/markets/:marketId/disputes/decision", async (request) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const body = bodyObject(request.body);
     const decision = body.decision;
@@ -468,7 +878,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     }
 
     const { result } = await decideDispute(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
       decision,
@@ -481,13 +891,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.post("/v1/markets/:marketId/finalize", async (request) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
-    const body = bodyObject(request.body);
+    bodyObject(request.body);
 
-    // A caller-supplied `now` is deliberately ignored. Production finalization
-    // and the tick scheduler use the database clock only.
+    // A caller-supplied `now` and actorId are deliberately ignored.
+    // Production finalization and the tick scheduler use the database clock
+    // only, and the actor comes from the authenticated session.
     const { result } = await finalizeResolution(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
     });
@@ -496,42 +908,18 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.post("/v1/markets/:marketId/void", async (request) => {
+    const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const body = bodyObject(request.body);
 
     const { result } = await emergencyVoid(pool, {
-      actorId: requiredString(body.actorId, "actorId"),
+      actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       marketId,
       reason: requiredString(body.reason, "reason"),
     });
 
     return result;
-  });
-
-  app.get("/v1/markets/:marketId/book", async (request) => {
-    const { marketId } = request.params as { marketId: string };
-    return getOrderBook(pool, marketId);
-  });
-
-  app.get("/v1/markets/:marketId/positions", async (request) => {
-    const { marketId } = request.params as { marketId: string };
-    const { userId } = request.query as { userId?: string };
-    return {
-      positions: await getPositions(pool, marketId, userId),
-    };
-  });
-
-  app.get("/v1/markets/:marketId/trades", async (request) => {
-    const { marketId } = request.params as { marketId: string };
-    return {
-      trades: await getTrades(pool, marketId),
-    };
-  });
-
-  app.get("/v1/reconciliation", async (_request, reply) => {
-    const report = await reconcile(pool);
-    return reply.status(report.ok ? 200 : 409).send(report);
   });
 
   app.setErrorHandler((error, request, reply) => {
@@ -556,7 +944,7 @@ const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1]
 if (invokedPath === import.meta.url) {
   const config = loadConfig();
   const pool = createPool(config.appDatabaseUrl, "praxis-api");
-  const app = buildServer({ pool, logger: true });
+  const app = buildServer({ pool, logger: true, auth: config.auth });
   const stopTickLoop = startTickLoop(pool, {
     onError: (error) => app.log.error(error),
   });

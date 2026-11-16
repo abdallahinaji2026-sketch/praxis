@@ -21,8 +21,10 @@ import {
   SYSTEM_FAUCET_ACCOUNT_ID,
   SYSTEM_USER_ID,
   appDatabaseUrl,
+  bearerHeaders,
   createUser,
   insertRawLedgerTransaction,
+  issueTestToken,
   ownerDatabaseUrl,
   readBalance,
   resetAndMigrate,
@@ -908,6 +910,8 @@ describe("concurrency", () => {
 describe("HTTP API", () => {
   it("returns string cents and replays through Fastify", async () => {
     const user = await createUser(appPool);
+    const token = await issueTestToken(appPool, user.userId);
+    const authHeaders = bearerHeaders(token);
     const key = randomUUID();
     const server = buildServer({ pool: appPool });
 
@@ -915,7 +919,7 @@ describe("HTTP API", () => {
       const first = await server.inject({
         method: "POST",
         url: "/v1/ledger/faucet-grants",
-        headers: { "idempotency-key": key },
+        headers: { ...authHeaders, "idempotency-key": key },
         payload: { userId: user.userId, amountCents: "1234" },
       });
       expect(first.statusCode).toBe(201);
@@ -926,7 +930,7 @@ describe("HTTP API", () => {
       const replay = await server.inject({
         method: "POST",
         url: "/v1/ledger/faucet-grants",
-        headers: { "idempotency-key": key },
+        headers: { ...authHeaders, "idempotency-key": key },
         payload: { userId: user.userId, amountCents: "1234" },
       });
       expect(replay.statusCode).toBe(200);
@@ -935,7 +939,7 @@ describe("HTTP API", () => {
       const conflict = await server.inject({
         method: "POST",
         url: "/v1/ledger/faucet-grants",
-        headers: { "idempotency-key": key },
+        headers: { ...authHeaders, "idempotency-key": key },
         payload: { userId: user.userId, amountCents: "9999" },
       });
       expect(conflict.statusCode).toBe(409);
@@ -944,6 +948,7 @@ describe("HTTP API", () => {
       const balance = await server.inject({
         method: "GET",
         url: `/v1/accounts/${user.availableAccountId}/balance`,
+        headers: authHeaders,
       });
       expect(balance.statusCode).toBe(200);
       expect((balance.json() as { balanceCents: string }).balanceCents).toBe("1234");

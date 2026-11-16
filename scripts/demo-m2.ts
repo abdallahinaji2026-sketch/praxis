@@ -75,6 +75,12 @@ async function createDemoUser(appPool: Pool): Promise<DemoUser> {
     `demo_${userId.replace(/-/g, "").slice(0, 20)}`,
   ]);
   await appPool.query(
+    `UPDATE user_profiles
+        SET kyc_status = 'verified', kyc_verified_at = clock_timestamp()
+      WHERE user_id = $1`,
+    [userId]
+  );
+  await appPool.query(
     `INSERT INTO accounts (id, account_type, user_id)
      VALUES ($1, 'user_cash_available', $2),
             ($3, 'user_cash_reserved', $2)`,

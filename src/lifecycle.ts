@@ -16,6 +16,7 @@ import {
   type CreateMarketInput,
   type MarketSpecInput,
   type MarketStatus,
+  type ProductType,
   type Resolution,
   type ResolveMarketResult,
   type SettlementView,
@@ -132,6 +133,7 @@ async function cancellationPrice(
 
 export interface MarketSpecView {
   marketId: string;
+  productType: ProductType;
   question: string | null;
   primarySourceName: string | null;
   primarySourceUrl: string | null;
@@ -153,6 +155,7 @@ export interface MarketSpecView {
 
 interface SpecRow {
   market_id: string;
+  product_type: ProductType;
   question: string | null;
   primary_source_name: string | null;
   primary_source_url: string | null;
@@ -175,6 +178,7 @@ interface SpecRow {
 function specView(row: SpecRow): MarketSpecView {
   return {
     marketId: row.market_id,
+    productType: row.product_type,
     question: row.question,
     primarySourceName: row.primary_source_name,
     primarySourceUrl: row.primary_source_url,
@@ -1372,7 +1376,7 @@ async function runTickClose(
       return { status: 200, body: { changed } };
     }
   );
-  return operation.body.changed;
+  return operation.replayed ? false : operation.body.changed;
 }
 
 async function runTickTimeout(
@@ -1419,7 +1423,7 @@ async function runTickTimeout(
       return { status: 200, body: { changed } };
     }
   );
-  return operation.body.changed;
+  return operation.replayed ? false : operation.body.changed;
 }
 
 async function runTickDisputeDeadline(
@@ -1520,7 +1524,7 @@ async function runTickDisputeDeadline(
       return { status: 200, body: { changed } };
     }
   );
-  return operation.body.changed;
+  return operation.replayed ? false : operation.body.changed;
 }
 
 export async function alertIfTickIsStale(
