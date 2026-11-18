@@ -8,13 +8,18 @@ import {
 import type { Pool, PoolClient } from "pg";
 import {
   ActorNotFoundError,
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
   LedgerError,
+  LedgerInvariantError,
   ValidationError,
+  canonicalRequestHash,
   isUuid,
+  postCashWithin,
 } from "./ledger.js";
 import { AdminRoleRequiredError } from "./marketErrors.js";
 import { normalizeCountryCode, normalizeRegionCode } from "./countries.js";
-import { SYSTEM_USER_ID } from "./m3Context.js";
+import { SYSTEM_FAUCET_ACCOUNT_ID, SYSTEM_USER_ID } from "./m3Context.js";
 
 export type KycStatus = "unverified" | "pending" | "verified" | "rejected";
 export type WithdrawalStatus =
@@ -424,14 +429,167 @@ export interface SignupInput {
   dateOfBirth?: string | null;
   ttlSeconds: number;
   passwordMinLength?: number;
+  /** Automatic play-money grant in cents. Defaults to 1,000 ($10.00). */
+  playGrantCents?: number;
   userAgent?: string | null;
   ip?: string | null;
+}
+
+export interface SignupPlayGrantResult {
+  amountCents: string;
+  transactionId: string | null;
+  replayed: boolean;
 }
 
 export interface SignupResult {
   user: { id: string; handle: string };
   profile: UserProfile;
   session: IssuedSession;
+  playGrant: SignupPlayGrantResult;
+}
+
+export const SIGNUP_PLAY_GRANT_OPERATION = "auth.signup.play-grant";
+export const SIGNUP_PLAY_GRANT_PATH = "/v1/auth/signup";
+
+/** Deterministic per-account key; a retried grant can never double-credit. */
+export function signupPlayGrantKey(userId: string): string {
+  return `signup.play-grant:${userId}`;
+}
+
+export interface SignupPlayGrantInput {
+  userId: string;
+  availableAccountId: string;
+  amountCents: number;
+}
+
+/**
+ * Credit the automatic play-money grant in the caller's transaction. The
+ * deterministic system-actor idempotency key makes this safe to replay: a
+ * second call returns the original transaction id and does not post again.
+ * The caller must already have inserted the user and cash account.
+ */
+export async function grantSignupPlayMoney(
+  client: PoolClient,
+  input: SignupPlayGrantInput
+): Promise<SignupPlayGrantResult> {
+  if (!isUuid(input.userId)) {
+    throw new ValidationError("userId must be a UUID");
+  }
+  if (!isUuid(input.availableAccountId)) {
+    throw new ValidationError("availableAccountId must be a UUID");
+  }
+  if (
+    !Number.isSafeInteger(input.amountCents) ||
+    input.amountCents < 0 ||
+    input.amountCents > 100_000_000
+  ) {
+    throw new ValidationError(
+      "play grant must be an integer between 0 and 100000000 cents"
+    );
+  }
+  if (input.amountCents === 0) {
+    return { amountCents: "0", transactionId: null, replayed: false };
+  }
+
+  const actorId = SYSTEM_USER_ID;
+  const idempotencyKey = signupPlayGrantKey(input.userId);
+  const entries = [
+    {
+      accountId: SYSTEM_FAUCET_ACCOUNT_ID,
+      amountCents: (-input.amountCents).toString(),
+    },
+    {
+      accountId: input.availableAccountId,
+      amountCents: input.amountCents.toString(),
+    },
+  ];
+  const requestHash = canonicalRequestHash({
+    version: 1,
+    operation: SIGNUP_PLAY_GRANT_OPERATION,
+    path: SIGNUP_PLAY_GRANT_PATH,
+    actorId,
+    txType: "faucet_grant",
+    currency: "PLAY",
+    reversesTransactionId: null,
+    entries,
+  });
+
+  const inserted = await client.query(
+    `INSERT INTO idempotency_keys (actor_id, idempotency_key, request_hash)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (actor_id, idempotency_key) DO NOTHING
+     RETURNING actor_id`,
+    [actorId, idempotencyKey, requestHash]
+  );
+
+  if (inserted.rowCount === 0) {
+    const existing = await client.query<{
+      request_hash: string;
+      transaction_id: string | null;
+      completed_at: Date | null;
+    }>(
+      `SELECT request_hash, transaction_id, completed_at
+         FROM idempotency_keys
+        WHERE actor_id = $1 AND idempotency_key = $2
+        FOR UPDATE`,
+      [actorId, idempotencyKey]
+    );
+    const row = existing.rows[0];
+    if (!row) {
+      throw new LedgerInvariantError(
+        "Signup grant idempotency row disappeared while locking it"
+      );
+    }
+    if (row.request_hash !== requestHash) {
+      throw new IdempotencyConflictError();
+    }
+    if (row.transaction_id === null || row.completed_at === null) {
+      throw new IdempotencyInProgressError();
+    }
+    return {
+      amountCents: input.amountCents.toString(),
+      transactionId: row.transaction_id,
+      replayed: true,
+    };
+  }
+
+  const result = await postCashWithin(client, {
+    actorId,
+    idempotencyKey,
+    txType: "faucet_grant",
+    currency: "PLAY",
+    entries: [
+      {
+        accountId: SYSTEM_FAUCET_ACCOUNT_ID,
+        amountCents: -BigInt(input.amountCents),
+      },
+      {
+        accountId: input.availableAccountId,
+        amountCents: BigInt(input.amountCents),
+      },
+    ],
+  });
+
+  await client.query(
+    `UPDATE idempotency_keys
+        SET response_status = 201,
+            response_body = $3::jsonb,
+            transaction_id = $4,
+            completed_at = clock_timestamp()
+      WHERE actor_id = $1 AND idempotency_key = $2`,
+    [
+      actorId,
+      idempotencyKey,
+      JSON.stringify(result),
+      result.transactionId,
+    ]
+  );
+
+  return {
+    amountCents: input.amountCents.toString(),
+    transactionId: result.transactionId,
+    replayed: false,
+  };
 }
 
 /**
@@ -490,6 +648,11 @@ export async function signup(
               ($2, 'user_cash_reserved', $3)`,
       [availableAccountId, reservedAccountId, userId]
     );
+    const playGrant = await grantSignupPlayMoney(client, {
+      userId,
+      availableAccountId,
+      amountCents: input.playGrantCents ?? 1_000,
+    });
     const session = await issueSession(client, {
       userId,
       ttlSeconds: input.ttlSeconds,
@@ -499,7 +662,7 @@ export async function signup(
     const profile = await getProfile(client, userId);
     await client.query("COMMIT");
     committed = true;
-    return { user: { id: userId, handle }, profile, session };
+    return { user: { id: userId, handle }, profile, session, playGrant };
   } catch (error) {
     if (!committed) {
       try {
@@ -534,10 +697,22 @@ export interface LoginResult {
   session: IssuedSession;
 }
 
+const UNKNOWN_LOGIN_IP = "0.0.0.0";
+
+function normalizeLoginIp(ip: string | null | undefined): string {
+  if (typeof ip !== "string" || ip.trim() === "") {
+    return UNKNOWN_LOGIN_IP;
+  }
+  return ip.trim();
+}
+
 /**
  * Verify a password and issue a session. Unknown handles, wrong passwords,
- * and locked accounts all return the same generic error. A row lock makes the
- * lockout counter correct under concurrent attempts.
+ * and locked (account, IP) pairs all return the same generic error. Failures
+ * are counted per account **and client IP**: an attacker cannot deny the
+ * owner's login from another address by burning the account-wide counter.
+ * A row lock on the credential serializes attempts for one account, so the
+ * bucket counter is exact under concurrency.
  */
 export async function login(
   pool: Pool,
@@ -559,6 +734,7 @@ export async function login(
   if (!Number.isInteger(lockoutSeconds) || lockoutSeconds < 1) {
     throw new ValidationError("lockoutSeconds must be a positive integer");
   }
+  const ip = normalizeLoginIp(input.ip);
 
   const client = await pool.connect();
   let committed = false;
@@ -568,11 +744,8 @@ export async function login(
       user_id: string;
       handle: string;
       password_hash: string;
-      failed_login_attempts: number;
-      locked_until: Date | null;
     }>(
-      `SELECT u.id AS user_id, u.handle, c.password_hash,
-              c.failed_login_attempts, c.locked_until
+      `SELECT u.id AS user_id, u.handle, c.password_hash
          FROM users u
          JOIN user_credentials c ON c.user_id = u.id
         WHERE u.handle = $1
@@ -591,27 +764,44 @@ export async function login(
       (await client.query<{ now: Date }>("SELECT clock_timestamp() AS now"))
         .rows[0]!.now
     );
-    if (row.locked_until !== null && row.locked_until > now) {
+    const bucket = await client.query<{
+      failed_attempts: number;
+      locked_until: Date | null;
+    }>(
+      `SELECT failed_attempts, locked_until
+         FROM login_failure_buckets
+        WHERE user_id = $1 AND ip = $2::inet
+        FOR UPDATE`,
+      [row.user_id, ip]
+    );
+    const bucketRow = bucket.rows[0];
+    const lockedUntil = bucketRow?.locked_until ?? null;
+
+    if (lockedUntil !== null && lockedUntil > now) {
       await verifyPassword(row.password_hash, input.password);
       await client.query("ROLLBACK");
       throw new InvalidCredentialsError();
     }
 
-    const attempts = row.locked_until === null ? row.failed_login_attempts : 0;
+    // An expired lock starts a fresh window for this pair.
+    const attempts =
+      lockedUntil === null ? (bucketRow?.failed_attempts ?? 0) : 0;
     const valid = await verifyPassword(row.password_hash, input.password);
     if (!valid) {
       const failed = attempts + 1;
-      const lockedUntil =
+      const nextLock =
         failed >= maxFailures
           ? new Date(now.getTime() + lockoutSeconds * 1000)
           : null;
       await client.query(
-        `UPDATE user_credentials
-            SET failed_login_attempts = $2,
-                locked_until = $3,
-                last_failed_at = clock_timestamp()
-          WHERE user_id = $1`,
-        [row.user_id, failed, lockedUntil]
+        `INSERT INTO login_failure_buckets
+           (user_id, ip, failed_attempts, locked_until, last_failed_at)
+         VALUES ($1, $2::inet, $3, $4, clock_timestamp())
+         ON CONFLICT (user_id, ip) DO UPDATE
+            SET failed_attempts = EXCLUDED.failed_attempts,
+                locked_until = EXCLUDED.locked_until,
+                last_failed_at = clock_timestamp()`,
+        [row.user_id, ip, failed, nextLock]
       );
       await client.query("COMMIT");
       committed = true;
@@ -619,10 +809,17 @@ export async function login(
     }
 
     await client.query(
+      `INSERT INTO login_failure_buckets
+         (user_id, ip, failed_attempts, locked_until, last_failed_at)
+       VALUES ($1, $2::inet, 0, NULL, clock_timestamp())
+       ON CONFLICT (user_id, ip) DO UPDATE
+          SET failed_attempts = 0,
+              locked_until = NULL`,
+      [row.user_id, ip]
+    );
+    await client.query(
       `UPDATE user_credentials
-          SET failed_login_attempts = 0,
-              locked_until = NULL,
-              last_login_at = clock_timestamp()
+          SET last_login_at = clock_timestamp()
         WHERE user_id = $1`,
       [row.user_id]
     );
@@ -778,6 +975,46 @@ export async function hasAdminRole(
     [userId, role]
   );
   return result.rowCount === 1;
+}
+
+/**
+ * The development issuer is a credential bypass, so it must never mint a
+ * session for the system actor or any account that holds an admin role. It is
+ * intended only for seeded non-privileged demo users.
+ */
+export async function assertDevSessionUserAllowed(
+  db: Pool | PoolClient,
+  userId: string
+): Promise<void> {
+  if (!isUuid(userId)) {
+    throw new ValidationError("userId must be a UUID");
+  }
+  if (userId === SYSTEM_USER_ID) {
+    throw new LedgerError(
+      "The development session issuer refuses the system actor",
+      "dev_session_forbidden",
+      403
+    );
+  }
+  const result = await db.query<{ is_admin: boolean }>(
+    `SELECT EXISTS (
+              SELECT 1 FROM admin_roles WHERE user_id = $1
+            ) AS is_admin
+       FROM users
+      WHERE id = $1`,
+    [userId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    throw new ActorNotFoundError();
+  }
+  if (row.is_admin) {
+    throw new LedgerError(
+      "The development session issuer refuses admin-role accounts",
+      "dev_session_forbidden",
+      403
+    );
+  }
 }
 
 /**

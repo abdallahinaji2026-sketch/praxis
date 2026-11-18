@@ -3,10 +3,15 @@ import type { Pool } from "pg";
 import { LOCAL_APP_DATABASE_URL, LOCAL_OWNER_DATABASE_URL } from "../src/config.js";
 import { createPool } from "../src/db.js";
 import { resetDatabase } from "../src/dev.js";
-import { hashSessionToken } from "../src/auth.js";
+import {
+  grantSignupPlayMoney,
+  hashSessionToken,
+  issueSession,
+} from "../src/auth.js";
 import { postLedgerTransaction } from "../src/ledger.js";
 import { createOpenMarket } from "../src/lifecycle.js";
 import type { Outcome, ProductType } from "../src/market.js";
+import { evaluatePermissions } from "../src/permissions.js";
 import { runMigrations } from "../src/migrate.js";
 import { reconcile } from "../src/reconcile.js";
 import { buildServer } from "../src/server.js";
@@ -136,6 +141,7 @@ interface DemoServer {
     url: string;
     headers?: Record<string, string>;
     payload?: unknown;
+    remoteAddress?: string;
   }) => Promise<{ statusCode: number; json: () => unknown }>;
   close: () => Promise<void>;
 }
@@ -148,21 +154,9 @@ function idempotency(): Record<string, string> {
   return { "idempotency-key": randomUUID() };
 }
 
-async function issueToken(
-  server: DemoServer,
-  userId: string
-): Promise<string> {
-  const response = await server.inject({
-    method: "POST",
-    url: "/v1/auth/dev-session",
-    payload: { userId },
-  });
-  if (response.statusCode !== 201) {
-    throw new Error(
-      `dev-session failed with ${response.statusCode}: ${JSON.stringify(response.json())}`
-    );
-  }
-  return (response.json() as { token: string }).token;
+async function issueDirectToken(pool: Pool, userId: string): Promise<string> {
+  const issued = await issueSession(pool, { userId, ttlSeconds: 3600 });
+  return issued.token;
 }
 
 async function eligibility(
@@ -200,13 +194,13 @@ function placeOrderBody(
 
 async function main(): Promise<void> {
   console.log(
-    "\n=== PRAXIS M4 demo: identity, KYC, jurisdiction, restrictions, limits ===\n"
+    "\n=== PRAXIS M4 demo: identity, PLAY/REAL permissions, sanctions, restrictions, limits ===\n"
   );
 
   console.log("=== 1. Reset, migrate, seed identities ===\n");
   await resetDatabase(ownerDatabaseUrl);
   await runMigrations(ownerDatabaseUrl);
-  pass("database reset and all 15 migrations applied");
+  pass("database reset and all 16 migrations applied");
 
   const ownerPool = createPool(ownerDatabaseUrl, "praxis-demo4-owner");
   const appPool = createPool(appDatabaseUrl, "praxis-demo4-app");
@@ -262,7 +256,14 @@ async function main(): Promise<void> {
     const signupBody = signup.json() as {
       token: string;
       sessionId: string;
+      userId: string;
       handle: string;
+      playGrant: {
+        amountCents: string;
+        currency: string;
+        transactionId: string | null;
+        replayed: boolean;
+      };
       profile: { residencyRegion: string | null; kycStatus: string };
     };
     check(
@@ -271,6 +272,85 @@ async function main(): Promise<void> {
         signupBody.profile.residencyRegion === "NV" &&
         signupBody.profile.kycStatus === "unverified",
       "signup created an unverified US-NV account and normalized the handle"
+    );
+    check(
+      signupBody.playGrant.amountCents === "1000" &&
+        signupBody.playGrant.currency === "PLAY" &&
+        signupBody.playGrant.transactionId !== null &&
+        signupBody.playGrant.replayed === false,
+      "signup automatically granted 1,000 PLAY cents in one ledger transaction"
+    );
+
+    const demoAccount = await ownerPool.query<{ id: string }>(
+      `SELECT id FROM accounts
+        WHERE user_id = $1 AND account_type = 'user_cash_available'`,
+      [signupBody.userId]
+    );
+    const demoAccountId = demoAccount.rows[0]?.id ?? "";
+    const grantClient = await appPool.connect();
+    try {
+      await grantClient.query("BEGIN");
+      const replay = await grantSignupPlayMoney(grantClient, {
+        userId: signupBody.userId,
+        availableAccountId: demoAccountId,
+        amountCents: 1_000,
+      });
+      await grantClient.query("COMMIT");
+      const balance = await ownerPool.query<{ balance_cents: string }>(
+        `SELECT balance_cents::text FROM accounts WHERE id = $1`,
+        [demoAccountId]
+      );
+      check(
+        replay.replayed === true &&
+          replay.transactionId === signupBody.playGrant.transactionId &&
+          balance.rows[0]?.balance_cents === "1000",
+        "replaying the signup grant returned the original transaction and did not double-credit"
+      );
+    } finally {
+      grantClient.release();
+    }
+
+    const issuerDisabled = buildServer({
+      pool: appPool,
+      auth: { developmentIssuer: false, sessionTtlSeconds: 3600 },
+    }) as unknown as DemoServer;
+    try {
+      const refused = await issuerDisabled.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        payload: { userId: aliceBase.userId },
+      });
+      check(
+        refused.statusCode === 403 &&
+          (refused.json() as JsonObject).error === "auth_issuer_disabled",
+        "the dev-session issuer is disabled unless explicitly enabled"
+      );
+    } finally {
+      await issuerDisabled.close();
+    }
+
+    const issuedDev = await server.inject({
+      method: "POST",
+      url: "/v1/auth/dev-session",
+      payload: { userId: aliceBase.userId },
+    });
+    const systemDev = await server.inject({
+      method: "POST",
+      url: "/v1/auth/dev-session",
+      payload: { userId: SYSTEM_USER_ID },
+    });
+    const adminDev = await server.inject({
+      method: "POST",
+      url: "/v1/auth/dev-session",
+      payload: { userId: reviewerBase.userId },
+    });
+    check(
+      issuedDev.statusCode === 201 &&
+        systemDev.statusCode === 403 &&
+        adminDev.statusCode === 403 &&
+        (systemDev.json() as JsonObject).error === "dev_session_forbidden" &&
+        (adminDev.json() as JsonObject).error === "dev_session_forbidden",
+      "the enabled dev issuer serves a normal demo user but refuses system and admin accounts"
     );
 
     const credentials = await ownerPool.query<{ password_hash: string }>(
@@ -355,22 +435,56 @@ async function main(): Promise<void> {
       },
     }) as unknown as DemoServer;
     try {
+      const attackerIp = "203.0.113.50";
+      const ownerIp = "203.0.113.51";
       for (let attempt = 0; attempt < 2; attempt += 1) {
         await lockoutServer.inject({
           method: "POST",
           url: "/v1/auth/login",
+          remoteAddress: attackerIp,
           payload: { handle: "demo_signup", password: "wrong password" },
         });
       }
       const locked = await lockoutServer.inject({
         method: "POST",
         url: "/v1/auth/login",
+        remoteAddress: attackerIp,
         payload: { handle: "demo_signup", password: demoPassword },
       });
       check(
         locked.statusCode === 401 &&
           (locked.json() as JsonObject).error === "invalid_credentials",
-        "two failed logins locked the account, and even the right password is denied"
+        "two failures from one IP locked that (account, IP) pair, even for the right password"
+      );
+
+      const ownerLogin = await lockoutServer.inject({
+        method: "POST",
+        url: "/v1/auth/login",
+        remoteAddress: ownerIp,
+        payload: { handle: "demo_signup", password: demoPassword },
+      });
+      const buckets = await ownerPool.query<{
+        ip: string;
+        failed_attempts: number;
+        locked: boolean;
+      }>(
+        `SELECT host(ip) AS ip,
+                failed_attempts,
+                locked_until IS NOT NULL AS locked
+           FROM login_failure_buckets
+          WHERE user_id = $1
+          ORDER BY host(ip)`,
+        [signupBody.userId]
+      );
+      check(
+        ownerLogin.statusCode === 200 &&
+          buckets.rows.some(
+            (row) => row.ip === attackerIp && row.failed_attempts === 2 && row.locked
+          ) &&
+          buckets.rows.some(
+            (row) => row.ip === ownerIp && row.failed_attempts === 0 && !row.locked
+          ),
+        "the owner still logged in from another IP; the lock is per (account, IP)"
       );
     } finally {
       await lockoutServer.close();
@@ -408,12 +522,12 @@ async function main(): Promise<void> {
       await rateServer.close();
     }
 
-    const aliceToken = await issueToken(server, aliceBase.userId);
-    const bobToken = await issueToken(server, bobBase.userId);
-    const reviewerToken = await issueToken(server, reviewerBase.userId);
-    const frenchToken = await issueToken(server, frenchBase.userId);
+    const aliceToken = await issueDirectToken(appPool, aliceBase.userId);
+    const bobToken = await issueDirectToken(appPool, bobBase.userId);
+    const reviewerToken = await issueDirectToken(appPool, reviewerBase.userId);
+    const frenchToken = await issueDirectToken(appPool, frenchBase.userId);
     const alice: DemoUser = { ...aliceBase, token: aliceToken };
-    pass("issued dev-only sessions for the pre-seeded demo accounts");
+    pass("issued direct test sessions for the pre-seeded demo accounts");
 
     console.log("\n=== 3. Sessions are hashed and revocable ===\n");
 
@@ -450,7 +564,7 @@ async function main(): Promise<void> {
       "the database stores only the SHA-256 token hash"
     );
 
-    const throwaway = await issueToken(server, alice.userId);
+    const throwaway = await issueDirectToken(appPool, alice.userId);
     const revoked = await server.inject({
       method: "POST",
       url: "/v1/auth/revoke",
@@ -466,7 +580,7 @@ async function main(): Promise<void> {
       "a revoked session can no longer authenticate"
     );
 
-    console.log("\n=== 4. KYC gates deposits and trading ===\n");
+    console.log("\n=== 4. PLAY mode trades without KYC; REAL mode keeps the KYC gate ===\n");
 
     const eventMarket = await openMarket(appPool);
     pass(`created global event market ${eventMarket.slice(0, 8)}…`);
@@ -485,37 +599,49 @@ async function main(): Promise<void> {
 
     const beforeKyc = await eligibility(server, alice.token, eventMarket);
     check(
-      beforeKyc.kyc_status === "unverified" &&
-        beforeKyc.eligibility === "kyc_required" &&
+      beforeKyc.permission_mode === "play" &&
+        beforeKyc.kyc_status === "unverified" &&
+        beforeKyc.eligibility === "eligible" &&
         beforeKyc.can_view_market === true &&
         beforeKyc.can_simulate === true &&
-        beforeKyc.can_trade === false &&
-        beforeKyc.can_deposit === false,
-      "unverified Alice may view and simulate but cannot trade or deposit"
+        beforeKyc.can_trade === true &&
+        beforeKyc.can_deposit === true,
+      "PLAY mode lets unverified Alice view, trade, and use the faucet"
     );
 
-    const deniedDeposit = await server.inject({
+    const realBeforeKyc = await evaluatePermissions(appPool, {
+      userId: alice.userId,
+      marketId: eventMarket,
+      mode: "real",
+    });
+    check(
+      realBeforeKyc.can_trade === false &&
+        realBeforeKyc.eligibility === "kyc_required" &&
+        realBeforeKyc.restriction_reason ===
+          "Verify your identity before trading.",
+      "direct REAL evaluation still requires KYC for the same account and market"
+    );
+
+    const playFaucet = await server.inject({
       method: "POST",
       url: "/v1/ledger/faucet-grants",
       headers: { ...bearer(alice.token), ...idempotency() },
       payload: { amountCents: "500" },
     });
     check(
-      deniedDeposit.statusCode === 403 &&
-        (deniedDeposit.json() as JsonObject).message ===
-          "Verify your identity before trading.",
-      "an unverified faucet grant was rejected with the KYC reason"
+      playFaucet.statusCode === 201,
+      "an unverified faucet grant was accepted in PLAY mode"
     );
 
-    const deniedOrder = await server.inject({
+    const playOrder = await server.inject({
       method: "POST",
       url: "/v1/orders",
       headers: { ...bearer(alice.token), ...idempotency() },
       payload: placeOrderBody(eventMarket, "YES", 60, "1"),
     });
     check(
-      deniedOrder.statusCode === 403,
-      "an unverified order was rejected inside the order transaction"
+      playOrder.statusCode === 201,
+      "an unverified order was accepted in PLAY mode"
     );
 
     const selfVerify = await server.inject({
@@ -541,15 +667,16 @@ async function main(): Promise<void> {
       "the compliance reviewer verified Alice's identity"
     );
 
-    const acceptedFaucet = await server.inject({
-      method: "POST",
-      url: "/v1/ledger/faucet-grants",
-      headers: { ...bearer(alice.token), ...idempotency() },
-      payload: { amountCents: "500" },
+    const realAfterKyc = await evaluatePermissions(appPool, {
+      userId: alice.userId,
+      marketId: eventMarket,
+      mode: "real",
     });
     check(
-      acceptedFaucet.statusCode === 201,
-      "the verified faucet grant was accepted"
+      realAfterKyc.can_trade === true &&
+        realAfterKyc.can_deposit === true &&
+        realAfterKyc.eligibility === "eligible",
+      "after compliance verification, REAL evaluation permits the US-NV event contract"
     );
 
     const acceptedOrder = await server.inject({
@@ -574,68 +701,159 @@ async function main(): Promise<void> {
       "the order was accepted and owned by Alice, not the body actorId"
     );
 
-    console.log("\n=== 5. Residency state policy and actual location ===\n");
+    console.log(
+      "\n=== 5. PLAY ignores state/product policy; REAL enforces it; sanctions deny both ===\n"
+    );
 
     const financialMarket = await openMarket(appPool, {
       productType: "financial_contract",
     });
 
-    const nevadaFinancial = await eligibility(
-      server,
-      alice.token,
-      financialMarket
-    );
+    const nevadaPlay = await eligibility(server, alice.token, financialMarket);
     check(
-      nevadaFinancial.residency_region === "NV" &&
-        nevadaFinancial.can_trade === true,
-      "US-NV residency permits the seeded financial-contract policy"
+      nevadaPlay.permission_mode === "play" &&
+        nevadaPlay.residency_region === "NV" &&
+        nevadaPlay.eligibility === "eligible" &&
+        nevadaPlay.can_trade === true,
+      "PLAY permits a US-NV trader to use the financial market"
     );
 
-    const californiaFinancial = await eligibility(
+    const californiaPlay = await eligibility(
       server,
       alice.token,
       financialMarket,
       { "x-praxis-country": "US", "x-praxis-region": "CA" }
     );
     check(
-      californiaFinancial.location_region === "CA" &&
-        californiaFinancial.effective_region === "CA" &&
-        californiaFinancial.can_trade === false &&
-        String(californiaFinancial.restriction_reason).includes("US-CA"),
-      "actual location US-CA denies financial contracts even for a US-NV resident"
+      californiaPlay.permission_mode === "play" &&
+        californiaPlay.location_region === "CA" &&
+        californiaPlay.can_trade === true,
+      "PLAY ignores the trusted US-CA actual location for the same financial market"
     );
 
-    const countryOnly = await eligibility(server, alice.token, eventMarket, {
+    const californiaReal = await evaluatePermissions(appPool, {
+      userId: alice.userId,
+      marketId: financialMarket,
+      mode: "real",
+      locationCountry: "US",
+      locationRegion: "CA",
+    });
+    check(
+      californiaReal.permission_mode === "real" &&
+        californiaReal.effective_region === "CA" &&
+        californiaReal.can_trade === false &&
+        String(californiaReal.restriction_reason).includes("US-CA"),
+      "REAL denies the financial contract from US-CA even for a US-NV resident"
+    );
+
+    const nevadaReal = await evaluatePermissions(appPool, {
+      userId: alice.userId,
+      marketId: financialMarket,
+      mode: "real",
+    });
+    check(
+      nevadaReal.can_trade === true &&
+        nevadaReal.eligibility === "eligible" &&
+        nevadaReal.product_type === "financial_contract",
+      "REAL permits Nevada's seeded financial-contract policy"
+    );
+
+    const countryOnlyReal = await evaluatePermissions(appPool, {
+      userId: alice.userId,
+      marketId: eventMarket,
+      mode: "real",
+      locationCountry: "US",
+    });
+    check(
+      countryOnlyReal.location_country === "US" &&
+        countryOnlyReal.location_region === null &&
+        countryOnlyReal.effective_region === null &&
+        countryOnlyReal.can_trade === false,
+      "REAL fails closed for a US country-only location because no state was supplied"
+    );
+
+    const countryOnlyPlay = await eligibility(server, alice.token, eventMarket, {
       "x-praxis-country": "US",
     });
     check(
-      countryOnly.location_country === "US" &&
-        countryOnly.location_region === null &&
-        countryOnly.effective_region === null &&
-        countryOnly.can_trade === false,
-      "a US country-only location fails closed because no state was supplied"
+      countryOnlyPlay.permission_mode === "play" &&
+        countryOnlyPlay.location_country === "US" &&
+        countryOnlyPlay.effective_region === null &&
+        countryOnlyPlay.can_trade === true,
+      "PLAY does not fail closed on a country-only location because policy is skipped"
     );
 
-    const frenchFinancial = await eligibility(
+    const frenchPlay = await eligibility(
       server,
       frenchToken,
       financialMarket
     );
     check(
-      frenchFinancial.can_trade === false &&
-        frenchFinancial.product_type === "financial_contract" &&
-        String(frenchFinancial.restriction_reason).includes("FR"),
-      "France has no financial-contract policy, so the product is denied"
+      frenchPlay.permission_mode === "play" &&
+        frenchPlay.product_type === "financial_contract" &&
+        frenchPlay.can_trade === true,
+      "PLAY lets a French trader use a financial market with no seeded FR policy"
+    );
+
+    const frenchReal = await evaluatePermissions(appPool, {
+      userId: frenchBase.userId,
+      marketId: financialMarket,
+      mode: "real",
+    });
+    check(
+      frenchReal.can_trade === false &&
+        frenchReal.product_type === "financial_contract" &&
+        String(frenchReal.restriction_reason).includes("FR"),
+      "REAL denies the French trader because there is no FR financial-contract policy"
     );
 
     const locationDenied = await eligibility(server, alice.token, eventMarket, {
       "x-praxis-country": "KP",
     });
     check(
-      locationDenied.can_trade === false &&
+      locationDenied.permission_mode === "play" &&
+        locationDenied.can_trade === false &&
         locationDenied.residency_country === "US" &&
-        locationDenied.location_country === "KP",
-      "a trusted actual-location header moved Alice to a sanctioned jurisdiction"
+        locationDenied.location_country === "KP" &&
+        String(locationDenied.restriction_reason).includes("KP"),
+      "PLAY denies a sanctioned actual location even though it skips product policy"
+    );
+
+    const sanctionedReal = await evaluatePermissions(appPool, {
+      userId: alice.userId,
+      marketId: eventMarket,
+      mode: "real",
+      locationCountry: "KP",
+    });
+    check(
+      sanctionedReal.can_trade === false &&
+        sanctionedReal.eligibility === "restricted" &&
+        String(sanctionedReal.restriction_reason).includes("KP"),
+      "REAL also denies the sanctioned actual location"
+    );
+
+    const sanctionedResident = await createDemoUser(appPool, {
+      label: "sanctioned",
+      residencyCountry: "KP",
+      residencyRegion: null,
+    });
+    const sanctionedResidentPlay = await evaluatePermissions(appPool, {
+      userId: sanctionedResident.userId,
+      marketId: eventMarket,
+      mode: "play",
+    });
+    const sanctionedResidentReal = await evaluatePermissions(appPool, {
+      userId: sanctionedResident.userId,
+      marketId: eventMarket,
+      mode: "real",
+    });
+    check(
+      sanctionedResidentPlay.can_trade === false &&
+        sanctionedResidentPlay.can_deposit === false &&
+        sanctionedResidentReal.can_trade === false &&
+        String(sanctionedResidentPlay.restriction_reason).includes("KP") &&
+        String(sanctionedResidentReal.restriction_reason).includes("KP"),
+      "a sanctioned-country resident is denied trade and deposit in both PLAY and REAL"
     );
 
     const noTrustedHeaderServer = buildServer({
@@ -887,7 +1105,7 @@ async function main(): Promise<void> {
       "the raw ledger endpoint stayed restricted to the system actor"
     );
 
-    const systemToken = await issueToken(server, SYSTEM_USER_ID);
+    const systemToken = await issueDirectToken(appPool, SYSTEM_USER_ID);
     const reconciliation = await server.inject({
       method: "GET",
       url: "/v1/reconciliation",
@@ -920,7 +1138,7 @@ async function main(): Promise<void> {
     return;
   }
   console.log(
-    "\nDEMO PASSED: first-party auth, Argon2id, KYC, state-level jurisdiction, visibility, restrictions, total executed notional, and permanent real-money denial are server-authoritative.\n"
+    "\nDEMO PASSED: first-party auth, opt-in dev sessions, the PLAY/REAL permission split, sanctions, per-(account, IP) lockout, visibility, restrictions, total executed notional, and permanent real-money denial are server-authoritative.\n"
   );
 }
 

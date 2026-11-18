@@ -12,9 +12,16 @@ if (tier === "fuzz") {
 }
 
 const vitest = fileURLToPath(new URL("../node_modules/vitest/vitest.mjs", import.meta.url));
-const result = spawnSync(process.execPath, [vitest, "run", ...extraArgs], {
-  stdio: "inherit",
-  env,
-});
+// Every test file resets the same PostgreSQL schema, so files must never run
+// concurrently. Keep this explicit: a config-only setting was not reliable
+// across Vitest worker pools.
+const result = spawnSync(
+  process.execPath,
+  [vitest, "run", "--no-file-parallelism", ...extraArgs],
+  {
+    stdio: "inherit",
+    env,
+  }
+);
 
 process.exit(result.status ?? 1);

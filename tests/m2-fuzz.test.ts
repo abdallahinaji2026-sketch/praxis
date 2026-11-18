@@ -227,6 +227,10 @@ describe("M2 fuzz against an independent reference model", () => {
   it(
     "agrees on orders, fills, fees, reservations, self-trades, and settlement",
     async () => {
+      console.log(
+        `[fuzz] numRuns=${fuzzRuns} seed=${fuzzSeed === undefined ? "random" : fuzzSeed} ` +
+          "(a failing run prints [fuzz] failing seed; set FUZZ_SEED to replay it)"
+      );
       try {
         await fc.assert(
           fc.asyncProperty(

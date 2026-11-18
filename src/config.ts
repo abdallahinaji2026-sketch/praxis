@@ -5,13 +5,18 @@ export interface AuthConfig {
   trustedCountryHeader: string | null;
   /** Only this trusted proxy header may supply actual state/region. */
   trustedRegionHeader: string | null;
-  /** Development-only username-less session issuer. Disable in production. */
+  /**
+   * Development-only username-less session issuer. Opt-in only and always
+   * disabled when NODE_ENV=production.
+   */
   developmentIssuer: boolean;
   /** Minimum first-party password length. */
   passwordMinLength: number;
-  /** Failed logins before a temporary account lock. */
+  /** Play-money cents granted automatically to each new account. */
+  signupPlayGrantCents: number;
+  /** Failed logins from one (account, IP) pair before a temporary lock. */
   loginMaxFailures: number;
-  /** Account lock duration after too many failed logins. */
+  /** Lock duration after too many failed logins from one (account, IP) pair. */
   lockoutSeconds: number;
   /** Login attempts allowed per IP and per handle in one minute. */
   loginRateLimitPerMinute: number;
@@ -91,13 +96,20 @@ export function loadAuthConfig(): AuthConfig {
       "AUTH_TRUSTED_REGION_HEADER"
     ),
     developmentIssuer:
-      configuredIssuer ?? process.env.NODE_ENV !== "production",
+      configuredIssuer === true && process.env.NODE_ENV !== "production",
     passwordMinLength: parseInteger(
       process.env.AUTH_PASSWORD_MIN_LENGTH,
       "AUTH_PASSWORD_MIN_LENGTH",
       12,
       8,
       128
+    ),
+    signupPlayGrantCents: parseInteger(
+      process.env.AUTH_SIGNUP_PLAY_GRANT_CENTS,
+      "AUTH_SIGNUP_PLAY_GRANT_CENTS",
+      1_000,
+      0,
+      100_000_000
     ),
     loginMaxFailures: parseInteger(
       process.env.AUTH_LOGIN_MAX_FAILURES,

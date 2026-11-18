@@ -8,6 +8,11 @@ import { normalizeCountryCode, normalizeRegionCode } from "./countries.js";
 type Db = Pool | PoolClient;
 
 export type MarketVisibility = "global" | "local";
+/**
+ * PLAY is the only live mode. REAL keeps the KYC and jurisdiction checks
+ * implemented for a future release, but no HTTP route selects it.
+ */
+export type PermissionMode = "play" | "real";
 export type EligibilityState =
   | "eligible"
   | "kyc_required"
@@ -23,6 +28,7 @@ export class PermissionDeniedError extends LedgerError {
 export interface PermissionDecision {
   user_id: string;
   market_id: string | null;
+  permission_mode: PermissionMode;
   kyc_status: KycStatus;
   residency_country: string;
   residency_region: string | null;
@@ -79,6 +85,11 @@ interface JurisdictionResult {
 export interface EvaluatePermissionsInput {
   userId: string;
   marketId?: string | null;
+  /**
+   * Permission regime. Defaults to "play", the only mode reachable over HTTP.
+   * "real" is implemented and tested but deliberately not enabled.
+   */
+  mode?: PermissionMode;
   /** Only ever supplied by the server from a trusted proxy header. */
   locationCountry?: string | null;
   /** Only ever supplied by the server from a trusted proxy header. */
@@ -205,6 +216,18 @@ async function activeRestrictions(
 }
 
 /**
+ * The sanctions list is a small, owner-managed table. A country on it is
+ * denied in both PLAY and REAL mode, whether it is the verified residency or
+ * a trusted actual location.
+ */
+async function sanctionedCountries(db: Db): Promise<Set<string>> {
+  const result = await db.query<{ country_code: string }>(
+    `SELECT country_code FROM sanctioned_countries`
+  );
+  return new Set(result.rows.map((row) => row.country_code.trim()));
+}
+
+/**
  * Total executed notional for the user in the current UTC day. Both maker and
  * taker legs count: maker fills consume the same daily risk budget as taker
  * fills. Open orders are not counted until they execute.
@@ -278,6 +301,10 @@ export async function evaluatePermissions(
           locationCountry,
           "locationRegion"
         );
+  const mode = input.mode ?? "play";
+  if (mode !== "play" && mode !== "real") {
+    throw new ValidationError("mode must be play or real");
+  }
   const now = input.now ?? new Date();
 
   const profile: UserProfile = await getProfile(db, input.userId);
@@ -303,14 +330,31 @@ export async function evaluatePermissions(
     ) ?? null;
   const accountLevelRestriction = market === null ? globalRestriction : restriction;
 
-  const jurisdiction = await jurisdictionFor(
-    db,
-    profile.residencyCountry,
-    profile.residencyRegion,
-    locationCountry,
-    locationRegion,
-    productType
-  );
+  const sanctioned = await sanctionedCountries(db);
+  const sanctionedResidency = sanctioned.has(profile.residencyCountry);
+  const sanctionedLocation =
+    locationCountry !== null && sanctioned.has(locationCountry);
+  const isSanctioned = sanctionedResidency || sanctionedLocation;
+  const sanctionedCountry = sanctionedResidency
+    ? profile.residencyCountry
+    : sanctionedLocation
+      ? locationCountry
+      : null;
+
+  // REAL keeps the KYC and product/state jurisdiction checks. PLAY is the
+  // live mode and deliberately skips both; it still requires an authenticated,
+  // non-restricted, non-sanctioned account.
+  const realMode = mode === "real";
+  const jurisdiction = realMode
+    ? await jurisdictionFor(
+        db,
+        profile.residencyCountry,
+        profile.residencyRegion,
+        locationCountry,
+        locationRegion,
+        productType
+      )
+    : { allowed: true, reason: null };
 
   const visible =
     market !== null &&
@@ -334,6 +378,7 @@ export async function evaluatePermissions(
     limit !== null && (notional >= limit || notional + prospective > limit);
 
   const kycVerified = profile.kycStatus === "verified";
+  const identityAllowed = !realMode || kycVerified;
   const canViewMarket = visible;
   const canSimulate =
     visible &&
@@ -341,15 +386,19 @@ export async function evaluatePermissions(
   const canTrade =
     visible &&
     market?.status === "open" &&
-    kycVerified &&
+    identityAllowed &&
     restriction === null &&
+    !isSanctioned &&
     jurisdiction.allowed &&
     !limitReached;
   const canDeposit =
-    kycVerified && globalRestriction === null;
-  const canReceivePayout =
-    kycVerified &&
+    identityAllowed &&
     globalRestriction === null &&
+    !isSanctioned;
+  const canReceivePayout =
+    identityAllowed &&
+    globalRestriction === null &&
+    !isSanctioned &&
     (market === null ||
       (visible && restriction === null && jurisdiction.allowed));
 
@@ -361,14 +410,16 @@ export async function evaluatePermissions(
         : "This market is not available.";
   } else if (accountLevelRestriction !== null) {
     restrictionReason = accountLevelRestriction.reason;
-  } else if (!kycVerified) {
+  } else if (isSanctioned && sanctionedCountry !== null) {
+    restrictionReason = `This service is not available in ${sanctionedCountry}.`;
+  } else if (realMode && !kycVerified) {
     restrictionReason =
       profile.kycStatus === "pending"
         ? "Your identity verification is still under review."
         : profile.kycStatus === "rejected"
           ? "Identity verification was not successful. Contact support."
           : "Verify your identity before trading.";
-  } else if (market !== null && !jurisdiction.allowed) {
+  } else if (realMode && market !== null && !jurisdiction.allowed) {
     restrictionReason = jurisdiction.reason;
   } else if (market !== null && market.status !== "open") {
     restrictionReason =
@@ -382,9 +433,9 @@ export async function evaluatePermissions(
   let eligibility: EligibilityState;
   if (!visible) {
     eligibility = "unavailable";
-  } else if (accountLevelRestriction !== null) {
+  } else if (accountLevelRestriction !== null || isSanctioned) {
     eligibility = "restricted";
-  } else if (!kycVerified) {
+  } else if (realMode && !kycVerified) {
     eligibility = "kyc_required";
   } else if (canTrade) {
     eligibility = "eligible";
@@ -402,6 +453,7 @@ export async function evaluatePermissions(
   return {
     user_id: input.userId,
     market_id: marketId,
+    permission_mode: mode,
     kyc_status: profile.kycStatus,
     residency_country: profile.residencyCountry,
     residency_region: profile.residencyRegion,

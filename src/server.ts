@@ -49,6 +49,7 @@ import { reconcile } from "./reconcile.js";
 import { createPool } from "./db.js";
 import { loadAuthConfig, loadConfig, type AuthConfig } from "./config.js";
 import {
+  assertDevSessionUserAllowed,
   authenticateRequest,
   getProfile,
   issueSession,
@@ -374,6 +375,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             : requiredString(body.dateOfBirth, "dateOfBirth"),
       ttlSeconds: auth.sessionTtlSeconds,
       passwordMinLength: auth.passwordMinLength,
+      playGrantCents: auth.signupPlayGrantCents,
       userAgent: request.headers["user-agent"] ?? null,
       ip: request.ip,
     });
@@ -387,6 +389,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       issuedAt: result.session.issuedAt.toISOString(),
       expiresAt: result.session.expiresAt.toISOString(),
       profile: result.profile,
+      playGrant: {
+        amountCents: result.playGrant.amountCents,
+        currency: "PLAY",
+        transactionId: result.playGrant.transactionId,
+        replayed: result.playGrant.replayed,
+      },
     });
   });
 
@@ -460,6 +468,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     }
     const body = bodyObject(request.body);
     const userId = requiredString(body.userId, "userId");
+    // A credential bypass must never mint the system actor or an admin session.
+    await assertDevSessionUserAllowed(pool, userId);
     const issued = await issueSession(pool, {
       userId,
       ttlSeconds: auth.sessionTtlSeconds,
