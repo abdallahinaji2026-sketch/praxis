@@ -26,12 +26,12 @@ import { reconcile } from "../src/reconcile.js";
 import { buildServer } from "../src/server.js";
 import {
   SYSTEM_USER_ID,
-  appDatabaseUrl,
   bearerHeaders,
   issueTestToken,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 import { createFundedUsers } from "./m2-helpers.js";
 import {
@@ -47,13 +47,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 30 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 30 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 30 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 30 });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 function key(): string {

@@ -20,15 +20,15 @@ import { buildServer } from "../src/server.js";
 import {
   SYSTEM_FAUCET_ACCOUNT_ID,
   SYSTEM_USER_ID,
-  appDatabaseUrl,
   bearerHeaders,
   createUser,
   insertRawLedgerTransaction,
   issueTestToken,
-  ownerDatabaseUrl,
   readBalance,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 
 let ownerPool: Pool;
@@ -36,12 +36,14 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 30 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 30 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 30 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 30 });
 }, 180_000);
 
 afterAll(async () => {
   await Promise.all([ownerPool?.end(), appPool?.end()]);
+  await cleanupTestDatabase();
 });
 
 async function grant(

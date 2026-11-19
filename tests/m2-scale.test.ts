@@ -4,9 +4,9 @@ import { afterAll, beforeAll, expect, it } from "vitest";
 import { createMarket, placeOrder } from "../src/market.js";
 import { reconcile } from "../src/reconcile.js";
 import {
-  appDatabaseUrl,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
+  cleanupTestDatabase,
 } from "./helpers.js";
 import { createFundedUsers } from "./m2-helpers.js";
 import { closeProposeFinalize } from "./m3-helpers.js";
@@ -16,13 +16,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 60 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 60 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 60 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 60 });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 function key(): string {

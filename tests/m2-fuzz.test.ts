@@ -5,10 +5,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { cancelOrder, createMarket, placeOrder } from "../src/market.js";
 import { closeProposeFinalize } from "./m3-helpers.js";
 import {
-  appDatabaseUrl,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 import { createFundedUsers, snapshotMarket, type DbMarketSnapshot } from "./m2-helpers.js";
 import { ReferenceMarket } from "./reference-model.js";
@@ -18,13 +18,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 20 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 20 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 20 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 20 });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 type Action =

@@ -19,13 +19,13 @@ import {
 import {
   SYSTEM_FAUCET_ACCOUNT_ID,
   SYSTEM_USER_ID,
-  appDatabaseUrl,
   bearerHeaders,
   createUser,
   issueTestToken,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 
 let ownerPool: Pool;
@@ -33,13 +33,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl });
-  appPool = new Pool({ connectionString: appDatabaseUrl });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 function key(): string {
