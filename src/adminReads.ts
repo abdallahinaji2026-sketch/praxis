@@ -110,23 +110,23 @@ function adminMarketKeyset(
   switch (sort) {
     case "recent": {
       const ts = add(first);
-      return `(date_trunc('milliseconds', c.created_at), c.id) < (${ts}::timestamptz, ${id}::uuid)`;
+      return `(date_trunc('milliseconds', m.created_at), m.id) < (${ts}::timestamptz, ${id}::uuid)`;
     }
     case "closing_soon": {
-      const ts = add(first);
+      const ts = add(first === "" || first === null ? null : first);
       return `(
-        (${ts}::timestamptz IS NULL AND c.close_time IS NULL AND c.id > ${id}::uuid)
+        (${ts}::timestamptz IS NULL AND s.close_time IS NULL AND m.id > ${id}::uuid)
         OR (${ts}::timestamptz IS NOT NULL AND (
-             (c.close_time IS NOT NULL AND
-               (date_trunc('milliseconds', c.close_time) > ${ts}::timestamptz
-                OR (date_trunc('milliseconds', c.close_time) = ${ts}::timestamptz AND c.id > ${id}::uuid)))
-             OR c.close_time IS NULL
+             (s.close_time IS NOT NULL AND
+               (date_trunc('milliseconds', s.close_time) > ${ts}::timestamptz
+                OR (date_trunc('milliseconds', s.close_time) = ${ts}::timestamptz AND m.id > ${id}::uuid)))
+             OR s.close_time IS NULL
            ))
       )`;
     }
     case "symbol": {
       const symbol = add(first ?? "");
-      return `(lower(c.symbol), c.id) > (${symbol}::text, ${id}::uuid)`;
+      return `(lower(m.symbol), m.id) > (${symbol}::text, ${id}::uuid)`;
     }
   }
 }
@@ -134,12 +134,12 @@ function adminMarketKeyset(
 function adminMarketCursorKey(
   sort: AdminMarketSort,
   row: { id: string; created_at: Date; close_time: Date | null; symbol: string }
-): string[] {
+): (string | null)[] {
   switch (sort) {
     case "recent":
       return [row.created_at.toISOString(), row.id];
     case "closing_soon":
-      return [row.close_time === null ? "" : row.close_time.toISOString(), row.id];
+      return [row.close_time === null ? null : row.close_time.toISOString(), row.id];
     case "symbol":
       return [row.symbol.toLowerCase(), row.id];
   }
@@ -249,18 +249,13 @@ export async function getAdminMarkets(
   const pageRows = result.rows.slice(0, limit);
   const last = pageRows[pageRows.length - 1];
   const nextCursor =
-    hasMore && last && (sort !== "closing_soon" || last.close_time !== null)
+    hasMore && last
       ? encodeCursor(
           `admin:markets:${sort}`,
           hash,
           adminMarketCursorKey(sort, last)
         )
-      : hasMore && last
-        ? encodeCursor(`admin:markets:${sort}`, hash, [
-            last.close_time === null ? "" : last.close_time.toISOString(),
-            last.id,
-          ])
-        : null;
+      : null;
 
   return {
     limit,
@@ -403,13 +398,13 @@ export async function getResolutionQueue(
   };
   let keyset = "";
   if (cursor !== null) {
-    const [deadline, id] = cursor.k as [string, string];
-    const deadlineParam = add(deadline);
+    const [deadline, id] = cursor.k as [string | null, string];
+    const ts = deadline === "" || deadline === null ? null : deadline;
+    const deadlineParam = add(ts);
     const idParam = add(id);
-    const nullParam = add(deadline === "");
     keyset = `WHERE (
-      (${nullParam}::boolean AND c.deadline_at IS NULL AND c.id > ${idParam}::uuid)
-      OR (NOT ${nullParam}::boolean AND (
+      (${deadlineParam}::timestamptz IS NULL AND c.deadline_at IS NULL AND c.id > ${idParam}::uuid)
+      OR (${deadlineParam}::timestamptz IS NOT NULL AND (
            (c.deadline_at IS NOT NULL AND
              (date_trunc('milliseconds', c.deadline_at) > ${deadlineParam}::timestamptz
               OR (date_trunc('milliseconds', c.deadline_at) = ${deadlineParam}::timestamptz AND c.id > ${idParam}::uuid)))
@@ -480,7 +475,7 @@ export async function getResolutionQueue(
     nextCursor:
       hasMore && last
         ? encodeCursor(sort, hash, [
-            last.deadline_at === null ? "" : last.deadline_at.toISOString(),
+            last.deadline_at === null ? null : last.deadline_at.toISOString(),
             last.id,
           ])
         : null,

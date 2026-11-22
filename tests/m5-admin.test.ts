@@ -359,6 +359,21 @@ describe("M5 admin reads", () => {
     );
     expect(openTimes).toEqual([...openTimes].sort((a, b) => a - b));
 
+    // Test keyset pagination on closing_soon with null close_time (e.g. drafts)
+    const draftClosingSoon = await getAdminMarkets(appPool, {
+      statuses: ["draft"],
+      sort: "closing_soon",
+      limit: 1,
+    });
+    expect(draftClosingSoon.nextCursor).not.toBeNull();
+    const draftPage2 = await getAdminMarkets(appPool, {
+      statuses: ["draft"],
+      sort: "closing_soon",
+      limit: 1,
+      cursor: draftClosingSoon.nextCursor,
+    });
+    expect(draftPage2.items).toHaveLength(1);
+
     await expect(
       getAdminMarkets(appPool, { sort: "nope" as never })
     ).rejects.toMatchObject({ code: "validation_error" });

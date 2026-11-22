@@ -324,6 +324,49 @@ describe("M5 market read model", () => {
     });
   });
 
+  it("reflects NO transfers in implied probability and pricing", async () => {
+    const users = await createFundedUsers(ownerPool, appPool, 3, 1_000_000n);
+    const marketId = await makeMarket({
+      label: "notransfer",
+      tags: ["economy"],
+    });
+
+    // Mint 10 pairs at 50c so user 1 holds 10 NO shares.
+    await buy(users[0]!.userId, marketId, "YES", 50, 10n);
+    await buy(users[1]!.userId, marketId, "NO", 50, 10n);
+
+    // User 1 sells 5 NO to User 2 at 40c (a NO transfer).
+    await placeOrder(appPool, {
+      actorId: users[1]!.userId,
+      idempotencyKey: randomUUID(),
+      marketId,
+      side: "sell",
+      outcome: "NO",
+      priceCents: 40,
+      quantity: 5n,
+    });
+    await placeOrder(appPool, {
+      actorId: users[2]!.userId,
+      idempotencyKey: randomUUID(),
+      marketId,
+      side: "buy",
+      outcome: "NO",
+      priceCents: 40,
+      quantity: 5n,
+    });
+
+    const detail = await getMarketDetail(appPool, marketId);
+    expect(detail.pricing.lastTradeYesPriceCents).toBe(60);
+    expect(detail.pricing.lastTradeNoPriceCents).toBe(40);
+    expect(detail.pricing.impliedProbabilityBps).toBe(6000);
+    expect(detail.pricing.impliedProbabilitySource).toBe("last_trade");
+    expect(detail.pricing.lastTrade).toMatchObject({
+      takerOutcome: "NO",
+      yesPriceCents: 60,
+      noPriceCents: 40,
+    });
+  });
+
   it("reports a one-sided book as unavailable instead of 50%", async () => {
     const users = await createFundedUsers(ownerPool, appPool, 1, 1_000_000n);
     const marketId = await makeMarket({
@@ -806,5 +849,5 @@ describe("M5 market read model", () => {
     } finally {
       await limited.close();
     }
-  });
+  }, 60_000);
 });

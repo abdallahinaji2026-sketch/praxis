@@ -209,7 +209,7 @@ function keysetSql(
       return `(date_trunc('milliseconds', c.created_at), c.id) < (${ts}::timestamptz, ${id}::uuid)`;
     }
     case "closing_soon": {
-      const ts = add(first);
+      const ts = add(first === "" || first === null ? null : first);
       return `(
         (${ts}::timestamptz IS NULL AND c.close_time IS NULL AND c.id > ${id}::uuid)
         OR (${ts}::timestamptz IS NOT NULL AND (
@@ -432,12 +432,21 @@ export async function listMarkets(
     ),
     trade_yes AS (
       SELECT t.id, t.market_id, t.created_at,
-             CASE WHEN count(*) = 2
-                  THEN max(tl.price_cents) FILTER (WHERE tl.role = 'taker')
-                  ELSE max(tl.price_cents) END AS yes_price
+             CASE
+               WHEN bool_or(tl.outcome = 'YES') THEN
+                 CASE WHEN count(*) FILTER (WHERE tl.outcome = 'YES') = 2
+                      THEN max(tl.price_cents) FILTER (WHERE tl.outcome = 'YES' AND tl.role = 'taker')
+                      ELSE max(tl.price_cents) FILTER (WHERE tl.outcome = 'YES')
+                 END
+               ELSE
+                 CASE WHEN count(*) FILTER (WHERE tl.outcome = 'NO') = 2
+                      THEN 100 - max(tl.price_cents) FILTER (WHERE tl.outcome = 'NO' AND tl.role = 'taker')
+                      ELSE 100 - max(tl.price_cents) FILTER (WHERE tl.outcome = 'NO')
+                 END
+             END AS yes_price
         FROM trades t
         JOIN page p ON p.id = t.market_id
-        JOIN trade_legs tl ON tl.trade_id = t.id AND tl.outcome = 'YES'
+        JOIN trade_legs tl ON tl.trade_id = t.id
        GROUP BY t.id, t.market_id, t.created_at
     ),
     last_yes AS (
@@ -842,11 +851,20 @@ export async function getMarketDetail(
   }>(
     `WITH trade_yes AS (
        SELECT t.id, t.market_id, t.created_at, t.taker_order_id,
-              CASE WHEN count(*) = 2
-                   THEN max(tl.price_cents) FILTER (WHERE tl.role = 'taker')
-                   ELSE max(tl.price_cents) END AS yes_price
+              CASE
+                WHEN bool_or(tl.outcome = 'YES') THEN
+                  CASE WHEN count(*) FILTER (WHERE tl.outcome = 'YES') = 2
+                       THEN max(tl.price_cents) FILTER (WHERE tl.outcome = 'YES' AND tl.role = 'taker')
+                       ELSE max(tl.price_cents) FILTER (WHERE tl.outcome = 'YES')
+                  END
+                ELSE
+                  CASE WHEN count(*) FILTER (WHERE tl.outcome = 'NO') = 2
+                       THEN 100 - max(tl.price_cents) FILTER (WHERE tl.outcome = 'NO' AND tl.role = 'taker')
+                       ELSE 100 - max(tl.price_cents) FILTER (WHERE tl.outcome = 'NO')
+                  END
+              END AS yes_price
          FROM trades t
-         JOIN trade_legs tl ON tl.trade_id = t.id AND tl.outcome = 'YES'
+         JOIN trade_legs tl ON tl.trade_id = t.id
         WHERE t.market_id = $1
         GROUP BY t.id, t.market_id, t.created_at, t.taker_order_id
      ),

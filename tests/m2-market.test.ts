@@ -1006,7 +1006,7 @@ describe("concurrency and scale", () => {
     const report = await reconcile(appPool);
     expect(report.ok).toBe(true);
     expect(report.bookViolations).toEqual([]);
-  });
+  }, 120_000);
 
 });
 

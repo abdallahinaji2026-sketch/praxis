@@ -117,7 +117,10 @@ export async function getMarketHistory(
     options.cursor === undefined || options.cursor === null
       ? null
       : decodeCursor(options.cursor, sort, hash);
-  const afterStart = cursor === null ? null : (cursor.k[0] as string | null);
+  const afterStart =
+    cursor === null || cursor.k[0] === null || cursor.k[0] === ""
+      ? null
+      : (cursor.k[0] as string);
   if (cursor !== null && afterStart === null) {
     throw new ValidationError("invalid history cursor");
   }
@@ -152,8 +155,11 @@ export async function getMarketHistory(
                    ELSE max(tl.price_cents) END AS price_cents,
               max(tl.quantity) AS quantity
          FROM trades t
+         JOIN bounds b ON true
          JOIN trade_legs tl ON tl.trade_id = t.id AND tl.outcome = $2::outcome
         WHERE t.market_id = $1
+          AND t.created_at >= b.from_ts
+          AND t.created_at < b.to_ts
         GROUP BY t.id, t.market_id, t.created_at
      ),
      bucketed AS (
