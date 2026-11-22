@@ -25,7 +25,7 @@ export function afterDisputeWindow(extraMs = 7 * 24 * 60 * 60 * 1000): Date {
 export async function grantRole(
   ownerPool: Pool,
   userId: string,
-  role: "market_creator" | "resolver" | "dispute_reviewer"
+  role: "market_creator" | "resolver" | "dispute_reviewer" | "compliance"
 ): Promise<void> {
   await ownerPool.query(
     `INSERT INTO admin_roles (user_id, role)
