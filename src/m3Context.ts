@@ -1,4 +1,6 @@
-import type { PoolClient } from "pg";
+import type { Pool, PoolClient } from "pg";
+
+type Db = Pool | PoolClient;
 
 export const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 export const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
@@ -74,7 +76,7 @@ export async function setAdminContext(
 }
 
 export async function getAdminRole(
-  client: PoolClient,
+  client: Db,
   userId: string
 ): Promise<AdminRole | null> {
   if (userId === SYSTEM_USER_ID) {
@@ -94,6 +96,25 @@ export async function getAdminRole(
     [userId]
   );
   return result.rows[0]?.role ?? null;
+}
+
+/**
+ * Every role held by one actor. Admin read routes check the whole set against
+ * a per-route allow-list, so an actor with multiple roles is not reduced to a
+ * single priority role. The system actor is implicitly allowed everywhere.
+ */
+export async function getAdminRoles(
+  db: Db,
+  userId: string
+): Promise<AdminRole[]> {
+  if (userId === SYSTEM_USER_ID) {
+    return ["system"];
+  }
+  const result = await db.query<{ role: AdminRole }>(
+    `SELECT role FROM admin_roles WHERE user_id = $1 ORDER BY role`,
+    [userId]
+  );
+  return result.rows.map((row) => row.role);
 }
 
 export async function appendPublicLog(

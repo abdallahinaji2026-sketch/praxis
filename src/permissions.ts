@@ -54,7 +54,7 @@ export interface PermissionDecision {
   daily_trade_remaining_cents: string | null;
 }
 
-interface MarketPermissionRow {
+export interface MarketPermissionRow {
   id: string;
   symbol: string;
   status: MarketStatus;
@@ -68,6 +68,7 @@ interface RestrictionRow {
   reason: string;
   market_id: string | null;
   product_type: ProductType | null;
+  starts_at: Date;
 }
 
 interface PolicyRow {
@@ -97,6 +98,30 @@ export interface EvaluatePermissionsInput {
   /** Optional order size for a pre-trade daily-limit check. */
   prospectiveNotionalCents?: bigint;
   now?: Date;
+}
+
+export interface PermissionContextInput {
+  userId: string;
+  mode?: PermissionMode;
+  locationCountry?: string | null;
+  locationRegion?: string | null;
+  prospectiveNotionalCents?: bigint;
+  now?: Date;
+}
+
+export interface PermissionContext {
+  userId: string;
+  profile: UserProfile;
+  locationCountry: string | null;
+  locationRegion: string | null;
+  effectiveCountry: string;
+  effectiveRegion: string | null;
+  mode: PermissionMode;
+  now: Date;
+  notional: bigint;
+  prospectiveNotionalCents: bigint;
+  restrictions: RestrictionRow[];
+  sanctionedCountries: Set<string>;
 }
 
 async function policyFor(
@@ -172,9 +197,7 @@ async function jurisdictionFor(
   return { allowed: true, reason: null };
 }
 
-function pickRestriction(
-  rows: RestrictionRow[]
-): RestrictionRow | null {
+function pickRestriction(rows: RestrictionRow[]): RestrictionRow | null {
   // Market-specific restrictions beat product-wide restrictions, which beat
   // account-wide restrictions.
   return (
@@ -185,32 +208,21 @@ function pickRestriction(
   );
 }
 
-async function activeRestrictions(
+async function activeRestrictionsForUser(
   db: Db,
-  input: {
-    userId: string;
-    marketId: string | null;
-    productType: ProductType | null;
-    now: Date;
-  }
+  userId: string,
+  now: Date
 ): Promise<RestrictionRow[]> {
   const result = await db.query<RestrictionRow>(
-    `SELECT reason, market_id, product_type
+    `SELECT reason, market_id, product_type, starts_at
        FROM account_restrictions
       WHERE user_id = $1
         AND starts_at <= $2
         AND (ends_at IS NULL OR ends_at > $2)
-        AND (market_id IS NULL OR market_id = $3)
-        AND (product_type IS NULL OR product_type = $4)
       ORDER BY (market_id IS NOT NULL) DESC,
                (product_type IS NOT NULL) DESC,
                starts_at DESC`,
-    [
-      input.userId,
-      input.now.toISOString(),
-      input.marketId,
-      input.productType,
-    ]
+    [userId, now.toISOString()]
   );
   return result.rows;
 }
@@ -270,22 +282,18 @@ async function loadMarketForPermission(
 }
 
 /**
- * Compute every permission flag from database state. This function is the one
- * source of truth for REST views and for the in-transaction trade guard.
+ * Load the four permission-context reads once. The list route uses the same
+ * context for every market on a page, which is the M5 batch path. The
+ * single-market evaluator uses it too, so both paths cannot drift.
  *
- * `locationCountry` is accepted only from server configuration (a trusted
- * proxy header); nothing in a user body reaches it.
+ * Queries: profile, active restrictions, sanctions, today's executed notional.
  */
-export async function evaluatePermissions(
+export async function loadPermissionContext(
   db: Db,
-  input: EvaluatePermissionsInput
-): Promise<PermissionDecision> {
+  input: PermissionContextInput
+): Promise<PermissionContext> {
   if (!isUuid(input.userId)) {
     throw new ValidationError("userId must be a UUID");
-  }
-  const marketId = input.marketId ?? null;
-  if (marketId !== null && !isUuid(marketId)) {
-    throw new ValidationError("marketId must be a UUID");
   }
   const locationCountry =
     input.locationCountry === undefined || input.locationCountry === null
@@ -306,83 +314,116 @@ export async function evaluatePermissions(
     throw new ValidationError("mode must be play or real");
   }
   const now = input.now ?? new Date();
+  const prospective = input.prospectiveNotionalCents ?? 0n;
+  if (prospective < 0n) {
+    throw new ValidationError("prospectiveNotionalCents cannot be negative");
+  }
 
-  const profile: UserProfile = await getProfile(db, input.userId);
-  const market =
-    marketId === null ? null : await loadMarketForPermission(db, marketId);
-  const productType = market?.product_type ?? null;
+  const profile = await getProfile(db, input.userId);
+  const restrictions = await activeRestrictionsForUser(db, input.userId, now);
+  const sanctions = await sanctionedCountries(db);
+  const notional = await dailyNotional(db, input.userId, now);
   const effectiveCountry = locationCountry ?? profile.residencyCountry;
   // If an actual location is supplied, do not fall back to the profile region:
   // a country-only location must fail closed at state level for US policy.
   const effectiveRegion =
     locationCountry === null ? profile.residencyRegion : locationRegion;
 
-  const restrictions = await activeRestrictions(db, {
+  return {
     userId: input.userId,
-    marketId,
-    productType,
+    profile,
+    locationCountry,
+    locationRegion,
+    effectiveCountry,
+    effectiveRegion,
+    mode,
     now,
-  });
+    notional,
+    prospectiveNotionalCents: prospective,
+    restrictions,
+    sanctionedCountries: sanctions,
+  };
+}
+
+function applicableRestrictions(
+  context: PermissionContext,
+  market: MarketPermissionRow | null
+): RestrictionRow[] {
+  if (market === null) {
+    return context.restrictions.filter(
+      (row) => row.market_id === null && row.product_type === null
+    );
+  }
+  return context.restrictions.filter(
+    (row) =>
+      (row.market_id === null || row.market_id === market.id) &&
+      (row.product_type === null || row.product_type === market.product_type)
+  );
+}
+
+/**
+ * Pure decision. All database state is in the context and market row. This is
+ * the shared source of truth for single-market views and batch catalogues.
+ *
+ * `realJurisdiction` is only consulted in REAL mode. PLAY deliberately skips
+ * KYC and product/state jurisdiction while keeping authentication, sanctions,
+ * and restrictions.
+ */
+export function decidePermissions(
+  context: PermissionContext,
+  market: MarketPermissionRow | null,
+  realJurisdiction: JurisdictionResult = {
+    allowed: false,
+    reason: "This market does not have a product policy yet.",
+  }
+): PermissionDecision {
+  const marketId = market?.id ?? null;
+  const productType = market?.product_type ?? null;
+  const restrictions = applicableRestrictions(context, market);
   const restriction = pickRestriction(restrictions);
   const globalRestriction =
-    restrictions.find(
+    context.restrictions.find(
       (row) => row.market_id === null && row.product_type === null
     ) ?? null;
   const accountLevelRestriction = market === null ? globalRestriction : restriction;
 
-  const sanctioned = await sanctionedCountries(db);
+  const sanctioned = context.sanctionedCountries;
+  const profile = context.profile;
   const sanctionedResidency = sanctioned.has(profile.residencyCountry);
   const sanctionedLocation =
-    locationCountry !== null && sanctioned.has(locationCountry);
+    context.locationCountry !== null &&
+    sanctioned.has(context.locationCountry);
   const isSanctioned = sanctionedResidency || sanctionedLocation;
   const sanctionedCountry = sanctionedResidency
     ? profile.residencyCountry
     : sanctionedLocation
-      ? locationCountry
+      ? context.locationCountry
       : null;
 
-  // REAL keeps the KYC and product/state jurisdiction checks. PLAY is the
-  // live mode and deliberately skips both; it still requires an authenticated,
-  // non-restricted, non-sanctioned account.
-  const realMode = mode === "real";
+  const realMode = context.mode === "real";
   const jurisdiction = realMode
-    ? await jurisdictionFor(
-        db,
-        profile.residencyCountry,
-        profile.residencyRegion,
-        locationCountry,
-        locationRegion,
-        productType
-      )
+    ? realJurisdiction
     : { allowed: true, reason: null };
 
   const visible =
     market !== null &&
     market.status !== "draft" &&
     (market.visibility === "global" ||
-      market.country_code === effectiveCountry);
+      market.country_code === context.effectiveCountry);
 
-  const notional = await dailyNotional(db, input.userId, now);
   const limit =
     profile.dailyTradeLimitCents === null
       ? null
       : BigInt(profile.dailyTradeLimitCents);
-  const prospective = input.prospectiveNotionalCents ?? 0n;
-  if (prospective < 0n) {
-    throw new ValidationError("prospectiveNotionalCents cannot be negative");
-  }
-  // A view without a prospective order must still show "cannot trade" once
-  // today's notional has consumed the whole limit; otherwise the only
-  // affordable order size is zero.
+  const notional = context.notional;
+  const prospective = context.prospectiveNotionalCents;
   const limitReached =
     limit !== null && (notional >= limit || notional + prospective > limit);
 
   const kycVerified = profile.kycStatus === "verified";
   const identityAllowed = !realMode || kycVerified;
   const canViewMarket = visible;
-  const canSimulate =
-    visible &&
-    market?.status === "open";
+  const canSimulate = visible && market?.status === "open";
   const canTrade =
     visible &&
     market?.status === "open" &&
@@ -392,9 +433,7 @@ export async function evaluatePermissions(
     jurisdiction.allowed &&
     !limitReached;
   const canDeposit =
-    identityAllowed &&
-    globalRestriction === null &&
-    !isSanctioned;
+    identityAllowed && globalRestriction === null && !isSanctioned;
   const canReceivePayout =
     identityAllowed &&
     globalRestriction === null &&
@@ -451,16 +490,16 @@ export async function evaluatePermissions(
         : "0";
 
   return {
-    user_id: input.userId,
+    user_id: context.userId,
     market_id: marketId,
-    permission_mode: mode,
+    permission_mode: context.mode,
     kyc_status: profile.kycStatus,
     residency_country: profile.residencyCountry,
     residency_region: profile.residencyRegion,
-    location_country: locationCountry,
-    location_region: locationRegion,
-    effective_country: effectiveCountry,
-    effective_region: effectiveRegion,
+    location_country: context.locationCountry,
+    location_region: context.locationRegion,
+    effective_country: context.effectiveCountry,
+    effective_region: context.effectiveRegion,
     product_type: productType,
     market_visibility: market?.visibility ?? null,
     market_status: market?.status ?? null,
@@ -480,6 +519,74 @@ export async function evaluatePermissions(
     daily_trade_notional_cents: notional.toString(),
     daily_trade_remaining_cents: remaining,
   };
+}
+
+/**
+ * Compute every permission flag from database state. This function is the one
+ * source of truth for REST views and for the in-transaction trade guard.
+ *
+ * `locationCountry` is accepted only from server configuration (a trusted
+ * proxy header); nothing in a user body reaches it.
+ */
+export async function evaluatePermissions(
+  db: Db,
+  input: EvaluatePermissionsInput
+): Promise<PermissionDecision> {
+  const marketId = input.marketId ?? null;
+  if (marketId !== null && !isUuid(marketId)) {
+    throw new ValidationError("marketId must be a UUID");
+  }
+
+  const market =
+    marketId === null ? null : await loadMarketForPermission(db, marketId);
+  const context = await loadPermissionContext(db, {
+    userId: input.userId,
+    mode: input.mode,
+    locationCountry: input.locationCountry,
+    locationRegion: input.locationRegion,
+    prospectiveNotionalCents: input.prospectiveNotionalCents,
+    now: input.now,
+  });
+
+  let jurisdiction: JurisdictionResult = {
+    allowed: false,
+    reason: "This market does not have a product policy yet.",
+  };
+  if (context.mode === "real") {
+    jurisdiction = await jurisdictionFor(
+      db,
+      context.profile.residencyCountry,
+      context.profile.residencyRegion,
+      context.locationCountry,
+      context.locationRegion,
+      market?.product_type ?? null
+    );
+  }
+  return decidePermissions(context, market, jurisdiction);
+}
+
+/**
+ * Batch permission decisions for a list page. One context load serves every
+ * market row. This is the M5 no-N+1 path and is PLAY-only, like the HTTP
+ * catalogue.
+ */
+export async function evaluatePermissionsBatch(
+  db: Db,
+  input: {
+    userId: string;
+    markets: readonly MarketPermissionRow[];
+    locationCountry?: string | null;
+    locationRegion?: string | null;
+    now?: Date;
+  }
+): Promise<PermissionDecision[]> {
+  const context = await loadPermissionContext(db, {
+    userId: input.userId,
+    locationCountry: input.locationCountry,
+    locationRegion: input.locationRegion,
+    now: input.now,
+  });
+  return input.markets.map((market) => decidePermissions(context, market));
 }
 
 export interface AssertCanTradeInput {
@@ -572,34 +679,12 @@ export async function listVisibleMarkets(
     throw new ValidationError("scope must be all, global, or local");
   }
 
-  const profile = await getProfile(db, input.userId);
-  const locationCountry =
-    input.locationCountry === undefined || input.locationCountry === null
-      ? null
-      : normalizeCountryCode(input.locationCountry, "locationCountry");
-  const locationRegion =
-    locationCountry === null ||
-    input.locationRegion === undefined ||
-    input.locationRegion === null
-      ? null
-      : normalizeRegionCode(
-          input.locationRegion,
-          locationCountry,
-          "locationRegion"
-        );
-  const country = locationCountry ?? profile.residencyCountry;
-  const region =
-    locationCountry === null ? profile.residencyRegion : locationRegion;
-
-  const result = await db.query<{
-    id: string;
-    symbol: string;
-    status: MarketStatus;
-    visibility: MarketVisibility;
-    country_code: string | null;
-    product_type: ProductType | null;
-    question: string | null;
-  }>(
+  const context = await loadPermissionContext(db, {
+    userId: input.userId,
+    locationCountry: input.locationCountry,
+    locationRegion: input.locationRegion,
+  });
+  const result = await db.query<MarketPermissionRow>(
     `SELECT m.id, m.symbol, m.status, m.visibility, m.country_code,
             s.product_type, s.question
        FROM markets m
@@ -608,13 +693,14 @@ export async function listVisibleMarkets(
         AND (m.visibility = 'global'
              OR (m.visibility = 'local' AND m.country_code = $1))
         AND ($2::text = 'all' OR m.visibility::text = $2::text)
-      ORDER BY m.created_at DESC, m.id`,
-    [country, scope]
+      ORDER BY m.created_at DESC, m.id DESC`,
+    [context.effectiveCountry, scope]
   );
 
-  const markets: MarketCatalogueItem[] = [];
-  for (const row of result.rows) {
-    markets.push({
+  return {
+    country: context.effectiveCountry,
+    region: context.effectiveRegion,
+    markets: result.rows.map((row) => ({
       marketId: row.id,
       symbol: row.symbol,
       question: row.question,
@@ -622,14 +708,7 @@ export async function listVisibleMarkets(
       visibility: row.visibility,
       countryCode: row.country_code,
       productType: row.product_type,
-      permissions: await evaluatePermissions(db, {
-        userId: input.userId,
-        marketId: row.id,
-        locationCountry,
-        locationRegion,
-      }),
-    });
-  }
-
-  return { country, region, markets };
+      permissions: decidePermissions(context, row),
+    })),
+  };
 }

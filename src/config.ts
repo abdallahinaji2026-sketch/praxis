@@ -24,12 +24,22 @@ export interface AuthConfig {
   signupRateLimitPerHour: number;
 }
 
+export interface ReadLimitConfig {
+  /** Public reads allowed per IP in one fixed one-minute window. */
+  readRateLimitPerMinute: number;
+  /** Quote calls allowed per authenticated actor in one fixed one-minute window. */
+  quoteRateLimitPerMinute: number;
+  /** Admin reads allowed per authenticated actor in one fixed one-minute window. */
+  adminReadRateLimitPerMinute: number;
+}
+
 export interface Config {
   ownerDatabaseUrl: string;
   appDatabaseUrl: string;
   host: string;
   port: number;
   auth: AuthConfig;
+  limits: ReadLimitConfig;
 }
 
 export const LOCAL_OWNER_DATABASE_URL = "postgres://praxis:praxis@localhost:5435/praxis";
@@ -142,6 +152,32 @@ export function loadAuthConfig(): AuthConfig {
   };
 }
 
+export function loadReadLimitConfig(): ReadLimitConfig {
+  return {
+    readRateLimitPerMinute: parseInteger(
+      process.env.READ_RATE_LIMIT_PER_MINUTE,
+      "READ_RATE_LIMIT_PER_MINUTE",
+      120,
+      1,
+      1_000_000
+    ),
+    quoteRateLimitPerMinute: parseInteger(
+      process.env.QUOTE_RATE_LIMIT_PER_MINUTE,
+      "QUOTE_RATE_LIMIT_PER_MINUTE",
+      60,
+      1,
+      1_000_000
+    ),
+    adminReadRateLimitPerMinute: parseInteger(
+      process.env.ADMIN_READ_RATE_LIMIT_PER_MINUTE,
+      "ADMIN_READ_RATE_LIMIT_PER_MINUTE",
+      120,
+      1,
+      1_000_000
+    ),
+  };
+}
+
 export function loadConfig(): Config {
   const port = Number(process.env.PORT ?? "3000");
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -154,5 +190,6 @@ export function loadConfig(): Config {
     host: process.env.HOST ?? "127.0.0.1",
     port,
     auth: loadAuthConfig(),
+    limits: loadReadLimitConfig(),
   };
 }

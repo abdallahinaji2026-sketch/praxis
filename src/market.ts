@@ -11,6 +11,7 @@ import {
 } from "./ledger.js";
 import {
   AdminRoleRequiredError,
+  InvalidCursorError,
   MarketAlreadyResolvedError,
   MarketInvariantError,
   MarketNotFoundError,
@@ -22,6 +23,18 @@ import { runIdempotentOperation, translateM2DatabaseError, type OperationContext
 import { InsufficientSharesError, postShareWithin } from "./shareLedger.js";
 import { assertCanTrade } from "./permissions.js";
 import { normalizeCountryCode, optionalCountryCode } from "./countries.js";
+import {
+  MAX_CATEGORIES_PER_MARKET,
+  MAX_TAGS_PER_MARKET,
+  parseSlugList,
+  replaceMarketAssignments,
+} from "./catalogue.js";
+import {
+  chooseBestMaker,
+  takerPriceForFill,
+  type MatchingOrder,
+} from "./matching.js";
+import { decodeCursor, encodeCursor, filterHash, limitFrom } from "./pagination.js";
 import {
   MARKET_CREATOR_BOT_ID,
   SYSTEM_USER_ID,
@@ -85,6 +98,8 @@ export interface CreateMarketInput {
   visibility?: MarketVisibility;
   countryCode?: string | null;
   spec?: Partial<MarketSpecInput>;
+  categories?: string[];
+  tags?: string[];
 }
 
 export interface PlaceOrderInput {
@@ -823,7 +838,7 @@ async function executeFill(
   kind: "transfer" | "mint",
   quantity: bigint
 ): Promise<TradeView> {
-  const takerPrice = kind === "transfer" ? maker.price_cents : 100 - maker.price_cents;
+  const takerPrice = takerPriceForFill(kind, maker.price_cents);
   const makerPrice = maker.price_cents;
   const takerCash =
     kind === "transfer" && taker.side === "sell"
@@ -1082,34 +1097,16 @@ async function matchTaker(
     const transfer = await bestTransfer(client, market.id, taker);
     const mint = await bestMint(client, market.id, taker);
 
-    let maker: OrderRow | null = null;
-    let kind: "transfer" | "mint" = "transfer";
-
-    if (transfer && mint) {
-      const transferPrice = transfer.price_cents;
-      const mintPrice = 100 - mint.price_cents;
-      if (mintPrice < transferPrice) {
-        maker = mint;
-        kind = "mint";
-      } else if (transferPrice < mintPrice) {
-        maker = transfer;
-        kind = "transfer";
-      } else if (BigInt(mint.sequence) < BigInt(transfer.sequence)) {
-        maker = mint;
-        kind = "mint";
-      } else {
-        maker = transfer;
-        kind = "transfer";
-      }
-    } else if (transfer) {
-      maker = transfer;
-      kind = "transfer";
-    } else if (mint) {
-      maker = mint;
-      kind = "mint";
-    } else {
+    const choice = chooseBestMaker(
+      taker as MatchingOrder,
+      transfer,
+      mint
+    );
+    if (choice === null) {
       break;
     }
+    const maker = choice.maker;
+    const kind = choice.kind;
 
     if (maker.user_id === taker.user_id) {
       await cancelOrderRows(
@@ -1285,6 +1282,18 @@ export async function createMarket(
     input.spec === undefined && status === "draft"
       ? null
       : defaultMarketSpec(input.symbol, input.spec);
+  const categories =
+    input.categories === undefined
+      ? undefined
+      : parseSlugList(
+          input.categories,
+          "categories",
+          MAX_CATEGORIES_PER_MARKET
+        );
+  const tags =
+    input.tags === undefined
+      ? undefined
+      : parseSlugList(input.tags, "tags", MAX_TAGS_PER_MARKET);
 
   const client = await pool.connect();
   try {
@@ -1333,6 +1342,7 @@ export async function createMarket(
     if (spec) {
       await insertMarketSpec(client, marketId, spec);
     }
+    await replaceMarketAssignments(client, marketId, { categories, tags });
     if (status === "open") {
       await setAdminContext(client, actorId, "market_creator", "market.open");
       await client.query(
@@ -2027,6 +2037,9 @@ export async function getOrderBook(pool: Pool, marketId: string): Promise<OrderB
   for (const outcome of ["YES", "NO"] as const) {
     book.bids[outcome].sort((a, b) => b.priceCents - a.priceCents);
     book.asks[outcome].sort((a, b) => a.priceCents - b.priceCents);
+    // M5 read contract: at most 20 levels on each side.
+    book.bids[outcome] = book.bids[outcome].slice(0, 20);
+    book.asks[outcome] = book.asks[outcome].slice(0, 20);
   }
 
   return book;
@@ -2074,8 +2087,39 @@ export async function getPositions(
   }));
 }
 
-export async function getTrades(pool: Pool, marketId: string): Promise<TradeView[]> {
+export interface TradesPage {
+  trades: TradeView[];
+  nextCursor: string | null;
+}
+
+export interface GetTradesOptions {
+  limit?: number;
+  cursor?: string | null;
+}
+
+/**
+ * One trade page plus one legs query, regardless of the page size.
+ */
+export async function getTradesPage(
+  pool: Pool,
+  marketId: string,
+  options: GetTradesOptions = {}
+): Promise<TradesPage> {
   const id = assertUuid(marketId, "marketId");
+  const limit = limitFrom(options.limit, 100, 500);
+  const sort = "trades";
+  const hash = filterHash({ marketId: id, sort });
+  const cursor =
+    options.cursor === undefined || options.cursor === null
+      ? null
+      : decodeCursor(options.cursor, sort, hash);
+  const afterCreatedAt =
+    cursor === null ? null : (cursor.k[0] as string | null);
+  const afterId = cursor === null ? null : (cursor.k[1] as string | null);
+  if (cursor !== null && (afterCreatedAt === null || afterId === null)) {
+    throw new InvalidCursorError();
+  }
+
   const trades = await pool.query<{
     id: string;
     market_id: string;
@@ -2090,32 +2134,66 @@ export async function getTrades(pool: Pool, marketId: string): Promise<TradeView
             taker_order_id, maker_order_id, created_at
        FROM trades
       WHERE market_id = $1
-      ORDER BY created_at, id`,
-    [id]
+        AND ($2::timestamptz IS NULL
+             OR (date_trunc('milliseconds', created_at), id)
+                > ($2::timestamptz, $3::uuid))
+      ORDER BY date_trunc('milliseconds', created_at), id
+      LIMIT $4`,
+    [id, afterCreatedAt, afterId, limit + 1]
   );
 
-  const result: TradeView[] = [];
-  for (const trade of trades.rows) {
-    const legs = await pool.query<{
-      order_id: string;
-      role: "maker" | "taker";
-      side: Side;
-      outcome: Outcome;
-      price_cents: number;
-      quantity: string;
-      cash_cents: string;
-      fee_cents: string;
-    }>(
-      `SELECT order_id, role, side, outcome, price_cents,
-              quantity::text AS quantity,
-              cash_cents::text AS cash_cents,
-              fee_cents::text AS fee_cents
-         FROM trade_legs
-        WHERE trade_id = $1
-        ORDER BY role`,
-      [trade.id]
-    );
-    result.push({
+  const pageRows = trades.rows.slice(0, limit);
+  const hasMore = trades.rows.length > limit;
+  const nextCursor =
+    hasMore && pageRows.length > 0
+      ? encodeCursor(sort, hash, [
+          pageRows[pageRows.length - 1].created_at.toISOString(),
+          pageRows[pageRows.length - 1].id,
+        ])
+      : null;
+
+  if (pageRows.length === 0) {
+    return { trades: [], nextCursor: null };
+  }
+
+  const legs = await pool.query<{
+    trade_id: string;
+    order_id: string;
+    role: "maker" | "taker";
+    side: Side;
+    outcome: Outcome;
+    price_cents: number;
+    quantity: string;
+    cash_cents: string;
+    fee_cents: string;
+  }>(
+    `SELECT trade_id, order_id, role, side, outcome, price_cents,
+            quantity::text AS quantity,
+            cash_cents::text AS cash_cents,
+            fee_cents::text AS fee_cents
+       FROM trade_legs
+      WHERE trade_id = ANY($1::uuid[])
+      ORDER BY trade_id, role`,
+    [pageRows.map((trade) => trade.id)]
+  );
+  const legsByTrade = new Map<string, TradeLegView[]>();
+  for (const leg of legs.rows) {
+    const list = legsByTrade.get(leg.trade_id) ?? [];
+    list.push({
+      orderId: leg.order_id,
+      role: leg.role,
+      side: leg.side,
+      outcome: leg.outcome,
+      priceCents: leg.price_cents,
+      quantity: leg.quantity,
+      cashCents: leg.cash_cents,
+      feeCents: leg.fee_cents,
+    });
+    legsByTrade.set(leg.trade_id, list);
+  }
+
+  return {
+    trades: pageRows.map((trade) => ({
       id: trade.id,
       marketId: trade.market_id,
       kind: trade.kind,
@@ -2123,18 +2201,14 @@ export async function getTrades(pool: Pool, marketId: string): Promise<TradeView
       feeBps: trade.fee_bps,
       takerOrderId: trade.taker_order_id,
       makerOrderId: trade.maker_order_id,
-      legs: legs.rows.map((leg) => ({
-        orderId: leg.order_id,
-        role: leg.role,
-        side: leg.side,
-        outcome: leg.outcome,
-        priceCents: leg.price_cents,
-        quantity: leg.quantity,
-        cashCents: leg.cash_cents,
-        feeCents: leg.fee_cents,
-      })),
+      legs: legsByTrade.get(trade.id) ?? [],
       createdAt: trade.created_at.toISOString(),
-    });
-  }
-  return result;
+    })),
+    nextCursor,
+  };
+}
+
+export async function getTrades(pool: Pool, marketId: string): Promise<TradeView[]> {
+  const page = await getTradesPage(pool, marketId, { limit: 500 });
+  return page.trades;
 }

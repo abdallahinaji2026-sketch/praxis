@@ -95,3 +95,15 @@ export class PublicLogIntegrityError extends LedgerError {
     super(message, "public_log_integrity", 500);
   }
 }
+
+export class InvalidCursorError extends LedgerError {
+  constructor(message = "The cursor is malformed or does not match this request") {
+    super(message, "invalid_cursor", 400);
+  }
+}
+
+export class RangeTooLargeError extends LedgerError {
+  constructor(message: string) {
+    super(message, "range_too_large", 400);
+  }
+}
