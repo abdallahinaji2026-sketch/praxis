@@ -852,6 +852,9 @@ play-money markers, not replacements for those flags.
 `eligibility` is one of `eligible`, `kyc_required`, `restricted`, or
 `unavailable`. `unavailable` means the market is not visible at all. PLAY never
 returns `kyc_required`; REAL does for an unverified account.
+The HTTP `/eligibility` route returns the same `404 market_not_found` response
+for an invisible market as for a missing market, rather than disclosing local
+market details or its country code.
 
 ### Evaluation inputs and precedence
 

@@ -81,6 +81,7 @@ import {
 } from "./readModel.js";
 import { getMarketHistory, type HistoryBucket } from "./history.js";
 import { quoteOrder } from "./quote.js";
+import { MarketNotFoundError } from "./marketErrors.js";
 import {
   listCategories,
   listTags,
@@ -1085,12 +1086,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const location = locationFor(request);
-    return evaluatePermissions(pool, {
+    const decision = await evaluatePermissions(pool, {
       userId: actor.userId,
       marketId,
       locationCountry: location.country,
       locationRegion: location.region,
     });
+    if (!decision.can_view_market) {
+      throw new MarketNotFoundError(marketId);
+    }
+    return decision;
   });
 
   app.get("/v1/markets/:marketId/lifecycle", async (request) => {

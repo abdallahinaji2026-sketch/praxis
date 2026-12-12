@@ -1650,14 +1650,13 @@ describe("M4 KYC and jurisdiction permissions", () => {
         url: `/v1/markets/${localMarket}/eligibility`,
         headers: bearerHeaders(token),
       });
-      expect(hidden.json()).toMatchObject({
-        can_view_market: false,
-        can_simulate: false,
-        can_trade: false,
-        eligibility: "unavailable",
+      const missing = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${randomUUID()}/eligibility`,
+        headers: bearerHeaders(token),
       });
-      expect((hidden.json() as { restriction_reason: string }).restriction_reason)
-        .toContain("MA");
+      expect(hidden.statusCode).toBe(404);
+      expect(hidden.json()).toEqual(missing.json());
 
       const hiddenBook = await server.inject({
         method: "GET",
