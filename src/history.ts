@@ -116,7 +116,7 @@ export async function getMarketHistory(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, ["timestamp"]);
   const afterStart =
     cursor === null || cursor.k[0] === null || cursor.k[0] === ""
       ? null

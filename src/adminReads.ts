@@ -11,6 +11,7 @@ import {
   encodeCursor,
   filterHash,
   limitFrom,
+  type CursorKeyType,
 } from "./pagination.js";
 import {
   getAdminRoles,
@@ -145,6 +146,19 @@ function adminMarketCursorKey(
   }
 }
 
+function adminMarketCursorTypes(
+  sort: AdminMarketSort
+): readonly CursorKeyType[] {
+  switch (sort) {
+    case "recent":
+      return ["timestamp", "uuid"];
+    case "closing_soon":
+      return ["nullable-timestamp", "uuid"];
+    case "symbol":
+      return ["string", "uuid"];
+  }
+}
+
 interface AdminMarketRow {
   id: string;
   symbol: string;
@@ -196,7 +210,12 @@ export async function getAdminMarkets(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, `admin:markets:${sort}`, hash);
+      : decodeCursor(
+          options.cursor,
+          `admin:markets:${sort}`,
+          hash,
+          adminMarketCursorTypes(sort)
+        );
 
   const params: unknown[] = [];
   const add = (value: unknown): string => {
@@ -311,7 +330,10 @@ export async function getMarketAudit(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, [
+          "timestamp",
+          "integer-string",
+        ]);
 
   const params: unknown[] = [marketId];
   let keyset = "";
@@ -389,7 +411,10 @@ export async function getResolutionQueue(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, [
+          "nullable-timestamp",
+          "uuid",
+        ]);
 
   const params: unknown[] = [];
   const add = (value: unknown): string => {
@@ -523,7 +548,7 @@ export async function getAdminDisputes(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, ["timestamp", "uuid"]);
 
   const params: unknown[] = [];
   let keyset = "";
@@ -609,7 +634,7 @@ export async function getUserRestrictions(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, ["timestamp", "uuid"]);
 
   const params: unknown[] = [userId];
   let keyset = "";
@@ -679,7 +704,7 @@ export async function getSanctions(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, ["string"]);
 
   const params: unknown[] = [];
   let keyset = "";

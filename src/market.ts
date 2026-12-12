@@ -34,7 +34,12 @@ import {
   takerPriceForFill,
   type MatchingOrder,
 } from "./matching.js";
-import { decodeCursor, encodeCursor, filterHash, limitFrom } from "./pagination.js";
+import {
+  decodeCursor,
+  encodeCursor,
+  filterHash,
+  limitFrom,
+} from "./pagination.js";
 import {
   MARKET_CREATOR_BOT_ID,
   SYSTEM_USER_ID,
@@ -2121,7 +2126,7 @@ export async function getTradesPage(
   const cursor =
     options.cursor === undefined || options.cursor === null
       ? null
-      : decodeCursor(options.cursor, sort, hash);
+      : decodeCursor(options.cursor, sort, hash, ["timestamp", "uuid"]);
   const afterCreatedAt =
     cursor === null ? null : (cursor.k[0] as string | null);
   const afterId = cursor === null ? null : (cursor.k[1] as string | null);

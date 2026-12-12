@@ -893,8 +893,28 @@ describe("M5 cursor validation", () => {
       visibility: null,
     });
     const cursor = encodeCursor("recent", hash, [
-      "not-a-timestamp",
+      "2025-01-01T00:00:00.000Z",
       "not-a-uuid",
+    ]);
+
+    await expect(
+      listMarkets(appPool, { userId: user.userId, cursor })
+    ).rejects.toMatchObject({ code: "invalid_cursor" });
+  });
+
+  it("rejects a cursor with the wrong number of keys", async () => {
+    const user = await createUser(appPool);
+    const statuses = ["closed", "open", "proposed", "resolved", "voided"];
+    const hash = filterHash({
+      status: statuses,
+      category: null,
+      tags: [],
+      tagMode: "any",
+      productType: null,
+      visibility: null,
+    });
+    const cursor = encodeCursor("recent", hash, [
+      "2025-01-01T00:00:00.000Z",
     ]);
 
     await expect(

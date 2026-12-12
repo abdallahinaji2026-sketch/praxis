@@ -16,6 +16,7 @@ import {
   encodeCursor,
   filterHash,
   limitFrom,
+  type CursorKeyType,
 } from "./pagination.js";
 import {
   decidePermissions,
@@ -254,6 +255,19 @@ function cursorKeyForRow(
   }
 }
 
+function cursorKeyTypesForSort(sort: MarketSort): readonly CursorKeyType[] {
+  switch (sort) {
+    case "recent":
+      return ["timestamp", "uuid"];
+    case "closing_soon":
+      return ["nullable-timestamp", "uuid"];
+    case "volume_24h":
+      return ["integer-string", "uuid"];
+    case "symbol":
+      return ["string", "uuid"];
+  }
+}
+
 function impliedProbability(
   bestBidCents: number | null,
   bestAskCents: number | null,
@@ -327,7 +341,7 @@ export async function listMarkets(
   const cursor =
     input.cursor === undefined || input.cursor === null
       ? null
-      : decodeCursor(input.cursor, sort, hash);
+      : decodeCursor(input.cursor, sort, hash, cursorKeyTypesForSort(sort));
 
   const params: unknown[] = [];
   const add = (value: unknown): string => {

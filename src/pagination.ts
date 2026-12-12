@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
-import { ValidationError } from "./ledger.js";
+import { ValidationError, isUuid } from "./ledger.js";
 import { InvalidCursorError } from "./marketErrors.js";
 
 const CURSOR_VERSION = 1;
 const MAX_CURSOR_LENGTH = 2_048;
 
 export type CursorKey = string | number | null;
+export type CursorKeyType =
+  | "string"
+  | "integer-string"
+  | "timestamp"
+  | "nullable-timestamp"
+  | "uuid";
 
 export interface CursorPayload {
   v: 1;
@@ -50,18 +56,34 @@ export function encodeCursor(
   return cursor;
 }
 
-function isCursorKey(value: unknown): value is CursorKey {
-  return (
-    value === null ||
-    typeof value === "string" ||
-    (typeof value === "number" && Number.isFinite(value))
-  );
+function isCursorTimestamp(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0) {
+    return false;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+}
+
+function matchesCursorKeyType(value: unknown, type: CursorKeyType): boolean {
+  switch (type) {
+    case "string":
+      return typeof value === "string" && value.length > 0;
+    case "integer-string":
+      return typeof value === "string" && /^\d+$/.test(value);
+    case "timestamp":
+      return isCursorTimestamp(value);
+    case "nullable-timestamp":
+      return value === null || isCursorTimestamp(value);
+    case "uuid":
+      return isUuid(value);
+  }
 }
 
 export function decodeCursor(
   cursor: string,
   expectedSort: string,
-  expectedFilterHash: string
+  expectedFilterHash: string,
+  expectedKeyTypes: readonly CursorKeyType[]
 ): CursorPayload {
   if (typeof cursor !== "string" || cursor.length === 0) {
     throw new InvalidCursorError();
@@ -90,8 +112,10 @@ export function decodeCursor(
     typeof payload.sort !== "string" ||
     typeof payload.filterHash !== "string" ||
     !Array.isArray(payload.k) ||
-    payload.k.length === 0 ||
-    !payload.k.every(isCursorKey)
+    payload.k.length !== expectedKeyTypes.length ||
+    !payload.k.every(
+      (key, index) => matchesCursorKeyType(key, expectedKeyTypes[index]!)
+    )
   ) {
     throw new InvalidCursorError();
   }
