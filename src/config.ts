@@ -5,18 +5,38 @@ export interface AuthConfig {
   trustedCountryHeader: string | null;
   /** Only this trusted proxy header may supply actual state/region. */
   trustedRegionHeader: string | null;
-  /** Development-only username-less session issuer. Disable in production. */
+  /**
+   * Development-only username-less session issuer. Opt-in only and always
+   * disabled when NODE_ENV=production.
+   */
   developmentIssuer: boolean;
   /** Minimum first-party password length. */
   passwordMinLength: number;
-  /** Failed logins before a temporary account lock. */
+  /** Play-money cents granted automatically to each new account. */
+  signupPlayGrantCents: number;
+  /** Fixed play-money cents granted by a self-service faucet request. */
+  faucetGrantCents: number;
+  /** Maximum self-service faucet grants per user per UTC day, in cents. */
+  faucetDailyLimitCents: number;
+  /** Self-service faucet requests allowed per user and IP per minute. */
+  faucetRateLimitPerMinute: number;
+  /** Failed logins from one (account, IP) pair before a temporary lock. */
   loginMaxFailures: number;
-  /** Account lock duration after too many failed logins. */
+  /** Lock duration after too many failed logins from one (account, IP) pair. */
   lockoutSeconds: number;
   /** Login attempts allowed per IP and per handle in one minute. */
   loginRateLimitPerMinute: number;
   /** Signup attempts allowed per IP in one hour. */
   signupRateLimitPerHour: number;
+}
+
+export interface ReadLimitConfig {
+  /** Public reads allowed per IP in one fixed one-minute window. */
+  readRateLimitPerMinute: number;
+  /** Quote calls allowed per authenticated actor in one fixed one-minute window. */
+  quoteRateLimitPerMinute: number;
+  /** Admin reads allowed per authenticated actor in one fixed one-minute window. */
+  adminReadRateLimitPerMinute: number;
 }
 
 export interface Config {
@@ -25,6 +45,7 @@ export interface Config {
   host: string;
   port: number;
   auth: AuthConfig;
+  limits: ReadLimitConfig;
 }
 
 export const LOCAL_OWNER_DATABASE_URL = "postgres://praxis:praxis@localhost:5435/praxis";
@@ -91,13 +112,41 @@ export function loadAuthConfig(): AuthConfig {
       "AUTH_TRUSTED_REGION_HEADER"
     ),
     developmentIssuer:
-      configuredIssuer ?? process.env.NODE_ENV !== "production",
+      configuredIssuer === true && process.env.NODE_ENV !== "production",
     passwordMinLength: parseInteger(
       process.env.AUTH_PASSWORD_MIN_LENGTH,
       "AUTH_PASSWORD_MIN_LENGTH",
       12,
       8,
       128
+    ),
+    signupPlayGrantCents: parseInteger(
+      process.env.AUTH_SIGNUP_PLAY_GRANT_CENTS,
+      "AUTH_SIGNUP_PLAY_GRANT_CENTS",
+      1_000,
+      0,
+      100_000_000
+    ),
+    faucetGrantCents: parseInteger(
+      process.env.AUTH_FAUCET_GRANT_CENTS,
+      "AUTH_FAUCET_GRANT_CENTS",
+      1_000,
+      1,
+      100_000_000
+    ),
+    faucetDailyLimitCents: parseInteger(
+      process.env.AUTH_FAUCET_DAILY_LIMIT_CENTS,
+      "AUTH_FAUCET_DAILY_LIMIT_CENTS",
+      1_000,
+      1,
+      100_000_000
+    ),
+    faucetRateLimitPerMinute: parseInteger(
+      process.env.AUTH_FAUCET_RATE_LIMIT_PER_MINUTE,
+      "AUTH_FAUCET_RATE_LIMIT_PER_MINUTE",
+      5,
+      1,
+      100_000
     ),
     loginMaxFailures: parseInteger(
       process.env.AUTH_LOGIN_MAX_FAILURES,
@@ -130,6 +179,32 @@ export function loadAuthConfig(): AuthConfig {
   };
 }
 
+export function loadReadLimitConfig(): ReadLimitConfig {
+  return {
+    readRateLimitPerMinute: parseInteger(
+      process.env.READ_RATE_LIMIT_PER_MINUTE,
+      "READ_RATE_LIMIT_PER_MINUTE",
+      120,
+      1,
+      1_000_000
+    ),
+    quoteRateLimitPerMinute: parseInteger(
+      process.env.QUOTE_RATE_LIMIT_PER_MINUTE,
+      "QUOTE_RATE_LIMIT_PER_MINUTE",
+      60,
+      1,
+      1_000_000
+    ),
+    adminReadRateLimitPerMinute: parseInteger(
+      process.env.ADMIN_READ_RATE_LIMIT_PER_MINUTE,
+      "ADMIN_READ_RATE_LIMIT_PER_MINUTE",
+      120,
+      1,
+      1_000_000
+    ),
+  };
+}
+
 export function loadConfig(): Config {
   const port = Number(process.env.PORT ?? "3000");
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -142,5 +217,6 @@ export function loadConfig(): Config {
     host: process.env.HOST ?? "127.0.0.1",
     port,
     auth: loadAuthConfig(),
+    limits: loadReadLimitConfig(),
   };
 }

@@ -20,15 +20,15 @@ import { buildServer } from "../src/server.js";
 import {
   SYSTEM_FAUCET_ACCOUNT_ID,
   SYSTEM_USER_ID,
-  appDatabaseUrl,
   bearerHeaders,
   createUser,
   insertRawLedgerTransaction,
   issueTestToken,
-  ownerDatabaseUrl,
   readBalance,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 
 let ownerPool: Pool;
@@ -36,12 +36,14 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 30 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 30 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 30 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 30 });
 }, 180_000);
 
 afterAll(async () => {
   await Promise.all([ownerPool?.end(), appPool?.end()]);
+  await cleanupTestDatabase();
 });
 
 async function grant(
@@ -920,7 +922,7 @@ describe("HTTP API", () => {
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: { ...authHeaders, "idempotency-key": key },
-        payload: { userId: user.userId, amountCents: "1234" },
+        payload: { userId: user.userId, amountCents: "1000" },
       });
       expect(first.statusCode).toBe(201);
       const firstBody = first.json() as LedgerResult;
@@ -931,7 +933,7 @@ describe("HTTP API", () => {
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: { ...authHeaders, "idempotency-key": key },
-        payload: { userId: user.userId, amountCents: "1234" },
+        payload: { userId: user.userId, amountCents: "1000" },
       });
       expect(replay.statusCode).toBe(200);
       expect((replay.json() as LedgerResult).transactionId).toBe(firstBody.transactionId);
@@ -951,7 +953,7 @@ describe("HTTP API", () => {
         headers: authHeaders,
       });
       expect(balance.statusCode).toBe(200);
-      expect((balance.json() as { balanceCents: string }).balanceCents).toBe("1234");
+      expect((balance.json() as { balanceCents: string }).balanceCents).toBe("1000");
     } finally {
       await server.close();
     }

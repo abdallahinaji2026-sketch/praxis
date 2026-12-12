@@ -4,7 +4,7 @@ import Fastify, {
   type FastifyInstance,
   type FastifyRequest,
 } from "fastify";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import {
   AccountNotFoundError,
   LedgerError,
@@ -15,15 +15,17 @@ import {
   reverseLedgerTransaction,
   type Currency,
   type LedgerTransactionType,
+  type PostLedgerInput,
 } from "./ledger.js";
 import {
   cancelOrder,
   closeMarket,
   getOrderBook,
   getPositions,
-  getTrades,
+  getTradesPage,
   placeOrder,
   type MarketSpecInput,
+  type MarketStatus,
   type MarketVisibility,
   type Outcome,
   type ProductType,
@@ -37,7 +39,7 @@ import {
   emergencyVoid,
   finalizeResolution,
   getMarketLifecycle,
-  getPublicLog,
+  getPublicLogPage,
   openDispute,
   openMarket,
   proposeResolution,
@@ -47,8 +49,9 @@ import {
 } from "./lifecycle.js";
 import { reconcile } from "./reconcile.js";
 import { createPool } from "./db.js";
-import { loadAuthConfig, loadConfig, type AuthConfig } from "./config.js";
+import { loadAuthConfig, loadConfig, loadReadLimitConfig, type AuthConfig, type ReadLimitConfig } from "./config.js";
 import {
+  assertDevSessionUserAllowed,
   authenticateRequest,
   getProfile,
   issueSession,
@@ -67,10 +70,36 @@ import {
   PermissionDeniedError,
   assertCanDeposit,
   evaluatePermissions,
-  listVisibleMarkets,
-  type MarketCatalogueItem,
   type PermissionDecision,
 } from "./permissions.js";
+import {
+  LIST_STATUSES,
+  MARKET_SORTS,
+  getMarketDetail,
+  listMarkets,
+  type MarketSort,
+} from "./readModel.js";
+import { getMarketHistory, type HistoryBucket } from "./history.js";
+import { quoteOrder } from "./quote.js";
+import { MarketNotFoundError } from "./marketErrors.js";
+import {
+  listCategories,
+  listTags,
+  normalizeSlug,
+  parseAssignmentInput,
+  parseListCsv,
+} from "./catalogue.js";
+import {
+  ADMIN_ROLE_MATRIX,
+  getAdminDisputes,
+  getAdminMarkets,
+  getMarketAudit,
+  getResolutionQueue,
+  getSanctions,
+  getUserRestrictions,
+  requireAdminRole,
+  type AdminMarketSort,
+} from "./adminReads.js";
 
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
@@ -87,6 +116,15 @@ const transactionTypes = new Set<LedgerTransactionType>([
 ]);
 
 const marketScopes = new Set(["all", "global", "local"]);
+const statusSet = new Set<string>(LIST_STATUSES);
+const sortSet = new Set<string>(MARKET_SORTS);
+const adminSortSet = new Set<string>(["recent", "closing_soon", "symbol"]);
+const historyBucketSet = new Set<string>(["1m", "5m", "15m", "1h", "6h", "1d"]);
+const productTypeSet = new Set<string>([
+  "event_contract",
+  "sports_contract",
+  "financial_contract",
+]);
 
 export interface ServerOptions {
   pool: Pool;
@@ -96,6 +134,8 @@ export interface ServerOptions {
    * uses the environment-backed defaults from `loadAuthConfig`.
    */
   auth?: Partial<AuthConfig>;
+  /** Tests may tighten the M5 read limiters. Defaults come from the env. */
+  limits?: Partial<ReadLimitConfig>;
 }
 
 function bodyObject(body: unknown): Record<string, unknown> {
@@ -125,6 +165,137 @@ function idempotencyKeyFrom(headers: Record<string, unknown>): string {
     throw new ValidationError("The Idempotency-Key header is required");
   }
   return value;
+}
+
+function queryString(value: unknown, field: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new ValidationError(`${field} must be a single query value`);
+  }
+  return value;
+}
+
+function csvFrom(value: unknown, field: string): string[] {
+  const raw = queryString(value, field);
+  if (raw === undefined || raw.trim() === "") {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function statusesFrom(value: unknown): MarketStatus[] | undefined {
+  const entries = csvFrom(value, "status");
+  if (entries.length === 0) {
+    return undefined;
+  }
+  const statuses = new Set<MarketStatus>();
+  for (const entry of entries) {
+    if (entry === "draft") {
+      throw new ValidationError("draft markets are never visible");
+    }
+    if (!statusSet.has(entry)) {
+      throw new ValidationError(
+        "status must contain only open, closed, proposed, resolved, or voided"
+      );
+    }
+    statuses.add(entry as MarketStatus);
+  }
+  return [...statuses].sort() as MarketStatus[];
+}
+
+function adminStatusesFrom(value: unknown): MarketStatus[] | undefined {
+  const entries = csvFrom(value, "status");
+  if (entries.length === 0) {
+    return undefined;
+  }
+  const statuses = new Set<MarketStatus>();
+  for (const entry of entries) {
+    if (entry !== "draft" && !statusSet.has(entry)) {
+      throw new ValidationError(
+        "status must contain only draft, open, closed, proposed, resolved, or voided"
+      );
+    }
+    statuses.add(entry as MarketStatus);
+  }
+  return [...statuses].sort() as MarketStatus[];
+}
+
+function sortFrom(value: unknown): MarketSort | undefined {
+  const sort = queryString(value, "sort");
+  if (sort === undefined) {
+    return undefined;
+  }
+  if (!sortSet.has(sort)) {
+    throw new ValidationError(
+      "sort must be recent, closing_soon, volume_24h, or symbol"
+    );
+  }
+  return sort as MarketSort;
+}
+
+function adminSortFrom(value: unknown): AdminMarketSort {
+  const sort = queryString(value, "sort") ?? "recent";
+  if (!adminSortSet.has(sort)) {
+    throw new ValidationError("sort must be recent, closing_soon, or symbol");
+  }
+  return sort as AdminMarketSort;
+}
+
+function productTypeFilterFrom(value: unknown): ProductType | undefined {
+  const productType = queryString(value, "productType");
+  if (productType === undefined) {
+    return undefined;
+  }
+  if (!productTypeSet.has(productType)) {
+    throw new ValidationError(
+      "productType must be event_contract, sports_contract, or financial_contract"
+    );
+  }
+  return productType as ProductType;
+}
+
+function visibilityFromQuery(
+  value: unknown
+): "global" | "local" | undefined {
+  const visibility = queryString(value, "visibility");
+  if (visibility === undefined) {
+    return undefined;
+  }
+  if (visibility !== "global" && visibility !== "local") {
+    throw new ValidationError("visibility must be global or local");
+  }
+  return visibility;
+}
+
+function tagModeFrom(value: unknown): "any" | "all" | undefined {
+  const tagMode = queryString(value, "tagMode");
+  if (tagMode === undefined) {
+    return undefined;
+  }
+  if (tagMode !== "any" && tagMode !== "all") {
+    throw new ValidationError("tagMode must be any or all");
+  }
+  return tagMode;
+}
+
+function historyBucketFrom(value: unknown): HistoryBucket | undefined {
+  const bucket = queryString(value, "bucket");
+  if (bucket === undefined) {
+    return undefined;
+  }
+  if (!historyBucketSet.has(bucket)) {
+    throw new ValidationError("bucket must be one of 1m, 5m, 15m, 1h, 6h, or 1d");
+  }
+  return bucket as HistoryBucket;
+}
+
+function cursorFrom(value: unknown): string | undefined {
+  return queryString(value, "cursor");
 }
 
 function transactionTypeFrom(value: unknown): LedgerTransactionType {
@@ -283,6 +454,45 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     auth.signupRateLimitPerHour,
     3_600_000
   );
+  const faucetActorLimiter = new FixedWindowRateLimiter(
+    auth.faucetRateLimitPerMinute,
+    60_000
+  );
+  const faucetIpLimiter = new FixedWindowRateLimiter(
+    auth.faucetRateLimitPerMinute,
+    60_000
+  );
+  const limits: ReadLimitConfig = {
+    ...loadReadLimitConfig(),
+    ...options.limits,
+  };
+  const readIpLimiter = new FixedWindowRateLimiter(
+    limits.readRateLimitPerMinute,
+    60_000
+  );
+  const quoteActorLimiter = new FixedWindowRateLimiter(
+    limits.quoteRateLimitPerMinute,
+    60_000
+  );
+  const adminActorLimiter = new FixedWindowRateLimiter(
+    limits.adminReadRateLimitPerMinute,
+    60_000
+  );
+
+  function consumeRead(request: FastifyRequest): void {
+    if (!readIpLimiter.consume(request.ip)) {
+      throw new RateLimitError();
+    }
+  }
+
+  function consumeActor(
+    limiter: FixedWindowRateLimiter,
+    actor: AuthSession
+  ): void {
+    if (!limiter.consume(actor.userId)) {
+      throw new RateLimitError();
+    }
+  }
 
   async function requireActor(
     request: FastifyRequest
@@ -338,6 +548,24 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return decision;
   }
 
+  async function requirePublicMarketView(
+    request: FastifyRequest,
+    marketId: string
+  ): Promise<void> {
+    if (!isUuid(marketId)) {
+      throw new ValidationError("marketId must be a UUID");
+    }
+    const market = await pool.query<{ visibility: MarketVisibility }>(
+      "SELECT visibility FROM markets WHERE id = $1",
+      [marketId]
+    );
+    if (market.rows[0]?.visibility !== "local") {
+      return;
+    }
+    const actor = await requireActor(request);
+    await requireMarketView(actor, request, marketId);
+  }
+
   app.get("/health", async () => ({ status: "ok", currency: "PLAY" }));
 
   // -------------------------------------------------------------------------
@@ -374,6 +602,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             : requiredString(body.dateOfBirth, "dateOfBirth"),
       ttlSeconds: auth.sessionTtlSeconds,
       passwordMinLength: auth.passwordMinLength,
+      playGrantCents: auth.signupPlayGrantCents,
       userAgent: request.headers["user-agent"] ?? null,
       ip: request.ip,
     });
@@ -387,6 +616,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       issuedAt: result.session.issuedAt.toISOString(),
       expiresAt: result.session.expiresAt.toISOString(),
       profile: result.profile,
+      playGrant: {
+        amountCents: result.playGrant.amountCents,
+        currency: "PLAY",
+        transactionId: result.playGrant.transactionId,
+        replayed: result.playGrant.replayed,
+      },
     });
   });
 
@@ -460,6 +695,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     }
     const body = bodyObject(request.body);
     const userId = requiredString(body.userId, "userId");
+    // A credential bypass must never mint the system actor or an admin session.
+    await assertDevSessionUserAllowed(pool, userId);
     const issued = await issueSession(pool, {
       userId,
       ttlSeconds: auth.sessionTtlSeconds,
@@ -660,21 +897,188 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   // -------------------------------------------------------------------------
+  // Admin read APIs (M5)
+  // -------------------------------------------------------------------------
+
+  app.get("/v1/admin/markets", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(pool, actor.userId, ADMIN_ROLE_MATRIX.markets);
+    const query = request.query as Record<string, unknown>;
+    return getAdminMarkets(pool, {
+      statuses: adminStatusesFrom(query.status),
+      sort: adminSortFrom(query.sort),
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/markets/:marketId/audit", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(pool, actor.userId, ADMIN_ROLE_MATRIX.audit);
+    const { marketId } = request.params as { marketId: string };
+    const query = request.query as Record<string, unknown>;
+    return getMarketAudit(pool, marketId, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/resolution-queue", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(
+      pool,
+      actor.userId,
+      ADMIN_ROLE_MATRIX.resolutionQueue
+    );
+    const query = request.query as Record<string, unknown>;
+    return getResolutionQueue(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/disputes", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(pool, actor.userId, ADMIN_ROLE_MATRIX.disputes);
+    const query = request.query as Record<string, unknown>;
+    return getAdminDisputes(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/users/:userId/restrictions", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(pool, actor.userId, ADMIN_ROLE_MATRIX.restrictions);
+    const { userId } = request.params as { userId: string };
+    const query = request.query as Record<string, unknown>;
+    return getUserRestrictions(pool, userId, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/sanctions", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(pool, actor.userId, ADMIN_ROLE_MATRIX.sanctions);
+    const query = request.query as Record<string, unknown>;
+    return getSanctions(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  // -------------------------------------------------------------------------
   // Market discovery and eligibility
   // -------------------------------------------------------------------------
 
   app.get("/v1/markets", async (request) => {
+    consumeRead(request);
     const actor = await requireActor(request);
-    const query = request.query as { scope?: string };
-    if (query.scope !== undefined && !marketScopes.has(query.scope)) {
+    const query = request.query as Record<string, unknown>;
+    const scope = queryString(query.scope, "scope");
+    if (scope !== undefined && !marketScopes.has(scope)) {
       throw new ValidationError("scope must be all, global, or local");
     }
+    const explicitVisibility = visibilityFromQuery(query.visibility);
+    const scopeVisibility =
+      scope === "global" || scope === "local" ? scope : undefined;
     const location = locationFor(request);
-    return listVisibleMarkets(pool, {
+    return listMarkets(pool, {
       userId: actor.userId,
       locationCountry: location.country,
       locationRegion: location.region,
-      scope: (query.scope ?? "all") as "all" | "global" | "local",
+      statuses: statusesFrom(query.status),
+      category:
+        query.category === undefined
+          ? null
+          : normalizeSlug(query.category, "category"),
+      tags: parseListCsv(query.tags, "tags"),
+      tagMode: tagModeFrom(query.tagMode),
+      productType: productTypeFilterFrom(query.productType),
+      visibility: explicitVisibility ?? scopeVisibility ?? null,
+      sort: sortFrom(query.sort),
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/categories", async (request) => {
+    consumeRead(request);
+    await requireActor(request);
+    return { categories: await listCategories(pool) };
+  });
+
+  app.get("/v1/tags", async (request) => {
+    consumeRead(request);
+    await requireActor(request);
+    return { tags: await listTags(pool) };
+  });
+
+  app.get("/v1/markets/:marketId/history", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    await requireMarketView(actor, request, marketId);
+    const query = request.query as Record<string, unknown>;
+    const outcome = queryString(query.outcome, "outcome");
+    if (outcome !== undefined && outcome !== "YES" && outcome !== "NO") {
+      throw new ValidationError("outcome must be YES or NO");
+    }
+    return getMarketHistory(pool, marketId, {
+      outcome: outcome as Outcome | undefined,
+      bucket: historyBucketFrom(query.bucket),
+      from: queryString(query.from, "from") ?? null,
+      to: queryString(query.to, "to") ?? null,
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/markets/:marketId", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const { marketId } = request.params as { marketId: string };
+    await requireMarketView(actor, request, marketId);
+    return getMarketDetail(pool, marketId);
+  });
+
+  app.post("/v1/markets/:marketId/quote", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(quoteActorLimiter, actor);
+    const { marketId } = request.params as { marketId: string };
+    await requireMarketView(actor, request, marketId);
+    const body = bodyObject(request.body);
+    const side = requiredString(body.side, "side");
+    if (side !== "buy" && side !== "sell") {
+      throw new ValidationError("side must be buy or sell");
+    }
+    const outcome = requiredString(body.outcome, "outcome");
+    if (outcome !== "YES" && outcome !== "NO") {
+      throw new ValidationError("outcome must be YES or NO");
+    }
+    if (
+      typeof body.priceCents !== "number" ||
+      !Number.isInteger(body.priceCents)
+    ) {
+      throw new ValidationError("priceCents must be an integer");
+    }
+    return quoteOrder(pool, {
+      marketId,
+      actorId: actor.userId,
+      side: side as Side,
+      outcome: outcome as Outcome,
+      priceCents: body.priceCents,
+      quantity:
+        typeof body.quantity === "number"
+          ? String(body.quantity)
+          : requiredString(body.quantity, "quantity"),
     });
   });
 
@@ -682,12 +1086,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const location = locationFor(request);
-    return evaluatePermissions(pool, {
+    const decision = await evaluatePermissions(pool, {
       userId: actor.userId,
       marketId,
       locationCountry: location.country,
       locationRegion: location.region,
     });
+    if (!decision.can_view_market) {
+      throw new MarketNotFoundError(marketId);
+    }
+    return decision;
   });
 
   app.get("/v1/markets/:marketId/lifecycle", async (request) => {
@@ -698,6 +1106,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.get("/v1/markets/:marketId/book", async (request) => {
+    consumeRead(request);
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     await requireMarketView(actor, request, marketId);
@@ -731,26 +1140,35 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.get("/v1/markets/:marketId/trades", async (request) => {
+    consumeRead(request);
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     await requireMarketView(actor, request, marketId);
-    return {
-      trades: await getTrades(pool, marketId),
-    };
+    const query = request.query as Record<string, unknown>;
+    return getTradesPage(pool, marketId, {
+      limit:
+        queryString(query.limit, "limit") === undefined
+          ? undefined
+          : Number(queryString(query.limit, "limit")),
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
   });
 
   app.get("/v1/markets/:marketId/log", async (request) => {
+    consumeRead(request);
     const { marketId } = request.params as { marketId: string };
-    const { afterSequence } = request.query as { afterSequence?: string };
-    return {
-      entries: await getPublicLog(pool, marketId, {
-        afterSequence: afterSequence === undefined ? 0 : Number(afterSequence),
-      }),
-    };
+    await requirePublicMarketView(request, marketId);
+    const query = request.query as Record<string, unknown>;
+    return getPublicLogPage(pool, marketId, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      afterSequence: queryString(query.afterSequence, "afterSequence") ?? undefined,
+    });
   });
 
   app.get("/v1/markets/:marketId/log/verify", async (request) => {
+    consumeRead(request);
     const { marketId } = request.params as { marketId: string };
+    await requirePublicMarketView(request, marketId);
     return verifyPublicLog(pool, marketId);
   });
 
@@ -764,22 +1182,30 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
     let userId: string;
     if (actor.userId === SYSTEM_USER_ID) {
+      await requireAdminRole(pool, actor.userId, ["system"]);
       userId = requiredString(body.userId, "userId");
+      if (!isUuid(userId)) {
+        throw new ValidationError("userId must be a UUID");
+      }
     } else {
       if (body.userId !== undefined && body.userId !== actor.userId) {
         throw new PermissionDeniedError(
           "A user may only request a faucet grant for their own account"
         );
       }
-      await assertCanDeposit(pool, actor.userId);
       userId = actor.userId;
+      if (
+        !faucetActorLimiter.consume(actor.userId) ||
+        !faucetIpLimiter.consume(request.ip)
+      ) {
+        throw new RateLimitError();
+      }
     }
 
     const amountCents = parseCents(body.amountCents, "amountCents");
     if (amountCents <= 0n) {
       throw new ValidationError("amountCents must be positive");
     }
-
     const accountResult = await pool.query<{ id: string }>(
       `SELECT id
          FROM accounts
@@ -793,7 +1219,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       throw new AccountNotFoundError(`available cash account for user ${userId}`);
     }
 
-    const result = await postLedgerTransaction(pool, {
+    const grantInput: PostLedgerInput = {
       actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       operation: "faucet.grant",
@@ -804,7 +1230,75 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         { accountId: SYSTEM_FAUCET_ACCOUNT_ID, amountCents: -amountCents },
         { accountId: account.id, amountCents },
       ],
-    });
+    };
+    const grantGuard =
+      actor.userId === SYSTEM_USER_ID
+        ? undefined
+        : async (client: PoolClient) => {
+          if (amountCents !== BigInt(auth.faucetGrantCents)) {
+            throw new ValidationError(
+              `Self-service faucet grants must be exactly ${auth.faucetGrantCents} cents`
+            );
+          }
+          await client.query(
+            `SELECT user_id
+               FROM user_profiles
+              WHERE user_id = $1
+              FOR UPDATE`,
+            [userId]
+          );
+          await assertCanDeposit(client, userId);
+
+          const dailyUsage = await client.query<{
+            granted_cents: string;
+            retry_after_seconds: number;
+          }>(
+            `WITH bounds AS (
+               SELECT db_now,
+                      date_trunc('day', db_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                        AS day_start
+                 FROM (SELECT transaction_timestamp() AS db_now) clock
+             )
+             SELECT COALESCE((
+                      SELECT SUM(entry.amount_cents)
+                        FROM ledger_transactions ledger_tx
+                        JOIN ledger_entries entry
+                          ON entry.transaction_id = ledger_tx.id
+                        JOIN accounts acct
+                          ON acct.id = entry.account_id
+                       WHERE ledger_tx.actor_id = $1
+                         AND ledger_tx.tx_type = 'faucet_grant'
+                         AND ledger_tx.created_at >= bounds.day_start
+                         AND ledger_tx.created_at < bounds.day_start + interval '1 day'
+                         AND acct.user_id = $1
+                         AND acct.account_type = 'user_cash_available'
+                         AND entry.amount_cents > 0
+                    ), 0)::text AS granted_cents,
+                    GREATEST(
+                      1,
+                      CEIL(EXTRACT(EPOCH FROM (
+                        bounds.day_start + interval '1 day' - bounds.db_now
+                      )))
+                    )::integer AS retry_after_seconds
+               FROM bounds`,
+            [userId]
+          );
+          const usage = dailyUsage.rows[0];
+          if (!usage) {
+            throw new LedgerError(
+              "Unable to check the daily faucet limit",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+          if (
+            BigInt(usage.granted_cents) + amountCents >
+            BigInt(auth.faucetDailyLimitCents)
+          ) {
+            throw new RateLimitError(usage.retry_after_seconds);
+          }
+        };
+    const result = await postLedgerTransaction(pool, grantInput, grantGuard);
 
     return reply.status(result.replayed ? 200 : 201).send(result);
   });
@@ -909,6 +1403,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
     const spec =
       body.spec === undefined ? undefined : specFromBody(body.spec);
+    const assignment = parseAssignmentInput(body);
     const visibility =
       body.visibility === undefined ? "global" : visibilityFrom(body.visibility);
     const countryCode =
@@ -923,6 +1418,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       visibility,
       countryCode,
       spec,
+      categories: assignment.categories,
+      tags: assignment.tags,
     });
 
     return reply.status(201).send(market);
@@ -936,6 +1433,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       body.takerFeeBps === undefined ? undefined : Number(body.takerFeeBps);
     const spec =
       body.spec === undefined ? undefined : specFromBody(body.spec);
+    const assignment = parseAssignmentInput(body);
     const visibility =
       body.visibility === undefined ? "global" : visibilityFrom(body.visibility);
     const countryCode =
@@ -950,6 +1448,8 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       visibility,
       countryCode,
       spec,
+      categories: assignment.categories,
+      tags: assignment.tags,
     });
 
     return reply.status(201).send(market);
@@ -959,10 +1459,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const actor = await requireActor(request);
     const { marketId } = request.params as { marketId: string };
     const body = bodyObject(request.body);
+    const assignment = parseAssignmentInput(body);
     const spec = await updateMarketSpec(pool, {
       actorId: actor.userId,
       marketId,
-      spec: specFromBody(body.spec),
+      spec: body.spec === undefined ? undefined : specFromBody(body.spec),
+      categories: assignment.categories,
+      tags: assignment.tags,
     });
     return { status: "draft", spec };
   });
@@ -1105,6 +1608,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof RateLimitError) {
+      reply.header("retry-after", String(error.retryAfterSeconds));
+      return reply.status(429).send({
+        error: error.code,
+        message: error.message,
+      });
+    }
     if (error instanceof LedgerError) {
       return reply.status(error.httpStatus).send({
         error: error.code,

@@ -235,6 +235,7 @@ interface ExecuteRequest {
   entries?: readonly NormalizedEntry[];
   reversesTransactionId?: string | null;
   deriveReversal?: boolean;
+  beforePost?: (client: PoolClient) => Promise<void>;
 }
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -439,10 +440,12 @@ function translateDatabaseError(error: unknown, txType: LedgerTransactionType): 
  * (via trigger), and idempotency completion. Any business-rule failure rolls
  * back all of it, including the idempotency row, so the client can correct the
  * request and retry with the same key.
+ * The optional guard runs in this transaction only for a new idempotency key.
  */
 export async function postLedgerTransaction(
   pool: Pool,
-  input: PostLedgerInput
+  input: PostLedgerInput,
+  beforePost?: (client: PoolClient) => Promise<void>
 ): Promise<LedgerResult> {
   const common = validateCommon(input);
   const currency = assertCurrency(input.currency);
@@ -477,6 +480,7 @@ export async function postLedgerTransaction(
     currency,
     entries,
     reversesTransactionId,
+    beforePost,
   });
 }
 
@@ -768,6 +772,7 @@ async function executePost(pool: Pool, request: ExecuteRequest): Promise<LedgerR
       return { ...body, replayed: true };
     }
 
+    await request.beforePost?.(client);
     const result = await executeLedgerWithin(client, request);
     txType = result.txType;
 

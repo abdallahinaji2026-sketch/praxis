@@ -66,6 +66,25 @@ export interface RefPlaceResult {
   selfTradeCancellations: number[];
 }
 
+export interface RefQuoteFill {
+  kind: "transfer" | "mint";
+  price: number;
+  quantity: number;
+  fee: number;
+}
+
+export interface RefQuote {
+  fills: RefQuoteFill[];
+  selfTradeCancellations: Array<{ orderId: number; quantity: number }>;
+  filledQuantity: number;
+  unfilledQuantity: number;
+  takerPrincipalCents: number;
+  takerFeeCents: number;
+  netCashCents: number;
+  requiredAvailableCents: number;
+  requiredFreeShares: number;
+}
+
 function feeBufferFor(feeBps: number): number {
   return Math.ceil(feeBps / 400);
 }
@@ -378,6 +397,112 @@ export class ReferenceMarket {
 
       if (taker.remaining === 0) return;
     }
+  }
+
+  /**
+   * Non-mutating quote. It performs the same maker selection and fee
+   * arithmetic as `place`, but never touches users, orders, trades, events,
+   * collateral, or fees. It is written independently of the production code.
+   */
+  quote(
+    userId: string,
+    side: RefSide,
+    outcome: RefOutcome,
+    price: number,
+    quantity: number,
+    feeBps = this.marketFeeBps
+  ): RefQuote {
+    if (this.status !== "open") throw new Error("market is not open");
+    if (!Number.isInteger(price) || price < 1 || price > 99) {
+      throw new Error("price out of range");
+    }
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw new Error("quantity out of range");
+    }
+    this.user(userId);
+
+    const working = this.openOrders().map(copyOrder);
+    const buffer = feeBufferFor(feeBps);
+    const fills: RefQuoteFill[] = [];
+    const selfTradeCancellations: Array<{ orderId: number; quantity: number }> = [];
+    let remaining = quantity;
+    let principal = 0;
+    let fees = 0;
+
+    while (remaining > 0) {
+      let maker: RefOrder | null = null;
+      let kind: "transfer" | "mint" = "transfer";
+      let effective = 0;
+
+      for (const candidate of working) {
+        if (
+          candidate.status !== "open" &&
+          candidate.status !== "partially_filled"
+        ) {
+          continue;
+        }
+        if (candidate.remaining <= 0) continue;
+
+        let candidateKind: "transfer" | "mint";
+        let candidateEffective: number;
+        if (candidate.outcome === outcome) {
+          if (side === "buy") {
+            if (candidate.side !== "sell" || candidate.price > price) continue;
+          } else if (candidate.side !== "buy" || candidate.price < price) {
+            continue;
+          }
+          candidateKind = "transfer";
+          candidateEffective = candidate.price;
+        } else {
+          if (side !== "buy" || candidate.side !== "buy") continue;
+          candidateEffective = 100 - candidate.price;
+          if (candidateEffective > price) continue;
+          candidateKind = "mint";
+        }
+
+        if (
+          maker === null ||
+          candidateEffective < effective ||
+          (candidateEffective === effective &&
+            candidate.sequence < maker.sequence)
+        ) {
+          maker = candidate;
+          kind = candidateKind;
+          effective = candidateEffective;
+        }
+      }
+
+      if (maker === null) break;
+
+      if (maker.userId === userId) {
+        selfTradeCancellations.push({
+          orderId: maker.id,
+          quantity: maker.remaining,
+        });
+        maker.remaining = 0;
+        continue;
+      }
+
+      const filled = Math.min(remaining, maker.remaining);
+      const fee = referenceFee(filled, effective, feeBps);
+      fills.push({ kind, price: effective, quantity: filled, fee });
+      principal += (side === "buy" ? -1 : 1) * effective * filled;
+      fees += fee;
+      remaining -= filled;
+      maker.remaining -= filled;
+    }
+
+    return {
+      fills,
+      selfTradeCancellations,
+      filledQuantity: quantity - remaining,
+      unfilledQuantity: remaining,
+      takerPrincipalCents: principal,
+      takerFeeCents: fees,
+      netCashCents: principal - fees,
+      requiredAvailableCents: side === "buy" ? quantity * (price + buffer) : 0,
+      requiredFreeShares: side === "sell" ? quantity : 0,
+    };
   }
 
   cancel(orderId: number): void {

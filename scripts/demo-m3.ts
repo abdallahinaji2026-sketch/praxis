@@ -143,7 +143,7 @@ async function main(): Promise<void> {
   console.log("=== 1. Reset and migrate ===\n");
   await resetDatabase(ownerDatabaseUrl);
   await runMigrations(ownerDatabaseUrl);
-  pass("database reset and all 15 migrations applied");
+  pass("database reset and all 16 migrations applied");
 
   const ownerPool = createPool(ownerDatabaseUrl, "praxis-demo3-owner");
   const appPool = createPool(appDatabaseUrl, "praxis-demo3-app");

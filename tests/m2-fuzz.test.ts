@@ -3,12 +3,13 @@ import { Pool } from "pg";
 import fc from "fast-check";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { cancelOrder, createMarket, placeOrder } from "../src/market.js";
+import { quoteOrder } from "../src/quote.js";
 import { closeProposeFinalize } from "./m3-helpers.js";
 import {
-  appDatabaseUrl,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 import { createFundedUsers, snapshotMarket, type DbMarketSnapshot } from "./m2-helpers.js";
 import { ReferenceMarket } from "./reference-model.js";
@@ -18,13 +19,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 20 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 20 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 20 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 20 });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 type Action =
@@ -36,7 +39,15 @@ type Action =
       price: number;
       quantity: number;
     }
-  | { type: "cancel"; orderIndex: number };
+  | { type: "cancel"; orderIndex: number }
+  | {
+      type: "quote";
+      userIndex: number;
+      side: "buy" | "sell";
+      outcome: "YES" | "NO";
+      price: number;
+      quantity: number;
+    };
 
 const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
   fc.record({
@@ -50,6 +61,14 @@ const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
   fc.record({
     type: fc.constant("cancel" as const),
     orderIndex: fc.integer({ min: 0, max: 40 }),
+  }),
+  fc.record({
+    type: fc.constant("quote" as const),
+    userIndex: fc.integer({ min: 0, max: 4 }),
+    side: fc.constantFrom("buy" as const, "sell" as const),
+    outcome: fc.constantFrom("YES" as const, "NO" as const),
+    price: fc.integer({ min: 1, max: 99 }),
+    quantity: fc.integer({ min: 1, max: 6 }),
   })
 );
 
@@ -227,6 +246,10 @@ describe("M2 fuzz against an independent reference model", () => {
   it(
     "agrees on orders, fills, fees, reservations, self-trades, and settlement",
     async () => {
+      console.log(
+        `[fuzz] numRuns=${fuzzRuns} seed=${fuzzSeed === undefined ? "random" : fuzzSeed} ` +
+          "(a failing run prints [fuzz] failing seed; set FUZZ_SEED to replay it)"
+      );
       try {
         await fc.assert(
           fc.asyncProperty(
@@ -312,7 +335,7 @@ describe("M2 fuzz against an independent reference model", () => {
                     );
                   }
                 }
-              } else {
+              } else if (action.type === "cancel") {
                 if (model.orders.length === 0) continue;
                 const target =
                   model.orders[action.orderIndex % model.orders.length]!;
@@ -348,6 +371,79 @@ describe("M2 fuzz against an independent reference model", () => {
                       `model=${modelError ? String(modelError) : "ok"} ` +
                       `db=${dbError ? String(dbError) : "ok"}`
                   );
+                }
+              } else {
+                const user = users[action.userIndex]!;
+                const before = await snapshotMarket(
+                  appPool,
+                  marketId,
+                  users.map((candidate) => candidate.userId)
+                );
+                const modelBefore = JSON.stringify(model.snapshot());
+                const expected = model.quote(
+                  user.userId,
+                  action.side,
+                  action.outcome,
+                  action.price,
+                  action.quantity
+                );
+                const quoted = await quoteOrder(appPool, {
+                  marketId,
+                  actorId: user.userId,
+                  side: action.side,
+                  outcome: action.outcome,
+                  priceCents: action.price,
+                  quantity: String(action.quantity),
+                });
+
+                expect(JSON.stringify(model.snapshot())).toBe(modelBefore);
+                expect(
+                  await snapshotMarket(
+                    appPool,
+                    marketId,
+                    users.map((candidate) => candidate.userId)
+                  )
+                ).toEqual(before);
+
+                expect(
+                  quoted.fills.map((fill) => ({
+                    kind: fill.kind,
+                    price: fill.priceCents,
+                    quantity: fill.quantity,
+                    fee: fill.takerFeeCents,
+                  }))
+                ).toEqual(
+                  expected.fills.map((fill) => ({
+                    kind: fill.kind,
+                    price: fill.price,
+                    quantity: String(fill.quantity),
+                    fee: String(fill.fee),
+                  }))
+                );
+                expect(quoted.totals).toEqual({
+                  filledQuantity: String(expected.filledQuantity),
+                  unfilledQuantity: String(expected.unfilledQuantity),
+                  takerPrincipalCents: String(expected.takerPrincipalCents),
+                  takerFeeCents: String(expected.takerFeeCents),
+                  netCashCents: String(expected.netCashCents),
+                  requiredAvailableCents: String(expected.requiredAvailableCents),
+                  requiredFreeShares: String(expected.requiredFreeShares),
+                });
+                expect(
+                  quoted.selfTradeCancellations.map((cancellation) => ({
+                    orderId: cancellation.orderId,
+                    quantity: cancellation.quantity,
+                  }))
+                ).toEqual(
+                  expected.selfTradeCancellations.map((cancellation) => ({
+                    orderId: dbOrderIdByModelId.get(cancellation.orderId),
+                    quantity: String(cancellation.quantity),
+                  }))
+                );
+
+                const serialized = JSON.stringify(quoted);
+                for (const candidate of users) {
+                  expect(serialized).not.toContain(candidate.userId);
                 }
               }
 

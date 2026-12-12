@@ -1,20 +1,207 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
+import { Pool as PGPool } from "pg";
 import { LOCAL_APP_DATABASE_URL, LOCAL_OWNER_DATABASE_URL } from "../src/config.js";
 import { resetDatabase } from "../src/dev.js";
 import { issueSession } from "../src/auth.js";
 import type { LedgerTransactionType } from "../src/ledger.js";
 import { runMigrations } from "../src/migrate.js";
 
-export const ownerDatabaseUrl = process.env.DATABASE_URL ?? LOCAL_OWNER_DATABASE_URL;
-export const appDatabaseUrl = process.env.APP_DATABASE_URL ?? LOCAL_APP_DATABASE_URL;
-
 export const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 export const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
 
-export async function resetAndMigrate(): Promise<void> {
-  await resetDatabase(ownerDatabaseUrl);
-  await runMigrations(ownerDatabaseUrl);
+/**
+ * Test database naming convention. The helper REFUSES to drop or reset any
+ * database whose name does not start with `praxis_test_`, so the dev database
+ * `praxis` can never be wiped by tests. Two concurrent test runs cannot
+ * collide because each gets its own random database name.
+ */
+const TEST_DB_PREFIX = "praxis_test_";
+
+// Mutable state - resetAndMigrate sets these to the test-specific URLs
+let testOwnerDbUrl: string = process.env.DATABASE_URL ?? LOCAL_OWNER_DATABASE_URL;
+let testAppDbUrl: string = process.env.APP_DATABASE_URL ?? LOCAL_APP_DATABASE_URL;
+
+/**
+ * Generate a unique database name for this test run.
+ */
+export function generateTestDatabaseName(): string {
+  return `${TEST_DB_PREFIX}${randomUUID().replace(/-/g, "").slice(0, 16)}`;
+}
+
+/**
+ * Parse a connection string to extract connection parameters without the database name.
+ */
+interface ConnectionParams {
+  host: string;
+  port: number;
+  user: string;
+  password: string;
+}
+
+function parseConnectionString(connectionString: string): ConnectionParams {
+  const url = new URL(connectionString);
+  return {
+    host: url.hostname,
+    port: parseInt(url.port, 10) || 5432,
+    user: url.username,
+    password: decodeURIComponent(url.password || ""),
+  };
+}
+
+/**
+ * Build a connection string for a specific database.
+ */
+export function buildDatabaseUrl(baseConnectionString: string, dbName: string): string {
+  const url = new URL(baseConnectionString);
+  url.pathname = `/${dbName}`;
+  return url.toString();
+}
+
+/**
+ * Create a new test database with the given name. Must be called from the owner
+ * role (postgres user with appropriate privileges).
+ */
+export async function createTestDatabase(dbName: string): Promise<void> {
+  const params = parseConnectionString(
+    process.env.DATABASE_URL ?? LOCAL_OWNER_DATABASE_URL
+  );
+  const pool = new PGPool({
+    host: params.host,
+    port: params.port,
+    user: params.user,
+    password: params.password,
+    database: "postgres", // Connect to default db to create new db
+    application_name: "praxis-test-setup",
+  });
+
+  try {
+    // Terminate any existing connections to the test database
+    await pool.query(
+      `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1`,
+      [dbName]
+    );
+    // Drop if exists (from a previous failed run), then create
+    await pool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+    await pool.query(`CREATE DATABASE "${dbName}"`);
+  } finally {
+    await pool.end();
+  }
+}
+
+/**
+ * Drop a test database. Only operates on databases matching the test prefix.
+ * This safety check ensures the dev database `praxis` can never be dropped by tests.
+ */
+export async function dropTestDatabase(dbName: string): Promise<void> {
+  // SAFETY CHECK: Refuse to drop any database not prefixed with test prefix
+  if (!dbName.startsWith(TEST_DB_PREFIX)) {
+    throw new Error(
+      `Refusing to drop database "${dbName}": it doesn't start with "${TEST_DB_PREFIX}" prefix`
+    );
+  }
+
+  const params = parseConnectionString(
+    process.env.DATABASE_URL ?? LOCAL_OWNER_DATABASE_URL
+  );
+  const pool = new PGPool({
+    host: params.host,
+    port: params.port,
+    user: params.user,
+    password: params.password,
+    database: "postgres",
+    application_name: "praxis-test-teardown",
+  });
+
+  try {
+    await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1`, [
+      dbName,
+    ]);
+    await pool.query(`DROP DATABASE IF EXISTS "${dbName}"`);
+  } finally {
+    await pool.end();
+  }
+}
+
+/**
+ * Get the current owner database URL.
+ */
+export function getOwnerDatabaseUrl(): string {
+  return testOwnerDbUrl;
+}
+
+/**
+ * Get the current app database URL.
+ */
+export function getAppDatabaseUrl(): string {
+  return testAppDbUrl;
+}
+
+/**
+ * Setup a fresh test database namespace. Creates a new database, runs migrations,
+ * and sets up all test-related connection strings. This isolates each test file
+ * from others by giving it its own database.
+ */
+export async function resetAndMigrate(): Promise<{
+  ownerDatabaseUrl: string;
+  appDatabaseUrl: string;
+}> {
+  // Generate unique database name
+  const dbName = generateTestDatabaseName();
+
+  // Create the database
+  await createTestDatabase(dbName);
+
+  // Build connection strings for owner and app roles
+  testOwnerDbUrl = buildDatabaseUrl(
+    process.env.DATABASE_URL ?? LOCAL_OWNER_DATABASE_URL,
+    dbName
+  );
+  // Both roles connect to the same physical database. Keep the app role's own
+  // credentials: privilege tests must not accidentally run as the owner.
+  testAppDbUrl = buildDatabaseUrl(
+    process.env.APP_DATABASE_URL ?? LOCAL_APP_DATABASE_URL,
+    dbName
+  );
+
+  // Reset the schema and run migrations (now in our isolated database)
+  await resetDatabase(testOwnerDbUrl);
+  await runMigrations(testOwnerDbUrl);
+
+  return {
+    ownerDatabaseUrl: testOwnerDbUrl,
+    appDatabaseUrl: testAppDbUrl,
+  };
+}
+
+/**
+ * Cleanup: drop the test database created by resetAndMigrate().
+ * Should be called in afterAll() hook.
+ */
+export async function cleanupTestDatabase(): Promise<void> {
+  const currentUrl = testOwnerDbUrl;
+  if (currentUrl === (process.env.DATABASE_URL ?? LOCAL_OWNER_DATABASE_URL) ||
+      currentUrl === LOCAL_APP_DATABASE_URL) {
+    return;
+  }
+
+  // Extract database name from the URL
+  const dbName = currentUrl.split("/").pop() ?? "";
+  await dropTestDatabase(dbName);
+}
+
+/**
+ * Helper: Get owner and app database URLs. Use this in tests after calling resetAndMigrate()
+ * instead of importing ownerDatabaseUrl / appDatabaseUrl directly.
+ */
+export function getTestDatabaseUrls(): {
+  ownerDatabaseUrl: string;
+  appDatabaseUrl: string;
+} {
+  return {
+    ownerDatabaseUrl: testOwnerDbUrl,
+    appDatabaseUrl: testAppDbUrl,
+  };
 }
 
 export interface TestUser {

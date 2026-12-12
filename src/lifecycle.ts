@@ -37,6 +37,13 @@ import {
   type PublicLogEntry,
 } from "./m3Context.js";
 import { runIdempotentOperation, translateM2DatabaseError, type OperationContext } from "./operations.js";
+import {
+  MAX_CATEGORIES_PER_MARKET,
+  MAX_TAGS_PER_MARKET,
+  parseSlugList,
+  replaceMarketAssignments,
+} from "./catalogue.js";
+import { limitFrom } from "./pagination.js";
 
 type Db = Pool | PoolClient;
 
@@ -418,15 +425,39 @@ export async function createOpenMarket(
 export interface UpdateMarketSpecInput {
   actorId: string;
   marketId: string;
-  spec: MarketSpecInput;
+  spec?: MarketSpecInput;
+  categories?: string[];
+  tags?: string[];
 }
 
+/**
+ * Edit a draft market's spec and/or its category/tag assignments. At least one
+ * of the three inputs must be present. The M5 catalogue is writable only while
+ * the market is a draft; the database trigger enforces the same freeze.
+ */
 export async function updateMarketSpec(
   pool: Pool,
   input: UpdateMarketSpecInput
-): Promise<MarketSpecView> {
+): Promise<MarketSpecView | null> {
   const actorId = assertUuid(input.actorId, "actorId");
   const marketId = assertUuid(input.marketId, "marketId");
+  if (
+    input.spec === undefined &&
+    input.categories === undefined &&
+    input.tags === undefined
+  ) {
+    throw new ValidationError(
+      "At least one of spec, categories, or tags must be provided"
+    );
+  }
+  const categories =
+    input.categories === undefined
+      ? undefined
+      : parseSlugList(input.categories, "categories", MAX_CATEGORIES_PER_MARKET);
+  const tags =
+    input.tags === undefined
+      ? undefined
+      : parseSlugList(input.tags, "tags", MAX_TAGS_PER_MARKET);
 
   const client = await pool.connect();
   try {
@@ -439,18 +470,18 @@ export async function updateMarketSpec(
       throw new MarketSpecError("A market spec is immutable after the market leaves draft");
     }
 
-    await insertMarketSpec(client, marketId, input.spec);
+    if (input.spec !== undefined) {
+      await insertMarketSpec(client, marketId, input.spec);
+    }
+    await replaceMarketAssignments(client, marketId, { categories, tags });
 
     const stored = await client.query<SpecRow>(
       `SELECT * FROM market_specs WHERE market_id = $1`,
       [marketId]
     );
     const row = stored.rows[0];
-    if (!row) {
-      throw new MarketInvariantError("Spec update returned no row");
-    }
     await client.query("COMMIT");
-    return specView(row);
+    return row ? specView(row) : null;
   } catch (error) {
     try {
       await client.query("ROLLBACK");
@@ -1100,6 +1131,7 @@ export async function emergencyVoid(
         "market.emergency_void"
       );
 
+      await lockMarketForUpdate(context.client, marketId);
       const price = await cancellationPrice(context.client, marketId, null);
       const plan: SettlementPricePlan = {
         outcome: "VOID",
@@ -1193,6 +1225,61 @@ export async function getPublicLog(
     [id, after]
   );
   return result.rows.map(publicLogView);
+}
+
+export interface PublicLogPage {
+  marketId: string;
+  entries: PublicLogEntry[];
+  limit: number;
+  nextSequence: string | null;
+}
+
+/**
+ * One bounded public-log page ordered by sequence. `nextSequence` is the
+ * sequence of the last returned entry when another page exists, and is safe to
+ * pass back as `afterSequence`.
+ */
+export async function getPublicLogPage(
+  db: Db,
+  marketId: string,
+  options: { limit?: number | string; afterSequence?: number | string } = {}
+): Promise<PublicLogPage> {
+  const id = assertUuid(marketId, "marketId");
+  const limit = limitFrom(options.limit, 100, 500);
+  let after = 0;
+  if (options.afterSequence !== undefined) {
+    const raw = options.afterSequence;
+    const parsed =
+      typeof raw === "number"
+        ? raw
+        : typeof raw === "string" && /^\d+$/.test(raw)
+          ? Number(raw)
+          : Number.NaN;
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new ValidationError("afterSequence must be a non-negative integer");
+    }
+    after = parsed;
+  }
+
+  const result = await db.query<PublicLogRow>(
+    `SELECT id, market_id, sequence, event_type, actor_kind, actor_id,
+            actor_role, payload, previous_hash, entry_hash, created_at
+       FROM public_log_entries
+      WHERE market_id = $1 AND sequence > $2
+      ORDER BY sequence
+      LIMIT $3`,
+    [id, after, limit + 1]
+  );
+
+  const hasMore = result.rows.length > limit;
+  const pageRows = result.rows.slice(0, limit);
+  const last = pageRows[pageRows.length - 1];
+  return {
+    marketId: id,
+    limit,
+    nextSequence: hasMore && last ? last.sequence : null,
+    entries: pageRows.map(publicLogView),
+  };
 }
 
 export interface PublicLogVerification {

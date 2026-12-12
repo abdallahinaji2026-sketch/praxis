@@ -5,15 +5,18 @@ separate share ledger, price-time matching, fees, and settlement; M3 adds the
 market rulebook, a database-enforced resolution state machine, disputes, a
 public hash-chained event log, and an append-only admin audit trail. M4 adds
 authenticated actor identity and server-authoritative permissions: every market
-and money surface answers who is asking, what they may do in their jurisdiction
-and circumstances, and enforces the answer inside the same database transaction
-as the write. M4 includes first-party signup/login with Argon2id passwords,
-rate limiting, database-backed lockout, rotating opaque sessions, and
-state/region-level jurisdiction policy (US policy is keyed by state, not by a
-country-wide default). Everything is **play money only**: `currency` has
-exactly one value, `PLAY`. Real-money deposits and withdrawals are permanently
-denied as `real_money_not_enabled`, and there are no payment rails, AMMs, or UI
-in these milestones.
+and money surface answers who is asking, what they may do in their circumstances,
+and enforces the answer inside the same database transaction as the write. M4
+ships **PLAY only**: KYC and product/state jurisdiction policy are implemented,
+tested, and retained in the REAL evaluator, but the live mode deliberately skips
+both. A database-backed sanctions country list denies service in both modes.
+M4 also includes first-party signup/login with Argon2id passwords, an automatic
+play-money signup grant, rate limiting, per-(account, IP) lockout, rotating
+opaque sessions, and state/region-level jurisdiction policy (US policy is keyed
+by state, not by a country-wide default) for REAL mode. Everything is **play
+money only**: `currency` has exactly one value, `PLAY`. Real-money deposits and
+withdrawals are permanently denied as `real_money_not_enabled`, and there are no
+payment rails, AMMs, or UI in these milestones.
 
 ## What is implemented
 
@@ -75,31 +78,46 @@ M4:
 
 - First-party signup and login with Argon2id password hashes (19 MiB, t=2,
   p=1), a 12-character default minimum, generic `401 invalid_credentials`
-  responses, database-backed lockout, and fixed-window rate limits.
+  responses, per-(account, IP) database-backed lockout, and fixed-window rate
+  limits.
+- An automatic, idempotent 1,000 PLAY-cent grant for every new account, posted
+  through the double-entry ledger with a deterministic system-actor
+  idempotency key (`signup.play-grant:<userId>`).
 - Opaque bearer sessions. Only a SHA-256 digest of the token is stored; expired
   and revoked sessions are indistinguishable to callers. Sessions rotate
   atomically, revoking the old token and linking `rotated_from`. The
-  development issuer remains a separate, production-disabled path.
+  development issuer is opt-in, non-production only, and refuses the system
+  actor and any admin-role account.
 - An authenticated actor on every protected route. A request-body `actorId` is
   ignored, and the actor used for orders, ledger, and lifecycle actions comes
   from the session.
 - Per-account profiles with KYC state, verified country and state/region,
   date of birth, withdrawal status, and an optional daily trade limit.
-- A single permission evaluator that computes `can_view_market`, `can_simulate`,
+- A single permission evaluator with explicit `play` and `real` modes and a
+  `permission_mode` field in every decision. **PLAY is the only live mode**:
+  it requires an authenticated, non-restricted, non-sanctioned account and
+  deliberately skips KYC and product/state jurisdiction policy. **REAL** keeps
+  the KYC and jurisdiction checks implemented and tested, but no HTTP route
+  selects it.
+- A database-backed sanctioned-country list (seeded with `KP`, `IR`, `SY`,
+  `CU`) that denies trading and deposits in both PLAY and REAL, whether the
+  country appears as verified residency or as a trusted actual location.
+- A single permission result computing `can_view_market`, `can_simulate`,
   `can_trade`, `can_deposit`, `can_withdraw`, `can_view_wallet`,
   `can_receive_payout`, eligibility, `real_money_enabled`, and
   `restriction_reason` from database state. UI flags are only a projection of
   this result.
-- Jurisdiction policy keyed by country, region/state, and product type
-  (`US-NV`, not a US-wide row). US policy has no `*` row; a US profile without
-  a verified state fails closed. Policy is checked against both verified
-  residency and an optional trusted actual-location header. A missing policy is
-  a deny.
+- State/region-level jurisdiction policy keyed by country, region/state, and
+  product type (`US-NV`, not a US-wide row). US policy has no `*` row; a US
+  profile without a verified state fails closed. In REAL mode, policy is
+  checked against both verified residency and an optional trusted
+  actual-location header. A missing policy is a deny. PLAY does not consult
+  this table.
 - Global and local market visibility. Local markets are exposed only to the
   effective country, and visibility is immutable after the draft stage. There
   are no country or region pages and no UI.
 - Account, product, and market restrictions with start/end windows. Expiry is
-  evaluated server-side at read and write time.
+  evaluated server-side at read and write time in both modes.
 - Daily risk limits measured against today's **total executed notional (maker
   plus taker)** plus the prospective order. The trade guard runs on the same
   `PoolClient` and inside the same transaction as reservations, matching, and
@@ -163,7 +181,11 @@ M4 settings (optional):
 
 ```powershell
 $env:AUTH_SESSION_TTL_SECONDS = "604800"   # default: 7 days
-$env:AUTH_DEV_SESSION_ISSUER  = "false"    # default: enabled unless NODE_ENV=production
+$env:AUTH_DEV_SESSION_ISSUER  = "true"     # default: false; always off when NODE_ENV=production
+$env:AUTH_SIGNUP_PLAY_GRANT_CENTS = "1000" # default: 1,000 PLAY cents ($10.00)
+$env:AUTH_FAUCET_GRANT_CENTS = "1000"      # default: fixed 1,000-cent self-service grant
+$env:AUTH_FAUCET_DAILY_LIMIT_CENTS = "1000" # default: 1,000 cents per user per UTC day
+$env:AUTH_FAUCET_RATE_LIMIT_PER_MINUTE = "5" # default: per user and per IP
 $env:AUTH_TRUSTED_COUNTRY_HEADER = "x-praxis-country"  # default: disabled
 $env:AUTH_TRUSTED_REGION_HEADER  = "x-praxis-region"   # default: disabled
 $env:AUTH_PASSWORD_MIN_LENGTH = "12"       # default: 12 (allowed 8..128)
@@ -197,13 +219,14 @@ fails closed because state policy requires a region.
 | `migrations/012_m4_invariants.sql` | Profile bootstrap, session immutability, visibility freeze, restriction history |
 | `migrations/013_m4_privileges.sql` | M4 runtime grants; policy/restrictions stay owner-managed |
 | `migrations/014_m4_regions.sql` | State/region-keyed jurisdiction policy; US state seed |
-| `migrations/015_m4_auth_credentials.sql` | Argon2id credentials, lockout counters, session rotation linkage |
+| `migrations/015_m4_auth_credentials.sql` | Argon2id credentials and session rotation linkage |
+| `migrations/016_m4_lockout_sanctions.sql` | Sanctioned-country list and per-(account, IP) login failure buckets |
 | `src/ledger.ts` | Cash posting, idempotency, locking, reversals, in-transaction posting |
 | `src/shareLedger.ts` | Share posting, locking, and share sufficiency checks |
 | `src/market.ts` | Market creation, order placement, matching, cancel, close, settlement engine |
 | `src/lifecycle.ts` | M3 spec/draft/open, proposals, disputes, finalize, void, log, tick, staleness |
-| `src/auth.ts` | Signup/login, Argon2id, lockout, sessions, profiles, self-service updates, KYC review |
-| `src/permissions.ts` | Authoritative eligibility, visibility, restrictions, jurisdictions, limits |
+| `src/auth.ts` | Signup/login, signup play grant, Argon2id, per-(account, IP) lockout, sessions, profiles, KYC review |
+| `src/permissions.ts` | PLAY/REAL eligibility, visibility, restrictions, sanctions, jurisdiction, limits |
 | `src/countries.ts` | ISO alpha-2 normalization plus US state/territory validation |
 | `src/rateLimit.ts` | Per-process fixed-window auth rate limiter |
 | `src/m3Context.ts` | Seeded M3 actors, admin session context, public-log helpers and types |
@@ -215,14 +238,14 @@ fails closed because state policy requires a region.
 | `scripts/demo.ts` | M1 test suite + tamper attempts + reconciliation |
 | `scripts/demo-m2.ts` | M2 lifecycle, share tamper attempts, VOID settlement, reconciliation |
 | `scripts/demo-m3.ts` | M3 lifecycle, public log, tamper attempt, disputes, audit, reconciliation |
-| `scripts/demo-m4.ts` | M4 auth, KYC, state policy, visibility, restrictions, limits, real-money deny |
+| `scripts/demo-m4.ts` | M4 auth, signup grant, dev-issuer refusal, per-IP lockout, PLAY/REAL, sanctions, limits, real-money deny |
 | `scripts/run-vitest.mjs` | Test-tier runner (`fast`, `fuzz`, `scale`) |
 | `tests/ledger.test.ts` | 30 M1 integration tests against real PostgreSQL |
 | `tests/m2-market.test.ts` | M2 functional, concurrency, and tamper tests |
 | `tests/m2-scale.test.ts` | Isolated ~1000-position settlement scale test |
 | `tests/m2-fuzz.test.ts` | Property test against `tests/reference-model.ts` |
 | `tests/m3-lifecycle.test.ts` | 21 M3 spec, transitions, disputes, log, audit, tick, hardening tests |
-| `tests/m4-auth.test.ts` | 17 M4 identity, auth, KYC, state policy, visibility, restriction, limit tests |
+| `tests/m4-auth.test.ts` | 19 M4 identity, auth, signup grant, PLAY/REAL, sanctions, visibility, restriction, limit tests |
 | `tests/reference-model.ts` | Independent plain-array/integer model of M2 |
 | `tests/m3-helpers.ts` | Lifecycle, role, and clock helpers for M2/M3 tests |
 
@@ -353,11 +376,17 @@ M4 adds:
   birth, withdrawal status, and an optional `daily_trade_limit_cents`.
   Self-service residency changes reset KYC to `unverified`; KYC status and
   limits are not self-service fields.
-- `user_credentials` — one Argon2id PHC password hash and lockout counters per
-  first-party account. The hash is constrained to start `$argon2id$`.
-  `failed_login_attempts`, `locked_until`, `last_failed_at`, and `last_login_at`
-  implement the database-backed lockout. The runtime cannot delete the row and
+- `user_credentials` — one Argon2id PHC password hash per first-party account.
+  The hash is constrained to start `$argon2id$`; `last_login_at` records the
+  last successful login. Failure and lock state deliberately lives in
+  `login_failure_buckets`, not here. The runtime cannot delete the row and
   never returns the hash.
+- `login_failure_buckets` — failed-login counters keyed by `(user_id, ip)` with
+  `failed_attempts`, `locked_until`, and `last_failed_at`. A failure increments
+  only the presented pair, so one source can be locked out without denying the
+  same account from another address. A successful login resets that pair.
+- `sanctioned_countries` — owner/migration-managed country deny list, seeded
+  with `KP`, `IR`, `SY`, and `CU`. The runtime can read but not write it.
 - `auth_sessions` — opaque bearer sessions. `token_hash CHAR(64)` is the
   SHA-256 digest of the token; the plaintext token is never stored. Identity
   fields (`id`, `user_id`, `token_hash`, `issued_at`, `expires_at`,
@@ -449,8 +478,10 @@ M4 invariants:
 | Sessions cannot be rewritten | `assert_session_immutable` trigger; the app may only update `revoked_at` and `last_seen_at` |
 | Rotation is atomic and auditable | `rotateSession` locks and revokes the old row, inserts the new row with `rotated_from`, and commits once |
 | Expired and revoked sessions cannot authenticate | Single `UPDATE ... WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()` |
-| Login lockout survives requests | `user_credentials` counters are committed on failure; the credential row lock serializes concurrent attempts |
-| Jurisdiction decisions fail closed by country and region | `jurisdiction_policies` primary key includes `region_code`; US `*` is forbidden; a missing exact row returns a deny reason |
+| Login lockout survives requests and is scoped per account and IP | `login_failure_buckets` row is committed on failure; the credential row lock serializes attempts for one account, while the primary key `(user_id, ip)` isolates sources |
+| Signup play money cannot double-credit | `grantSignupPlayMoney` uses the deterministic system-actor key `signup.play-grant:<userId>`; a replay returns the original transaction id |
+| Sanctions deny both PLAY and REAL | Runtime reads `sanctioned_countries`; the evaluator denies that country as verified residency or trusted actual location before granting trade or deposit |
+| REAL jurisdiction decisions fail closed by country and region | `jurisdiction_policies` primary key includes `region_code`; US `*` is forbidden; a missing exact row returns a deny reason |
 | Local markets have exactly one country | `markets_local_country` CHECK; global markets must have `country_code = NULL` |
 | Visibility cannot change after draft | `markets_visibility_immutable` trigger; `praxis_app` has no general `UPDATE` on `markets` |
 | Restrictions are history | `account_restrictions_no_delete` trigger; the app has `SELECT` only. Ending means `ends_at`; the window CHECK requires `ends_at > starts_at` |
@@ -648,7 +679,9 @@ one row to `public_log_entries` for that market:
 - Administrator and system actors expose actor id and role.
 - Participant actors are stored as `actor_id = NULL`, `actor_role = NULL`, and
   are rendered as `"market participant"`. The hash covers that redacted form.
-- Public reads need no authentication. `verifyPublicLog` (and the SQL
+- Global-market log reads need no authentication. Local-market log reads
+  require a bearer token and pass the same visibility check as other market
+  reads. Both log routes are rate-limited by IP. `verifyPublicLog` (and the SQL
   `verify_public_log(market_id)`) recomputes the chain and reports the first
   broken sequence.
 
@@ -670,7 +703,9 @@ only by the owner/migration role.
 M4 is deliberately a backend milestone. It provides identity and an
 authoritative decision, not a login UI, country page, KYC vendor, or real
 payment rail. All copy is English; there is no Arabic or other localization in
-this milestone.
+this milestone. PLAY is the only enabled permission mode. KYC and product/state
+jurisdiction checks exist in the REAL evaluator but are not enforced in PLAY; a
+static sanctions country list applies to both modes.
 
 ### Identity and sessions
 
@@ -678,10 +713,14 @@ Two session issuers exist:
 
 - `POST /v1/auth/signup` and `POST /v1/auth/login` are the first-party flow.
   They create/verify an Argon2id password and return an opaque bearer token.
-- `POST /v1/auth/dev-session` is a development-only path for seeded bot and
+- `POST /v1/auth/dev-session` is a local-development path for non-privileged
   demo actors. It issues a session by `userId` without a password. It is
-  enabled unless `NODE_ENV=production`, can be controlled with
-  `AUTH_DEV_SESSION_ISSUER`, and returns `403 auth_issuer_disabled` when off.
+  **disabled by default** and runs only when `AUTH_DEV_SESSION_ISSUER=true`
+  **and** `NODE_ENV` is not `production`; otherwise it returns
+  `403 auth_issuer_disabled`. Even when enabled, it refuses the seeded system
+  actor and any account holding an admin role with
+  `403 dev_session_forbidden`. It is a credential bypass, not a production
+  login path.
 
 A token is 32 random bytes encoded as base64url; the database stores only its
 SHA-256 hex digest. Every protected route requires
@@ -708,10 +747,31 @@ and daily limits cannot be set by the user.
 `residencyCountry`, `residencyRegion`, and `dateOfBirth`. Handles are trimmed,
 lowercased, and limited to 3–32 lowercase letters, digits, or underscore.
 Passwords are 12–128 characters by default; the minimum is configurable from 8
-to 128. The account starts `unverified`, so a session is never trading
-permission. Signup creates the user, credential, profile, available/reserved
-cash accounts, and first session in one transaction. A duplicate handle returns
-`409 handle_taken`.
+to 128. The account starts `unverified`: in PLAY that does not block trading;
+in REAL it does. Signup creates the user, credential, profile, available and
+reserved cash accounts, the automatic play-money grant, and the first session in
+one transaction. A duplicate handle returns `409 handle_taken`.
+
+The signup grant defaults to **1,000 PLAY cents** (`$10.00`) and is configurable
+with `AUTH_SIGNUP_PLAY_GRANT_CENTS`. It posts faucet → available cash as a
+`faucet_grant` with the system actor and the deterministic idempotency key
+`signup.play-grant:<userId>`, completing that key in the same transaction.
+Replaying `grantSignupPlayMoney` returns the original transaction id and does
+not credit again; reusing the key with a different amount returns
+`409 idempotency_conflict`. Setting the configured amount to `0` disables the
+grant.
+
+Self-service `POST /v1/ledger/faucet-grants` always grants the configured fixed
+amount (default 1,000 cents) and rejects requests that ask for another amount.
+Each user is limited to 1,000 cents per UTC day by default; this check is
+serialized with the ledger posting so concurrent requests cannot exceed it.
+Signup grants are excluded from this cap. The default request limit is five
+per minute per user and per IP. These faucet settings are configurable with
+`AUTH_FAUCET_GRANT_CENTS`, `AUTH_FAUCET_DAILY_LIMIT_CENTS`, and
+`AUTH_FAUCET_RATE_LIMIT_PER_MINUTE`. System-role grants remain ledgered and are
+exempt from the self-service amount, daily, and rate limits. The per-minute
+limits use the existing process-local limiter; deployments with multiple API
+instances need a shared rate-limit store for a service-wide limit.
 
 Passwords are stored only as Argon2id PHC strings using 19 MiB memory, time
 cost 2, parallelism 1, and a 32-byte output. The database rejects a hash that
@@ -720,17 +780,50 @@ Argon2 verification so it has the same cost class as a wrong password.
 
 `POST /v1/auth/login` returns the same
 `401 invalid_credentials` body for an unknown handle, a wrong password, and a
-locked account. Correct credentials are also rejected while a lock is active.
-A successful login resets the failure counter and clears the lock. The default
-policy is 5 failures and a 15-minute lock, configurable with
-`AUTH_LOGIN_MAX_FAILURES` and `AUTH_LOCKOUT_SECONDS`; counters live in
-`user_credentials` and survive the request.
+locked `(account, IP)` pair. Correct credentials are also rejected while that
+pair is locked. The default policy is 5 failures and a 15-minute lock,
+configurable with `AUTH_LOGIN_MAX_FAILURES` and `AUTH_LOCKOUT_SECONDS`; counters
+live in `login_failure_buckets` and survive the request. A successful login
+resets the counter for the presented pair.
+
+**Targeted-lockout trade-off.** Locking is keyed by `(account, IP)`, not by the
+account alone. An attacker who knows a handle can therefore slow or lock only
+the address they are attacking from; the owner can still log in from a different
+address, and that success does not clear the attacker's bucket. This removes the
+trivial "lock any account from anywhere with five guesses" denial of service.
+It does not remove targeted lockout entirely: an attacker who shares or controls
+the victim's egress address can still lock that pair, and an attacker with many
+addresses can spread guesses across pairs. Those cases are bounded by the
+per-IP and per-handle fixed-window limits and by Argon2 cost, not by a global
+account lock. A cheap progressive delay per account was considered instead; the
+pair bucket was chosen because it is exact, indexable, and auditable, while a
+delay is probabilistic and consumes server work on every attempt. A production
+deployment should still put login behind a shared limiter and a trusted
+client-IP configuration.
 
 Rate limiting is a per-process fixed window: signup 10/hour per IP, login
 20/minute per IP, and login 20/minute per normalized handle. Exceeding a window
 returns `429 rate_limited` before the account lookup. The login limiter counts
 unknown handles too, so it is not an account-existence oracle. A multi-instance
 deployment must replace this in-memory limiter with a shared store.
+
+### PLAY and REAL modes
+
+`evaluatePermissions` accepts `mode: "play" | "real"` and defaults to `play`.
+Every decision echoes the selected `permission_mode`.
+
+| Check | PLAY (the only live mode) | REAL (implemented, off) |
+| --- | --- | --- |
+| Authentication | required | required |
+| KYC | not required | verified required |
+| Product/state jurisdiction | skipped | exact `(country, region, product)` policy; missing row = deny |
+| Sanctions country | enforced | enforced |
+| Visibility, restrictions, daily limit | enforced | enforced |
+
+No HTTP route passes `real`. Eligibility reads, the catalogue, wallet, faucet,
+and the in-transaction order guard all use PLAY. REAL is exercised by tests and
+the demo through direct evaluator calls, so its KYC and jurisdiction checks stay
+live code without exposing an enabled real-money surface.
 
 ### Permission result
 
@@ -740,13 +833,14 @@ permission flag.
 
 | Flag | Meaning |
 | --- | --- |
+| `permission_mode` | `play` or `real` |
 | `can_view_market` | Market is non-draft and either global or local to the effective country |
 | `can_simulate` | Market is visible and open (browsing the book and paper activity) |
-| `can_trade` | Visible + open + KYC verified + no active restriction + jurisdiction allowed + daily limit not exceeded |
-| `can_deposit` | KYC verified and no account-wide restriction. In this release it gates the play-money faucet only; real deposits do not exist |
+| `can_trade` | Visible + open + no active restriction + not sanctioned + daily limit not exceeded. REAL additionally requires verified KYC and an allowed jurisdiction |
+| `can_deposit` | No account-wide restriction and not sanctioned. REAL additionally requires verified KYC. In this release it gates the play-money faucet only; real deposits do not exist |
 | `can_withdraw` | Always `false`; the play-money release has no withdrawal capability |
 | `can_view_wallet` | `true` for every authenticated user |
-| `can_receive_payout` | KYC verified and no account-wide restriction; with a market, also visible, unrestricted, and jurisdiction-allowed |
+| `can_receive_payout` | No account-wide restriction and not sanctioned; with a market, also visible and unrestricted. REAL additionally requires verified KYC and an allowed jurisdiction |
 | `real_money_enabled` | Always `false` |
 | `restriction_reason` | First applicable user-facing reason, in the precedence below |
 
@@ -756,7 +850,11 @@ The preserved M4 flags are `can_view_market`, `can_simulate`, `can_trade`,
 play-money markers, not replacements for those flags.
 
 `eligibility` is one of `eligible`, `kyc_required`, `restricted`, or
-`unavailable`. `unavailable` means the market is not visible at all.
+`unavailable`. `unavailable` means the market is not visible at all. PLAY never
+returns `kyc_required`; REAL does for an unverified account.
+The HTTP `/eligibility` route returns the same `404 market_not_found` response
+for an invisible market as for a missing market, rather than disclosing local
+market details or its country code.
 
 ### Evaluation inputs and precedence
 
@@ -768,11 +866,15 @@ The evaluator reads, inside the caller's database context:
 3. Active account restrictions whose window contains `now`. A market-scoped
    restriction beats a product-scoped restriction, which beats an account-wide
    restriction.
-4. Jurisdiction policy for the exact `(country, region-or-*, product)` tuple.
-   For US residency, the state is part of the key; there is no country-wide US
-   fallback. When a trusted actual location differs from residency, that
-   location's exact policy must also allow. A missing row is a deny.
-5. Today's **total executed notional (maker plus taker)** in UTC, plus the
+4. `sanctioned_countries`, checked against verified residency and, when present,
+   the trusted actual location. A match denies trade and deposit in both PLAY
+   and REAL.
+5. In REAL mode only, jurisdiction policy for the exact
+   `(country, region-or-*, product)` tuple. For US residency, the state is part
+   of the key; there is no country-wide US fallback. When a trusted actual
+   location differs from residency, that location's exact policy must also
+   allow. A missing row is a deny.
+6. Today's **total executed notional (maker plus taker)** in UTC, plus the
    prospective order notional when supplied.
 
 The effective country is the trusted actual location when present, otherwise
@@ -780,21 +882,25 @@ verified residency. The effective region is the actual region when a country is
 present, otherwise the profile region. There is no fallback from a country-only
 actual location to the profile region: `x-praxis-country: US` with no region
 has `effective_region: null` and fails closed at state-level policy. A region
-header without a country header is ignored.
+header without a country header is ignored. Market visibility uses the effective
+country in both modes; the state-level jurisdiction table is consulted only in
+REAL.
 
 The actual location comes **only** from the headers named by
 `AUTH_TRUSTED_COUNTRY_HEADER` and `AUTH_TRUSTED_REGION_HEADER`, and only when
 those settings are configured (disabled by default). A body field or query
 parameter is never read as a location.
 
-US policy is seeded as state-level rows: event and sports contracts are allowed
-for all 50 states, DC, and territories; financial contracts are allowed only
-for `NV` and `NY`. The database forbids a US `region_code = '*'` row. A profile
-with `residency_country = 'US'` and no `residency_region` is denied.
+For REAL, US policy is seeded as state-level rows: event and sports contracts
+are allowed for all 50 states, DC, and territories; financial contracts are
+allowed only for `NV` and `NY`. The database forbids a US `region_code = '*'`
+row. A profile with `residency_country = 'US'` and no `residency_region` is
+denied in REAL. PLAY skips this table entirely.
 
 `restriction_reason` precedence is: hidden local market, active restriction,
-KYC state, jurisdiction policy, market not open, daily limit. `GET /v1/me`
-omits market-specific reasons because no market is selected.
+sanctions country, REAL KYC state, REAL jurisdiction policy, market not open,
+daily limit. `GET /v1/me` omits market-specific reasons because no market is
+selected.
 
 ### Trade guard inside the transaction
 
@@ -815,10 +921,12 @@ COMMIT
 ```
 
 `assertCanTrade` receives the same `PoolClient` as every write below it, so the
-profile, restriction, policy, market, and daily-notional reads share the order's
-snapshot. The market advisory lock serializes concurrent placement on a market;
-the profile row lock serializes placement by one user across markets, which
-makes the daily limit strict under concurrency. A denied order rolls back
+profile, restriction, sanctions, market, and daily-notional reads share the
+order's snapshot. In PLAY it enforces authentication, visibility, restrictions,
+sanctions, and the daily limit; REAL would additionally enforce KYC and
+jurisdiction. The market advisory lock serializes concurrent placement on a
+market; the profile row lock serializes placement by one user across markets,
+which makes the daily limit strict under concurrency. A denied order rolls back
 everything, including the idempotency row. The actor is always
 `session.userId`; `actorId` in an order body is ignored.
 
@@ -836,8 +944,8 @@ check on the same transaction as the value write, as orders already do.
 `verified`, or `rejected`, an optional verified residency country, and an
 optional region. The caller must hold the `compliance` admin role; the runtime
 cannot grant roles, and a user cannot review themselves. `kyc_verified_at` is
-set only for `verified`. Withdrawals remain unavailable regardless of KYC
-state.
+set only for `verified`. KYC gates REAL trading only and is not required in
+PLAY. Withdrawals remain unavailable regardless of KYC state.
 
 ### Market visibility
 
@@ -982,11 +1090,11 @@ Authorization: Bearer <opaque-session-token>
 Idempotency-Key: <unique-key>   # on money-moving requests
 ```
 
-Public routes are `GET /health`, `GET /v1/markets/:marketId/log`,
-`GET /v1/markets/:marketId/log/verify`, `POST /v1/auth/signup`,
+Public routes are `GET /health`, global-market
+`GET /v1/markets/:marketId/log` and `/log/verify`, `POST /v1/auth/signup`,
 `POST /v1/auth/login`, and the development-only `POST /v1/auth/dev-session`.
-Everything else requires a bearer token. Actor ids in request bodies are
-ignored; the actor is always the session user.
+Local-market log reads and all other protected routes require a bearer token.
+Actor ids in request bodies are ignored; the actor is always the session user.
 
 M1 and M4 identity/wallet:
 
@@ -1126,9 +1234,9 @@ clock.
 
 ## Tests and demos
 
-`npm test` resets the public schema, applies all fifteen migrations, and runs
+`npm test` resets the public schema, applies all sixteen migrations, and runs
 against real PostgreSQL. The fast tier runs fuzz with 50 cases and excludes the
-isolated 1000-position scale test. The suite currently has **91 tests** across
+isolated 1000-position scale test. The suite currently has **93 tests** across
 five files (the fuzz file is one property test that runs many cases).
 
 M1 coverage (30 tests): seed/system/currency checks; posting and replay;
@@ -1185,34 +1293,40 @@ M3 coverage (21 tests):
 - append-only surveillance capture for orders and trades
 - HTTP finalize ignoring a caller-supplied `now`
 
-M4 coverage (17 tests):
+M4 coverage (19 tests):
 
 - missing, invalid, expired, and revoked bearer sessions are rejected
 - only the token hash is stored; expiry and revocation are enforced
 - a body `actorId` cannot impersonate another user on an order
 - wallet and balance views are scoped to the authenticated account, with the
   raw ledger and reconciliation restricted to the system actor
+- the dev-session issuer is opt-in and non-production only; when enabled it
+  refuses the system actor and every admin-role account
 - first-party signup normalizes the handle, creates a US-NV profile, stores an
-  Argon2id PHC hash, and never exposes the hash over HTTP
+  Argon2id PHC hash, never exposes the hash over HTTP, and posts a 1,000-cent
+  play grant
+- replaying `grantSignupPlayMoney` returns the original transaction without
+  double-crediting; the same key with a different amount is a conflict
 - duplicate handles return `409 handle_taken`; short passwords return
   `400 weak_password`; an invalid US region is rejected
-- wrong passwords, unknown handles, and locked accounts return the same
-  `401 invalid_credentials` body
-- five failed logins (configurable) lock the account for the configured window;
-  success after expiry resets the counters
+- wrong passwords, unknown handles, and locked `(account, IP)` pairs return the
+  same `401 invalid_credentials` body; a successful login from another IP still
+  works and only the attacked pair stays locked
 - signup and login rate limits return `429 rate_limited`
 - rotation revokes the old token atomically, links `rotated_from`, and rejects
   a replayed rotation
 - real-money deposit/withdrawal routes return `403 real_money_not_enabled` and
   the wallet reports `real_money_enabled: false`
-- unverified users may view and simulate but cannot trade or use the faucet
-- a compliance reviewer (and only a compliance reviewer) can verify KYC
-- residency, product policy, and a trusted actual-location header each deny
-  ineligible trades; disabling the trusted headers ignores client values
-- US policy is keyed by state: missing state fails closed, `US-NV` allows the
-  seeded event and financial products, `US-CA` denies financial contracts, a
-  country-only actual location fails closed, and a US `*` policy row is
+- PLAY permits an unverified account to view, trade, and use the faucet; REAL
+  requires KYC and a compliance review for the same account
+- PLAY ignores state and product jurisdiction policy; REAL enforces residency,
+  product, state, and a trusted actual-location header
+- US REAL policy is keyed by state: missing state fails closed, `US-NV` allows
+  the seeded event and financial products, `US-CA` denies financial contracts,
+  a country-only actual location fails closed, and a US `*` policy row is
   rejected by the database
+- a sanctioned country denies trade and deposit in PLAY and REAL, whether it is
+  the verified residency or the trusted actual location
 - local markets appear only from their country in both the catalogue and market
   routes
 - active restrictions deny trading and expire server-side; today's total
@@ -1256,24 +1370,28 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
 `npm run demo:m4` resets the database, then:
 
 1. seeds an unverified Alice, Bob, a compliance reviewer, and a French trader;
-2. signs up a first-party account, proves the password is an Argon2id PHC hash,
-   and shows the hash is never returned by HTTP;
-3. shows wrong-password and unknown-handle logins return the same generic 401;
-4. logs in, rotates the session, shows the old token is dead, then forces a
-   lockout and a `429 rate_limited` window;
-5. issues dev-only sessions for the seeded accounts, shows only the token hash
-   is stored, and revokes one;
-6. denies an unverified faucet grant and order, verifies Alice through the
-   compliance route, then accepts the deposit and order;
-7. denies a financial contract for France, allows `US-NV`, denies `US-CA` via
-   both residency and a trusted actual-location header, and shows that a
-   country-only US location fails closed;
-8. hides a Morocco-only market from the US catalogue and reveals it from a
+2. signs up a first-party account, shows the automatic 1,000-cent play grant,
+   replays the grant without double-crediting, proves the dev issuer is off by
+   default, and shows it refuses system and admin accounts;
+3. proves the password is an Argon2id PHC hash and is never returned by HTTP;
+4. shows wrong-password and unknown-handle logins return the same generic 401,
+   logs in, rotates the session, and shows the old token is dead;
+5. locks one `(account, IP)` pair while the owner still logs in from another
+   address, then forces a `429 rate_limited` window;
+6. issues direct test sessions for the seeded accounts, shows only the token
+   hash is stored, and revokes one;
+7. lets unverified Alice trade and use the faucet in PLAY, while a direct REAL
+   evaluation still requires KYC, then verifies her through the compliance
+   route and shows REAL permits the US-NV event contract;
+8. shows PLAY ignoring state/product policy for US-CA and France, REAL denying
+   both, a country-only US location failing closed only in REAL, and sanctions
+   denying both modes from residency and actual location;
+9. hides a Morocco-only market from the US catalogue and reveals it from a
    trusted Morocco location;
-9. blocks Alice with an active compliance restriction, then expires it;
-10. consumes Alice's 600-cent daily limit with a taker trade, confirms Bob's
+10. blocks Alice with an active compliance restriction, then expires it;
+11. consumes Alice's 600-cent daily limit with a taker trade, confirms Bob's
     maker fill also counted, and denies the next order;
-11. reports wallet capabilities, permanently denies real-money deposit and
+12. reports wallet capabilities, permanently denies real-money deposit and
     withdrawal, rejects the raw ledger for a normal user, and reconciles the
     full ledger.
 
@@ -1296,29 +1414,43 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
   password reset, MFA, OAuth/OIDC, recovery codes, cookies, or refresh tokens.
   A stolen bearer token remains usable until expiry or revocation. Password
   hashes are Argon2id, but there is no rehash-on-login migration path yet: a
-  future parameter change must add one. The development session issuer must
-  stay disabled in production.
+  future parameter change must add one. The development session issuer is
+  opt-in and non-production only, and refuses the system actor and admin-role
+  accounts.
 - **Rate limiting is per process and in memory.** A multi-instance deployment
   needs a shared limiter (for example Redis) and a trusted client-IP
-  configuration. Lockout is database-backed, but it is keyed to the account,
-  not to a device or IP.
-- **KYC is a manual reviewer workflow.** There is no document, liveness,
-  sanctions, PEP, or adverse-media vendor. A `verified` flag means a compliance
-  operator recorded that decision. Withdrawals stay unavailable regardless of
-  KYC. KYC, residency, and restriction changes update current state but are not
-  written to `admin_audit_log`; that trail currently covers market and
-  resolution actions only. Production compliance needs a separate append-only
-  decision log before real-money use.
+  configuration. Lockout is database-backed and keyed to `(account, IP)`.
+  This prevents a remote attacker from locking an account everywhere, but an
+  attacker sharing or controlling the victim's egress IP can still lock that
+  pair, and a distributed attack can spread guesses across many pairs. Those
+  residual cases rely on the per-IP/per-handle limits and Argon2 cost; the
+  alternative cheap progressive delay was not implemented.
+- **KYC is a manual reviewer workflow and is enforced only in REAL.** There is
+  no document, liveness, PEP, or adverse-media vendor. A `verified` flag means a
+  compliance operator recorded that decision. PLAY deliberately does not
+  require KYC, so the live play-money mode is not a KYC-controlled environment.
+  Withdrawals stay unavailable regardless of KYC. KYC, residency, and
+  restriction changes update current state but are not written to
+  `admin_audit_log`; that trail currently covers market and resolution actions
+  only. Production compliance needs a separate append-only decision log before
+  real-money use.
+- **Sanctions are a static country list, not screening.** `sanctioned_countries`
+  is seeded with `KP`, `IR`, `SY`, and `CU` and can be changed only by the
+  owner/migration role. It does not screen names, aliases, beneficial owners,
+  PEPs, or adverse media, and it is not a substitute for a sanctions vendor.
+  Both PLAY and REAL deny a listed country as residency or trusted location.
 - **Actual location is only as trustworthy as the proxy.** PRAXIS reads the two
   configured headers (`AUTH_TRUSTED_COUNTRY_HEADER` and
   `AUTH_TRUSTED_REGION_HEADER`) and has no IP geolocation. If the edge does not
   strip client-supplied copies of those headers, a client can spoof its
-  location. A country-only US location deliberately fails closed instead of
-  falling back to the profile state.
-- **Jurisdiction policy is static seed data.** It is keyed by country, region,
-  and product, with US policy at state level. The seed is illustrative, not
-  legal advice, and a missing row is a deny. Production must replace the seed
-  after state-by-state review.
+  location. A country-only US location deliberately fails closed in REAL
+  instead of falling back to the profile state. In PLAY the country still
+  selects local-market visibility, but state/product policy is not consulted.
+- **Jurisdiction policy is static seed data and is consulted only by REAL.** It
+  is keyed by country, region, and product, with US policy at state level. The
+  seed is illustrative, not legal advice, and a missing row is a deny. PLAY
+  deliberately skips the table. Production must replace the seed after
+  state-by-state review and before enabling REAL.
 - **No real deposits, withdrawals, payouts, or payment processor.** The faucet
   is play money, `can_deposit` only gates that faucet, `can_withdraw` is always
   false, and `can_receive_payout` describes play-money settlement only. The
@@ -1343,8 +1475,11 @@ entry tampering, proves exact replay, and prints a clean reconciliation.
 
 No real-money deposits, withdrawals, payment processors, custody, external
 identity provider, OAuth/OIDC, MFA, email verification, password recovery, KYC
-vendor, sanctions screening, tax calculation, AML transaction monitoring, UI,
-country/region pages, Arabic or other localization, or AMM. The public log
+vendor, sanctions/PEP/adverse-media screening vendor, tax calculation, AML
+transaction monitoring, UI, country/region pages, Arabic or other localization,
+or AMM. PLAY does not enforce KYC or product/state jurisdiction policy; REAL
+keeps those checks implemented but is not reachable over HTTP. The sanctions
+list is a static country deny list, not a screening product. The public log
 remains public-read only, and M4 does not expose a `/quote` endpoint or a
 separate simulation engine. `can_simulate` reports whether the market is
 viewable and open; paper trading still uses the same order and ledger paths.

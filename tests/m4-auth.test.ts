@@ -2,13 +2,15 @@ import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
+  grantSignupPlayMoney,
   hashPassword,
   hashSessionToken,
   verifyPassword,
 } from "../src/auth.js";
-import type { AuthConfig } from "../src/config.js";
+import { loadAuthConfig, type AuthConfig } from "../src/config.js";
 import { closeMarket, placeOrder } from "../src/market.js";
 import { createOpenMarket } from "../src/lifecycle.js";
+import { evaluatePermissions } from "../src/permissions.js";
 import { buildServer } from "../src/server.js";
 import { postLedgerTransaction } from "../src/ledger.js";
 import {
@@ -17,13 +19,13 @@ import {
 import {
   SYSTEM_FAUCET_ACCOUNT_ID,
   SYSTEM_USER_ID,
-  appDatabaseUrl,
   bearerHeaders,
   createUser,
   issueTestToken,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 
 let ownerPool: Pool;
@@ -31,13 +33,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl });
-  appPool = new Pool({ connectionString: appDatabaseUrl });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 function key(): string {
@@ -53,7 +57,7 @@ function makeServer(options: {
   return buildServer({
     pool: appPool,
     auth: {
-      developmentIssuer: options.developmentIssuer ?? true,
+      developmentIssuer: options.developmentIssuer ?? false,
       trustedCountryHeader:
         options.trustedCountryHeader === undefined
           ? "x-praxis-country"
@@ -91,6 +95,7 @@ async function market(
     productType?: "event_contract" | "sports_contract" | "financial_contract";
     visibility?: "global" | "local";
     countryCode?: string;
+    closeTime?: string;
   } = {}
 ): Promise<string> {
   const created = await createOpenMarket(appPool, {
@@ -98,7 +103,10 @@ async function market(
     actorId: MARKET_CREATOR_BOT_ID,
     visibility: options.visibility,
     countryCode: options.countryCode,
-    spec: { productType: options.productType ?? "event_contract" },
+    spec: {
+      productType: options.productType ?? "event_contract",
+      ...(options.closeTime === undefined ? {} : { closeTime: options.closeTime }),
+    },
   });
   return created.marketId;
 }
@@ -251,7 +259,7 @@ describe("M4 authenticated identity", () => {
 
   it("stores only token hashes, revokes sessions, and rejects expired sessions", async () => {
     const user = await createUser(appPool);
-    const server = makeServer();
+    const server = makeServer({ developmentIssuer: true });
     try {
       const issued = await server.inject({
         method: "POST",
@@ -321,7 +329,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(verifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "500" },
+        payload: { amountCents: "1000" },
       });
       expect(faucet.statusCode).toBe(201);
 
@@ -335,22 +343,31 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "500",
+        availableCents: "1000",
       });
 
-      const deniedFaucet = await server.inject({
+      const unverifiedFaucet = await server.inject({
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: {
           ...bearerHeaders(unverifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "500" },
+        payload: { amountCents: "1000" },
       });
-      expect(deniedFaucet.statusCode).toBe(403);
-      expect(deniedFaucet.json()).toMatchObject({
-        error: "permission_denied",
-        message: "Verify your identity before trading.",
+      expect(unverifiedFaucet.statusCode).toBe(201);
+
+      const unverifiedWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(unverifiedToken),
+      });
+      expect(unverifiedWallet.statusCode).toBe(200);
+      expect(unverifiedWallet.json()).toMatchObject({
+        can_view_wallet: true,
+        can_deposit: true,
+        can_withdraw: false,
+        availableCents: "1000",
       });
 
       const systemToken = await authToken(SYSTEM_USER_ID);
@@ -362,6 +379,318 @@ describe("M4 authenticated identity", () => {
       expect(reconciliation.statusCode).toBe(200);
     } finally {
       await server.close();
+    }
+  });
+
+  it("rejects self-service faucet amounts that differ from the fixed grant", async () => {
+    const user = await createUser(appPool);
+    const token = await authToken(user.userId);
+    const server = makeServer();
+
+    try {
+      const mismatched = await server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: { amountCents: "999" },
+      });
+      expect(mismatched.statusCode).toBe(400);
+
+      const oversized = await server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: { amountCents: "1000000000000" },
+      });
+      expect(oversized.statusCode).toBe(400);
+
+      const wallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(token),
+      });
+      expect(wallet.json()).toMatchObject({ availableCents: "0" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("limits fixed grants per UTC day and serializes concurrent requests", async () => {
+    const user = await createUser(appPool);
+    const token = await authToken(user.userId);
+    const server = makeServer({
+      auth: { faucetGrantCents: 1_000, faucetDailyLimitCents: 1_000 },
+    });
+    const headers = bearerHeaders(token);
+    const firstKey = key();
+    const secondKey = key();
+    const requestGrant = (idempotencyKey: string) =>
+      server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: { ...headers, "idempotency-key": idempotencyKey },
+        payload: { amountCents: "1000" },
+      });
+
+    try {
+      const concurrent = await Promise.all([
+        requestGrant(firstKey),
+        requestGrant(secondKey),
+      ]);
+      expect(concurrent.map((response) => response.statusCode).sort()).toEqual([
+        201,
+        429,
+      ]);
+
+      const successfulKey =
+        concurrent[0]!.statusCode === 201 ? firstKey : secondKey;
+      const replay = await requestGrant(successfulKey);
+      expect(replay.statusCode).toBe(200);
+      expect(replay.json()).toMatchObject({ replayed: true });
+
+      const anotherGrant = await requestGrant(key());
+      expect(anotherGrant.statusCode).toBe(429);
+
+      const wallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers,
+      });
+      expect(wallet.json()).toMatchObject({ availableCents: "1000" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("does not count the signup grant toward the self-service daily cap", async () => {
+    const user = await createUser(appPool);
+    const account = await ownerPool.query<{ id: string }>(
+      `SELECT id FROM accounts
+        WHERE user_id = $1 AND account_type = 'user_cash_available'`,
+      [user.userId]
+    );
+    const client = await appPool.connect();
+    try {
+      await client.query("BEGIN");
+      await grantSignupPlayMoney(client, {
+        userId: user.userId,
+        availableAccountId: account.rows[0]!.id,
+        amountCents: 1_000,
+      });
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+
+    const token = await authToken(user.userId);
+    const server = makeServer();
+    try {
+      const grant = await server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: { amountCents: "1000" },
+      });
+      expect(grant.statusCode).toBe(201);
+
+      const wallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(token),
+      });
+      expect(wallet.json()).toMatchObject({ availableCents: "2000" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("allows only ledgered system-role grants to bypass the self-service cap", async () => {
+    const target = await createUser(appPool);
+    const systemToken = await authToken(SYSTEM_USER_ID);
+    const server = makeServer();
+    try {
+      const grants = await Promise.all(
+        [key(), key()].map((idempotencyKey) =>
+          server.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            headers: {
+              ...bearerHeaders(systemToken),
+              "idempotency-key": idempotencyKey,
+            },
+            payload: { userId: target.userId, amountCents: "1000" },
+          })
+        )
+      );
+      expect(grants.map((grant) => grant.statusCode)).toEqual([201, 201]);
+      expect(grants[0]!.json()).toMatchObject({
+        actorId: SYSTEM_USER_ID,
+        txType: "faucet_grant",
+      });
+      expect(grants[1]!.json()).toMatchObject({
+        actorId: SYSTEM_USER_ID,
+        txType: "faucet_grant",
+      });
+      const balance = await ownerPool.query<{ balance_cents: string }>(
+        `SELECT balance_cents::text
+           FROM accounts
+          WHERE user_id = $1 AND account_type = 'user_cash_available'`,
+        [target.userId]
+      );
+      expect(balance.rows[0]?.balance_cents).toBe("2000");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rate limits faucet requests separately by user and by IP", async () => {
+    const users = await Promise.all(
+      Array.from({ length: 6 }, () => createUser(appPool))
+    );
+    const userServer = makeServer({
+      auth: { faucetRateLimitPerMinute: 5 },
+    });
+
+    const userToken = await authToken(users[0]!.userId);
+    try {
+      const userAttempts = await Promise.all(
+        Array.from({ length: 6 }, (_, index) =>
+          userServer.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            remoteAddress: `192.0.2.${index + 1}`,
+            headers: {
+              ...bearerHeaders(userToken),
+              "idempotency-key": key(),
+            },
+            payload: { amountCents: "999" },
+          })
+        )
+      );
+      expect(userAttempts.map((response) => response.statusCode).sort()).toEqual([
+        400,
+        400,
+        400,
+        400,
+        400,
+        429,
+      ]);
+    } finally {
+      await userServer.close();
+    }
+
+    const ipServer = makeServer({
+      auth: { faucetRateLimitPerMinute: 5 },
+    });
+    try {
+      const ipAttempts = await Promise.all(
+        users.map(async (user) =>
+          ipServer.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            remoteAddress: "192.0.2.100",
+            headers: {
+              ...bearerHeaders(await authToken(user.userId)),
+              "idempotency-key": key(),
+            },
+            payload: { amountCents: "999" },
+          })
+        )
+      );
+      expect(ipAttempts.map((response) => response.statusCode).sort()).toEqual([
+        400,
+        400,
+        400,
+        400,
+        400,
+        429,
+      ]);
+    } finally {
+      await ipServer.close();
+    }
+  });
+
+  it("keeps the dev-session issuer opt-in and refuses privileged actors", async () => {
+    const normal = await createUser(appPool);
+    const admin = await createUser(appPool);
+    await ownerPool.query(
+      `INSERT INTO admin_roles (user_id, role) VALUES ($1, 'compliance')`,
+      [admin.userId]
+    );
+
+    const savedIssuer = process.env.AUTH_DEV_SESSION_ISSUER;
+    const savedNodeEnv = process.env.NODE_ENV;
+    try {
+      delete process.env.AUTH_DEV_SESSION_ISSUER;
+      process.env.NODE_ENV = "test";
+      expect(loadAuthConfig().developmentIssuer).toBe(false);
+      process.env.AUTH_DEV_SESSION_ISSUER = "true";
+      expect(loadAuthConfig().developmentIssuer).toBe(true);
+      process.env.NODE_ENV = "production";
+      expect(loadAuthConfig().developmentIssuer).toBe(false);
+    } finally {
+      if (savedIssuer === undefined) {
+        delete process.env.AUTH_DEV_SESSION_ISSUER;
+      } else {
+        process.env.AUTH_DEV_SESSION_ISSUER = savedIssuer;
+      }
+      if (savedNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = savedNodeEnv;
+      }
+    }
+
+    const disabled = makeServer();
+    try {
+      const refused = await disabled.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        payload: { userId: normal.userId },
+      });
+      expect(refused.statusCode).toBe(403);
+      expect(refused.json()).toMatchObject({ error: "auth_issuer_disabled" });
+    } finally {
+      await disabled.close();
+    }
+
+    const enabled = makeServer({ developmentIssuer: true });
+    try {
+      const allowed = await enabled.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        payload: { userId: normal.userId },
+      });
+      expect(allowed.statusCode).toBe(201);
+
+      const system = await enabled.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        payload: { userId: SYSTEM_USER_ID },
+      });
+      expect(system.statusCode).toBe(403);
+      expect(system.json()).toMatchObject({ error: "dev_session_forbidden" });
+
+      const adminRefused = await enabled.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        payload: { userId: admin.userId },
+      });
+      expect(adminRefused.statusCode).toBe(403);
+      expect(adminRefused.json()).toMatchObject({
+        error: "dev_session_forbidden",
+      });
+    } finally {
+      await enabled.close();
     }
   });
 });
@@ -386,6 +715,12 @@ describe("M4 first-party auth", () => {
         token: string;
         userId: string;
         handle: string;
+        playGrant: {
+          amountCents: string;
+          currency: string;
+          transactionId: string | null;
+          replayed: boolean;
+        };
         profile: {
           residencyCountry: string;
           residencyRegion: string | null;
@@ -400,6 +735,22 @@ describe("M4 first-party auth", () => {
       });
       expect(body.token.length).toBeGreaterThan(32);
       expect(JSON.stringify(body)).not.toContain("$argon2");
+      expect(body.playGrant).toMatchObject({
+        amountCents: "1000",
+        currency: "PLAY",
+        replayed: false,
+      });
+      expect(body.playGrant.transactionId).not.toBeNull();
+
+      const startingWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(body.token),
+      });
+      expect(startingWallet.json()).toMatchObject({
+        availableCents: "1000",
+        currency: "PLAY",
+      });
 
       const credentials = await ownerPool.query<{ password_hash: string }>(
         `SELECT password_hash FROM user_credentials WHERE user_id = $1`,
@@ -495,7 +846,84 @@ describe("M4 first-party auth", () => {
     }
   });
 
-  it("locks an account after repeated failures and resets on success", async () => {
+  it("replays the signup play grant without double-crediting", async () => {
+    const server = makeServer();
+    const password = "correct horse battery staple";
+    try {
+      const signup = await server.inject({
+        method: "POST",
+        url: "/v1/auth/signup",
+        payload: { handle: "grant_replay_user", password },
+      });
+      expect(signup.statusCode).toBe(201);
+      const body = signup.json() as {
+        userId: string;
+        playGrant: { amountCents: string; transactionId: string };
+      };
+
+      const account = await ownerPool.query<{ id: string }>(
+        `SELECT id FROM accounts
+          WHERE user_id = $1 AND account_type = 'user_cash_available'`,
+        [body.userId]
+      );
+      expect(account.rows[0]?.id).toBeTruthy();
+      const balanceBefore = await ownerPool.query<{ balance_cents: string }>(
+        `SELECT balance_cents::text FROM accounts WHERE id = $1`,
+        [account.rows[0]!.id]
+      );
+
+      const client = await appPool.connect();
+      try {
+        await client.query("BEGIN");
+        const replay = await grantSignupPlayMoney(client, {
+          userId: body.userId,
+          availableAccountId: account.rows[0]!.id,
+          amountCents: 1_000,
+        });
+        await client.query("COMMIT");
+        expect(replay).toMatchObject({
+          amountCents: "1000",
+          transactionId: body.playGrant.transactionId,
+          replayed: true,
+        });
+      } finally {
+        client.release();
+      }
+
+      const balanceAfter = await ownerPool.query<{ balance_cents: string }>(
+        `SELECT balance_cents::text FROM accounts WHERE id = $1`,
+        [account.rows[0]!.id]
+      );
+      expect(balanceAfter.rows[0]?.balance_cents).toBe(
+        balanceBefore.rows[0]?.balance_cents
+      );
+
+      const entries = await ownerPool.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM ledger_entries WHERE account_id = $1`,
+        [account.rows[0]!.id]
+      );
+      expect(entries.rows[0]?.count).toBe("1");
+
+      const conflictClient = await appPool.connect();
+      try {
+        await conflictClient.query("BEGIN");
+        await expect(
+          grantSignupPlayMoney(conflictClient, {
+            userId: body.userId,
+            availableAccountId: account.rows[0]!.id,
+            amountCents: 2_000,
+          })
+        ).rejects.toMatchObject({ code: "idempotency_conflict" });
+        await conflictClient.query("ROLLBACK");
+      } finally {
+        conflictClient.release();
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("locks one account and IP pair without locking the account everywhere", async () => {
     const server = makeServer({
       auth: { loginMaxFailures: 3, lockoutSeconds: 3600 },
     });
@@ -513,11 +941,14 @@ describe("M4 first-party auth", () => {
       });
       expect(signup.statusCode).toBe(201);
       const userId = (signup.json() as { userId: string }).userId;
+      const attackerIp = "203.0.113.10";
+      const ownerIp = "203.0.113.11";
 
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const failed = await server.inject({
           method: "POST",
           url: "/v1/auth/login",
+          remoteAddress: attackerIp,
           payload: { handle: "lockout_user", password: "wrong password" },
         });
         expect(failed.statusCode).toBe(401);
@@ -527,46 +958,72 @@ describe("M4 first-party auth", () => {
       const lockedOut = await server.inject({
         method: "POST",
         url: "/v1/auth/login",
+        remoteAddress: attackerIp,
         payload: { handle: "lockout_user", password },
       });
       expect(lockedOut.statusCode).toBe(401);
       expect(lockedOut.json()).toMatchObject({ error: "invalid_credentials" });
 
-      const locked = await ownerPool.query<{
-        failed_login_attempts: number;
+      const lockedBucket = await ownerPool.query<{
+        failed_attempts: number;
         locked_until: Date | null;
       }>(
-        `SELECT failed_login_attempts, locked_until
-           FROM user_credentials WHERE user_id = $1`,
-        [userId]
+        `SELECT failed_attempts, locked_until
+           FROM login_failure_buckets
+          WHERE user_id = $1 AND ip = $2::inet`,
+        [userId, attackerIp]
       );
-      expect(locked.rows[0]?.failed_login_attempts).toBe(3);
-      expect(locked.rows[0]?.locked_until).not.toBeNull();
+      expect(lockedBucket.rows[0]?.failed_attempts).toBe(3);
+      expect(lockedBucket.rows[0]?.locked_until).not.toBeNull();
 
-      // Simulate the lock elapsing without slowing the suite down.
+      // The same account from another address is not locked: an attacker
+      // cannot deny the owner's login by burning the counter from elsewhere.
+      const fromOwnerIp = await server.inject({
+        method: "POST",
+        url: "/v1/auth/login",
+        remoteAddress: ownerIp,
+        payload: { handle: "lockout_user", password },
+      });
+      expect(fromOwnerIp.statusCode).toBe(200);
+
+      const ownerBucket = await ownerPool.query<{
+        failed_attempts: number;
+        locked_until: Date | null;
+      }>(
+        `SELECT failed_attempts, locked_until
+           FROM login_failure_buckets
+          WHERE user_id = $1 AND ip = $2::inet`,
+        [userId, ownerIp]
+      );
+      expect(ownerBucket.rows[0]?.failed_attempts).toBe(0);
+      expect(ownerBucket.rows[0]?.locked_until).toBeNull();
+
+      // Simulate the attacker's lock elapsing without slowing the suite down.
       await ownerPool.query(
-        `UPDATE user_credentials
+        `UPDATE login_failure_buckets
             SET locked_until = clock_timestamp() - interval '1 second'
-          WHERE user_id = $1`,
-        [userId]
+          WHERE user_id = $1 AND ip = $2::inet`,
+        [userId, attackerIp]
       );
 
       const afterLock = await server.inject({
         method: "POST",
         url: "/v1/auth/login",
+        remoteAddress: attackerIp,
         payload: { handle: "lockout_user", password },
       });
       expect(afterLock.statusCode).toBe(200);
 
       const reset = await ownerPool.query<{
-        failed_login_attempts: number;
+        failed_attempts: number;
         locked_until: Date | null;
       }>(
-        `SELECT failed_login_attempts, locked_until
-           FROM user_credentials WHERE user_id = $1`,
-        [userId]
+        `SELECT failed_attempts, locked_until
+           FROM login_failure_buckets
+          WHERE user_id = $1 AND ip = $2::inet`,
+        [userId, attackerIp]
       );
-      expect(reset.rows[0]?.failed_login_attempts).toBe(0);
+      expect(reset.rows[0]?.failed_attempts).toBe(0);
       expect(reset.rows[0]?.locked_until).toBeNull();
     } finally {
       await server.close();
@@ -739,7 +1196,7 @@ describe("M4 first-party auth", () => {
 });
 
 describe("M4 KYC and jurisdiction permissions", () => {
-  it("denies trading before KYC and accepts a compliance verification", async () => {
+  it("trades without KYC in PLAY while REAL keeps the KYC gate", async () => {
     const user = await createUser(appPool, { verified: false });
     const reviewer = await createUser(appPool);
     await fund(user, 10_000n);
@@ -749,23 +1206,23 @@ describe("M4 KYC and jurisdiction permissions", () => {
     const server = makeServer();
 
     try {
-      const before = await server.inject({
+      const play = await server.inject({
         method: "GET",
         url: `/v1/markets/${marketId}/eligibility`,
         headers: bearerHeaders(userToken),
       });
-      expect(before.statusCode).toBe(200);
-      expect(before.json()).toMatchObject({
+      expect(play.json()).toMatchObject({
+        permission_mode: "play",
         kyc_status: "unverified",
-        eligibility: "kyc_required",
+        eligibility: "eligible",
         can_view_market: true,
         can_simulate: true,
-        can_trade: false,
-        can_deposit: false,
+        can_trade: true,
+        can_deposit: true,
         can_view_wallet: true,
       });
 
-      const deniedOrder = await server.inject({
+      const playOrder = await server.inject({
         method: "POST",
         url: "/v1/orders",
         headers: {
@@ -780,22 +1237,33 @@ describe("M4 KYC and jurisdiction permissions", () => {
           quantity: "1",
         },
       });
-      expect(deniedOrder.statusCode).toBe(403);
-      expect(deniedOrder.json()).toMatchObject({
-        error: "permission_denied",
-        message: "Verify your identity before trading.",
-      });
+      expect(playOrder.statusCode).toBe(201);
 
-      const unauthorizedKyc = await server.inject({
+      const realBeforeKyc = await evaluatePermissions(appPool, {
+        userId: user.userId,
+        marketId,
+        mode: "real",
+      });
+      expect(realBeforeKyc).toMatchObject({
+        permission_mode: "real",
+        kyc_status: "unverified",
+        eligibility: "kyc_required",
+        can_trade: false,
+        can_deposit: false,
+        can_receive_payout: false,
+      });
+      expect(realBeforeKyc.restriction_reason).toBe(
+        "Verify your identity before trading."
+      );
+
+      const selfKyc = await server.inject({
         method: "PATCH",
         url: `/v1/admin/users/${user.userId}/kyc`,
         headers: bearerHeaders(userToken),
         payload: { kycStatus: "verified" },
       });
-      expect(unauthorizedKyc.statusCode).toBe(403);
-      expect(unauthorizedKyc.json()).toMatchObject({
-        error: "admin_role_required",
-      });
+      expect(selfKyc.statusCode).toBe(403);
+      expect(selfKyc.json()).toMatchObject({ error: "admin_role_required" });
 
       await ownerPool.query(
         `INSERT INTO admin_roles (user_id, role) VALUES ($1, 'compliance')`,
@@ -805,274 +1273,188 @@ describe("M4 KYC and jurisdiction permissions", () => {
         method: "PATCH",
         url: `/v1/admin/users/${user.userId}/kyc`,
         headers: bearerHeaders(reviewerToken),
-        payload: { kycStatus: "verified", residencyCountry: "US" },
+        payload: {
+          kycStatus: "verified",
+          residencyCountry: "US",
+          residencyRegion: "NV",
+        },
       });
       expect(verified.statusCode).toBe(200);
-      expect(verified.json()).toMatchObject({
-        kycStatus: "verified",
-        residencyCountry: "US",
+      expect(verified.json()).toMatchObject({ kycStatus: "verified" });
+
+      const realAfterKyc = await evaluatePermissions(appPool, {
+        userId: user.userId,
+        marketId,
+        mode: "real",
+      });
+      expect(realAfterKyc).toMatchObject({
+        kyc_status: "verified",
+        eligibility: "eligible",
+        can_trade: true,
+        can_deposit: true,
       });
 
-      const acceptedOrder = await server.inject({
-        method: "POST",
-        url: "/v1/orders",
-        headers: {
-          ...bearerHeaders(userToken),
-          "idempotency-key": key(),
-        },
-        payload: {
-          marketId,
-          side: "buy",
-          outcome: "YES",
-          priceCents: 60,
-          quantity: "1",
-        },
-      });
-      expect(acceptedOrder.statusCode).toBe(201);
-
-      const changedResidency = await server.inject({
+      const moved = await server.inject({
         method: "PATCH",
         url: "/v1/me/profile",
         headers: bearerHeaders(userToken),
         payload: { residencyCountry: "GB" },
       });
-      expect(changedResidency.statusCode).toBe(200);
-      expect(changedResidency.json()).toMatchObject({
+      expect(moved.statusCode).toBe(200);
+      expect(moved.json()).toMatchObject({
         residencyCountry: "GB",
         kycStatus: "unverified",
       });
 
-      const afterMove = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${marketId}/eligibility`,
-        headers: bearerHeaders(userToken),
+      const playAfterMove = await evaluatePermissions(appPool, {
+        userId: user.userId,
+        marketId,
+        mode: "play",
       });
-      expect(afterMove.json()).toMatchObject({
-        can_trade: false,
-        eligibility: "kyc_required",
-      });
-    } finally {
-      await server.close();
-    }
-  });
-
-  it("checks residency, product policy, and trusted actual location", async () => {
-    const usUser = await createUser(appPool);
-    const financialUser = await createUser(appPool, {
-      residencyCountry: "FR",
-    });
-    const sanctionedUser = await createUser(appPool, {
-      residencyCountry: "KP",
-    });
-    const usToken = await authToken(usUser.userId);
-    const financialToken = await authToken(financialUser.userId);
-    const sanctionedToken = await authToken(sanctionedUser.userId);
-    const eventMarket = await market();
-    const financialMarket = await market({ productType: "financial_contract" });
-    const server = makeServer();
-
-    try {
-      const allowed = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: bearerHeaders(usToken),
-      });
-      expect(allowed.json()).toMatchObject({
+      expect(playAfterMove).toMatchObject({
+        eligibility: "eligible",
         can_trade: true,
-        product_type: "event_contract",
-        residency_country: "US",
       });
 
-      const productDenied = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${financialMarket}/eligibility`,
-        headers: bearerHeaders(financialToken),
+      const realAfterMove = await evaluatePermissions(appPool, {
+        userId: user.userId,
+        marketId,
+        mode: "real",
       });
-      expect(productDenied.json()).toMatchObject({
+      expect(realAfterMove).toMatchObject({
+        eligibility: "kyc_required",
         can_trade: false,
-        product_type: "financial_contract",
-        residency_country: "FR",
       });
-      expect((productDenied.json() as { restriction_reason: string }).restriction_reason)
-        .toContain("FR");
-
-      const sanctioned = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: bearerHeaders(sanctionedToken),
-      });
-      expect(sanctioned.json()).toMatchObject({
-        can_trade: false,
-        residency_country: "KP",
-        eligibility: "restricted",
-      });
-
-      const locationDenied = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: {
-          ...bearerHeaders(usToken),
-          "x-praxis-country": "KP",
-        },
-      });
-      expect(locationDenied.json()).toMatchObject({
-        can_trade: false,
-        residency_country: "US",
-        location_country: "KP",
-      });
-
-      const untrustedServer = makeServer({ trustedCountryHeader: null });
-      try {
-        const ignored = await untrustedServer.inject({
-          method: "GET",
-          url: `/v1/markets/${eventMarket}/eligibility`,
-          headers: {
-            ...bearerHeaders(usToken),
-            "x-praxis-country": "KP",
-          },
-        });
-        expect(ignored.json()).toMatchObject({
-          can_trade: true,
-          location_country: null,
-        });
-      } finally {
-        await untrustedServer.close();
-      }
     } finally {
       await server.close();
     }
   });
 
-  it("keys US policy by state and fails closed without a state", async () => {
+  it("ignores state and product policy in PLAY while REAL enforces both", async () => {
+    const california = await createUser(appPool, { residencyRegion: "CA" });
+    const nevada = await createUser(appPool, { residencyRegion: "NV" });
     const noState = await createUser(appPool, {
       residencyCountry: "US",
       residencyRegion: null,
     });
-    const nevada = await createUser(appPool, { residencyRegion: "NV" });
-    const california = await createUser(appPool, { residencyRegion: "CA" });
+    const french = await createUser(appPool, { residencyCountry: "FR" });
     const british = await createUser(appPool, { residencyCountry: "GB" });
-    const noStateToken = await authToken(noState.userId);
-    const nevadaToken = await authToken(nevada.userId);
-    const californiaToken = await authToken(california.userId);
-    const britishToken = await authToken(british.userId);
     const eventMarket = await market();
     const financialMarket = await market({ productType: "financial_contract" });
     const server = makeServer();
 
     try {
-      const missingState = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: bearerHeaders(noStateToken),
-      });
-      expect(missingState.json()).toMatchObject({
-        residency_country: "US",
-        residency_region: null,
-        can_trade: false,
-        eligibility: "restricted",
-      });
-      expect(
-        (missingState.json() as { restriction_reason: string }).restriction_reason
-      ).toContain("US");
+      const californiaToken = await authToken(california.userId);
+      const frenchToken = await authToken(french.userId);
+      const noStateToken = await authToken(noState.userId);
+      for (const token of [californiaToken, frenchToken, noStateToken]) {
+        const play = await server.inject({
+          method: "GET",
+          url: `/v1/markets/${financialMarket}/eligibility`,
+          headers: bearerHeaders(token),
+        });
+        expect(play.json()).toMatchObject({
+          permission_mode: "play",
+          can_trade: true,
+          eligibility: "eligible",
+        });
+      }
 
-      const nevadaEvent = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: bearerHeaders(nevadaToken),
+      const realCalifornia = await evaluatePermissions(appPool, {
+        userId: california.userId,
+        marketId: financialMarket,
+        mode: "real",
       });
-      expect(nevadaEvent.json()).toMatchObject({
-        residency_region: "NV",
-        can_trade: true,
-      });
-
-      const nevadaFinancial = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${financialMarket}/eligibility`,
-        headers: bearerHeaders(nevadaToken),
-      });
-      expect(nevadaFinancial.json()).toMatchObject({ can_trade: true });
-
-      const californiaFinancial = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${financialMarket}/eligibility`,
-        headers: bearerHeaders(californiaToken),
-      });
-      expect(californiaFinancial.json()).toMatchObject({
+      expect(realCalifornia).toMatchObject({
         residency_region: "CA",
+        product_type: "financial_contract",
         can_trade: false,
         eligibility: "restricted",
       });
-      expect(
-        (californiaFinancial.json() as { restriction_reason: string })
-          .restriction_reason
-      ).toContain("US-CA");
+      expect(realCalifornia.restriction_reason).toContain("US-CA");
 
-      const britishEvent = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: bearerHeaders(britishToken),
+      const realNevada = await evaluatePermissions(appPool, {
+        userId: nevada.userId,
+        marketId: financialMarket,
+        mode: "real",
       });
-      expect(britishEvent.json()).toMatchObject({
-        residency_country: "GB",
+      expect(realNevada).toMatchObject({ can_trade: true });
+
+      const realNoState = await evaluatePermissions(appPool, {
+        userId: noState.userId,
+        marketId: eventMarket,
+        mode: "real",
+      });
+      expect(realNoState).toMatchObject({
         residency_region: null,
-        can_trade: true,
+        can_trade: false,
+        eligibility: "restricted",
       });
+      expect(realNoState.restriction_reason).toContain("US");
 
-      const actualStateDenied = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${financialMarket}/eligibility`,
-        headers: {
-          ...bearerHeaders(nevadaToken),
-          "x-praxis-country": "US",
-          "x-praxis-region": "CA",
-        },
+      const realFrench = await evaluatePermissions(appPool, {
+        userId: french.userId,
+        marketId: financialMarket,
+        mode: "real",
       });
-      expect(actualStateDenied.json()).toMatchObject({
-        residency_region: "NV",
+      expect(realFrench).toMatchObject({
+        product_type: "financial_contract",
+        can_trade: false,
+      });
+      expect(realFrench.restriction_reason).toContain("FR");
+
+      const realBritish = await evaluatePermissions(appPool, {
+        userId: british.userId,
+        marketId: eventMarket,
+        mode: "real",
+      });
+      expect(realBritish).toMatchObject({ can_trade: true });
+
+      const realLocationDenied = await evaluatePermissions(appPool, {
+        userId: nevada.userId,
+        marketId: financialMarket,
+        mode: "real",
+        locationCountry: "US",
+        locationRegion: "CA",
+      });
+      expect(realLocationDenied).toMatchObject({
         location_region: "CA",
         effective_region: "CA",
         can_trade: false,
       });
 
-      const actualStateAllowed = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: {
-          ...bearerHeaders(nevadaToken),
-          "x-praxis-country": "US",
-          "x-praxis-region": "US-CA",
-        },
+      const playLocationIgnored = await evaluatePermissions(appPool, {
+        userId: nevada.userId,
+        marketId: financialMarket,
+        mode: "play",
+        locationCountry: "US",
+        locationRegion: "CA",
       });
-      expect(actualStateAllowed.json()).toMatchObject({
-        location_region: "CA",
+      expect(playLocationIgnored).toMatchObject({
+        permission_mode: "play",
         effective_region: "CA",
         can_trade: true,
       });
 
-      const countryOnly = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: {
-          ...bearerHeaders(nevadaToken),
-          "x-praxis-country": "US",
-        },
+      const countryOnly = await evaluatePermissions(appPool, {
+        userId: nevada.userId,
+        marketId: eventMarket,
+        mode: "real",
+        locationCountry: "US",
       });
-      expect(countryOnly.json()).toMatchObject({
-        location_country: "US",
+      expect(countryOnly).toMatchObject({
         location_region: null,
         effective_region: null,
         can_trade: false,
       });
 
-      const regionWithoutCountry = await server.inject({
-        method: "GET",
-        url: `/v1/markets/${eventMarket}/eligibility`,
-        headers: {
-          ...bearerHeaders(nevadaToken),
-          "x-praxis-region": "NV",
-        },
+      const regionWithoutCountry = await evaluatePermissions(appPool, {
+        userId: nevada.userId,
+        marketId: eventMarket,
+        mode: "real",
+        locationRegion: "CA",
       });
-      expect(regionWithoutCountry.json()).toMatchObject({
+      expect(regionWithoutCountry).toMatchObject({
         location_country: null,
         location_region: null,
         can_trade: true,
@@ -1085,18 +1467,84 @@ describe("M4 KYC and jurisdiction permissions", () => {
            VALUES ('US', '*', 'event_contract', TRUE, 'not allowed')`
         )
       ).rejects.toThrow();
+    } finally {
+      await server.close();
+    }
+  });
 
-      const moved = await server.inject({
-        method: "PATCH",
-        url: "/v1/me/profile",
-        headers: bearerHeaders(nevadaToken),
-        payload: { residencyRegion: "CA" },
+  it("denies sanctioned countries in PLAY and REAL from residency or location", async () => {
+    const sanctionedUser = await createUser(appPool, { residencyCountry: "KP" });
+    const usUser = await createUser(appPool);
+    const marketId = await market();
+    const sanctionedToken = await authToken(sanctionedUser.userId);
+    const usToken = await authToken(usUser.userId);
+    const server = makeServer();
+
+    try {
+      const list = await ownerPool.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM sanctioned_countries`
+      );
+      expect(Number(list.rows[0]?.count)).toBeGreaterThanOrEqual(4);
+
+      const playSanctioned = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/eligibility`,
+        headers: bearerHeaders(sanctionedToken),
       });
-      expect(moved.statusCode).toBe(200);
-      expect(moved.json()).toMatchObject({
-        residencyRegion: "CA",
-        kycStatus: "unverified",
+      expect(playSanctioned.json()).toMatchObject({
+        permission_mode: "play",
+        residency_country: "KP",
+        can_trade: false,
+        can_deposit: false,
+        eligibility: "restricted",
       });
+      expect(
+        (playSanctioned.json() as { restriction_reason: string })
+          .restriction_reason
+      ).toContain("KP");
+
+      const realSanctioned = await evaluatePermissions(appPool, {
+        userId: sanctionedUser.userId,
+        marketId,
+        mode: "real",
+      });
+      expect(realSanctioned).toMatchObject({
+        can_trade: false,
+        eligibility: "restricted",
+      });
+      expect(realSanctioned.restriction_reason).toContain("KP");
+
+      const locationDenied = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/eligibility`,
+        headers: {
+          ...bearerHeaders(usToken),
+          "x-praxis-country": "KP",
+        },
+      });
+      expect(locationDenied.json()).toMatchObject({
+        residency_country: "US",
+        location_country: "KP",
+        can_trade: false,
+      });
+
+      const realLocationDenied = await evaluatePermissions(appPool, {
+        userId: usUser.userId,
+        marketId,
+        mode: "real",
+        locationCountry: "KP",
+      });
+      expect(realLocationDenied).toMatchObject({ can_trade: false });
+
+      const morocco = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/eligibility`,
+        headers: {
+          ...bearerHeaders(usToken),
+          "x-praxis-country": "MA",
+        },
+      });
+      expect(morocco.json()).toMatchObject({ can_trade: true });
     } finally {
       await server.close();
     }
@@ -1202,14 +1650,21 @@ describe("M4 KYC and jurisdiction permissions", () => {
         url: `/v1/markets/${localMarket}/eligibility`,
         headers: bearerHeaders(token),
       });
-      expect(hidden.json()).toMatchObject({
-        can_view_market: false,
-        can_simulate: false,
-        can_trade: false,
-        eligibility: "unavailable",
+      const missingMarketId = randomUUID();
+      const missing = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${missingMarketId}/eligibility`,
+        headers: bearerHeaders(token),
       });
-      expect((hidden.json() as { restriction_reason: string }).restriction_reason)
-        .toContain("MA");
+      expect(hidden.statusCode).toBe(404);
+      expect(hidden.json()).toMatchObject({
+        error: "market_not_found",
+        message: `Market ${localMarket} was not found`,
+      });
+      expect(missing.json()).toMatchObject({
+        error: "market_not_found",
+        message: `Market ${missingMarketId} was not found`,
+      });
 
       const hiddenBook = await server.inject({
         method: "GET",
@@ -1217,6 +1672,20 @@ describe("M4 KYC and jurisdiction permissions", () => {
         headers: bearerHeaders(token),
       });
       expect(hiddenBook.statusCode).toBe(403);
+
+      const hiddenLog = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${localMarket}/log`,
+        headers: bearerHeaders(token),
+      });
+      expect(hiddenLog.statusCode).toBe(403);
+
+      const hiddenLogVerification = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${localMarket}/log/verify`,
+        headers: bearerHeaders(token),
+      });
+      expect(hiddenLogVerification.statusCode).toBe(403);
 
       const travelling = await server.inject({
         method: "GET",
@@ -1518,6 +1987,52 @@ describe("M4 risk and lifecycle gates", () => {
       });
       expect(denied.statusCode).toBe(422);
       expect(denied.json()).toMatchObject({ error: "market_not_open" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects orders after scheduled close_time before the tick changes status", async () => {
+    const user = await createUser(appPool);
+    await fund(user);
+    const token = await authToken(user.userId);
+    const closeAt = Date.now() + 2_000;
+    const marketId = await market({ closeTime: new Date(closeAt).toISOString() });
+    const server = makeServer();
+
+    try {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(0, closeAt - Date.now() + 100))
+      );
+      const response = await server.inject({
+        method: "POST",
+        url: "/v1/orders",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: {
+          marketId,
+          side: "buy",
+          outcome: "YES",
+          priceCents: 60,
+          quantity: "1",
+        },
+      });
+      expect(response.statusCode).not.toBe(201);
+
+      await expect(
+        appPool.query(
+          `INSERT INTO orders
+             (user_id, market_id, side, outcome, price_cents, quantity,
+              remaining_quantity, fee_bps, placement_actor_id,
+              placement_idempotency_key)
+           SELECT $1, m.id, 'buy', 'YES', 60, 1, 1, m.taker_fee_bps, $1, $3
+             FROM markets m
+            WHERE m.id = $2`,
+          [user.userId, marketId, key()]
+        )
+      ).rejects.toMatchObject({ constraint: "orders_market_not_open" });
     } finally {
       await server.close();
     }

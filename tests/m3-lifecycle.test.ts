@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Pool } from "pg";
+import { Pool, type PoolClient } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   closeMarket,
@@ -26,12 +26,12 @@ import { reconcile } from "../src/reconcile.js";
 import { buildServer } from "../src/server.js";
 import {
   SYSTEM_USER_ID,
-  appDatabaseUrl,
   bearerHeaders,
   issueTestToken,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 import { createFundedUsers } from "./m2-helpers.js";
 import {
@@ -47,17 +47,59 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 30 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 30 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 30 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 30 });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 function key(): string {
   return randomUUID();
+}
+
+function pauseAfterCancellationPrice(pool: Pool): {
+  pool: Pool;
+  priced: Promise<void>;
+  resume: () => void;
+} {
+  let markPriced!: () => void;
+  let resumePricing!: () => void;
+  const priced = new Promise<void>((resolve) => {
+    markPriced = resolve;
+  });
+  const resumePromise = new Promise<void>((resolve) => {
+    resumePricing = resolve;
+  });
+  const gatedPool = {
+    async connect() {
+      const client = await pool.connect();
+      const originalQuery = client.query.bind(client) as (
+        text: string,
+        values?: unknown[]
+      ) => Promise<unknown>;
+      const query = async (text: string, values?: unknown[]) => {
+        const result = await originalQuery(text, values);
+        if (text.includes("cancellation_price(")) {
+          markPriced();
+          await resumePromise;
+        }
+        return result;
+      };
+      return new Proxy(client, {
+        get(target, property, receiver) {
+          if (property === "query") return query;
+          if (property === "release") return target.release.bind(target);
+          return Reflect.get(target, property, receiver);
+        },
+      }) as PoolClient;
+    },
+  } as unknown as Pool;
+  return { pool: gatedPool, priced, resume: resumePricing };
 }
 
 function symbol(): string {
@@ -1168,6 +1210,77 @@ describe("M3 hardening", () => {
     });
     expect(untradedFinal.result.settlement.settlementPriceCents).toBe(47);
     expect(untradedFinal.result.settlement.totalPairs).toBe("0");
+  });
+
+  it("serializes an emergency VOID price snapshot with concurrent orders", async () => {
+    const [initialNo, initialYes, nextNo, nextYes] = await fund(4);
+    const marketId = await makeOpen({
+      cancellationRule: "last_trade_before_close",
+      lastTradeFallbackPriceCents: 50,
+    });
+    await placeOrder(appPool, {
+      actorId: initialNo!.userId,
+      idempotencyKey: key(),
+      marketId,
+      side: "buy",
+      outcome: "NO",
+      priceCents: 40,
+      quantity: 1n,
+    });
+    await placeOrder(appPool, {
+      actorId: initialYes!.userId,
+      idempotencyKey: key(),
+      marketId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 60,
+      quantity: 1n,
+    });
+
+    const gate = pauseAfterCancellationPrice(appPool);
+    const voidPromise = emergencyVoid(gate.pool, {
+      actorId: DISPUTE_REVIEWER_BOT_ID,
+      idempotencyKey: key(),
+      marketId,
+      reason: "Concurrent order regression",
+    });
+    await gate.priced;
+
+    const nextTrade = (async () => {
+      await placeOrder(appPool, {
+        actorId: nextNo!.userId,
+        idempotencyKey: key(),
+        marketId,
+        side: "buy",
+        outcome: "NO",
+        priceCents: 30,
+        quantity: 1n,
+      });
+      await placeOrder(appPool, {
+        actorId: nextYes!.userId,
+        idempotencyKey: key(),
+        marketId,
+        side: "buy",
+        outcome: "YES",
+        priceCents: 70,
+        quantity: 1n,
+      });
+      return true;
+    })().catch(() => false);
+
+    const completedBeforeVoid = await Promise.race([
+      nextTrade,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1_000)),
+    ]);
+    gate.resume();
+    const [voidResult, tradeAccepted] = await Promise.all([
+      voidPromise,
+      nextTrade,
+    ]);
+
+    expect(completedBeforeVoid).toBeNull();
+    expect(tradeAccepted).toBe(false);
+    expect(voidResult.result.settlement.settlementPriceCents).toBe(60);
   });
 });
 

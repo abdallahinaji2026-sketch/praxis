@@ -1,7 +1,7 @@
 import { LedgerError } from "./ledger.js";
 
 export class RateLimitError extends LedgerError {
-  constructor() {
+  constructor(public readonly retryAfterSeconds = 60) {
     super("Too many attempts. Try again later.", "rate_limited", 429);
   }
 }

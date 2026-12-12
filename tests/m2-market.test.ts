@@ -17,10 +17,10 @@ import { reconcile } from "../src/reconcile.js";
 import { MarketNotOpenError } from "../src/marketErrors.js";
 import {
   SYSTEM_USER_ID,
-  appDatabaseUrl,
-  ownerDatabaseUrl,
   resetAndMigrate,
+  getTestDatabaseUrls,
   type TestUser,
+  cleanupTestDatabase,
 } from "./helpers.js";
 import { createFundedUsers, snapshotMarket } from "./m2-helpers.js";
 import {
@@ -34,13 +34,15 @@ let appPool: Pool;
 
 beforeAll(async () => {
   await resetAndMigrate();
-  ownerPool = new Pool({ connectionString: ownerDatabaseUrl, max: 60 });
-  appPool = new Pool({ connectionString: appDatabaseUrl, max: 60 });
+  const dbUrls = getTestDatabaseUrls();
+  ownerPool = new Pool({ connectionString: dbUrls.ownerDatabaseUrl, max: 60 });
+  appPool = new Pool({ connectionString: dbUrls.appDatabaseUrl, max: 60 });
 });
 
 afterAll(async () => {
   await ownerPool.end();
   await appPool.end();
+  await cleanupTestDatabase();
 });
 
 async function makeMarket(
@@ -1004,7 +1006,7 @@ describe("concurrency and scale", () => {
     const report = await reconcile(appPool);
     expect(report.ok).toBe(true);
     expect(report.bookViolations).toEqual([]);
-  });
+  }, 120_000);
 
 });
 
