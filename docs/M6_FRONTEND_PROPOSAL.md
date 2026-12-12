@@ -1,421 +1,212 @@
-# M6 Frontend Proposal: Playable Play-Money Web Application
+# M6 Proposal: PRAXIS Play-Money Web Application
 
-**Status:** Proposal only. No code written for M6. Approval gate document.  
-**Scope Owner:** PRAXIS Frontend & Supporting Realtime APIs. Play money (`PLAY`) only.  
-**Reference Designs:** `docs/design/Market page.png`, `docs/design/Market list.png`
-
----
-
-## 1. Executive Summary & Objective
-
-Milestone 5 established the read architecture for PRAXIS:
-- Category/tag-filtered market catalogue with stable cursor pagination;
-- Real-time implied probability derived from the effective executable book midpoint;
-- Zero-leak executed trade price history with documented time buckets;
-- Side-effect-free, exact-matching quote engine (`POST /v1/markets/:marketId/quote`);
-- Cryptographically verifiable public resolution log (`GET /v1/markets/:marketId/log` and `/verify`).
-
-**Milestone 6 (M6)** introduces a fully playable, responsive, dark-mode play-money web application running directly against the PRAXIS backend APIs. It turns the M5 engine into an interactive prediction market experience where users can discover markets, inspect live depth and trade history, evaluate indicative quotes, execute trades with instant feedback, track their portfolio, and inspect cryptographic resolution proofs.
-
-Per specifications, this proposal outlines:
-1. Stack choice and rationale;
-2. Comprehensive list of backend API gaps and proposed contracts;
-3. Screen list in build order, beginning with the **Market Detail Page**;
-4. Concrete design for exposing the **Public Resolution Log as visible cryptographic proof**;
-5. Rigorous testing plan (API tests and Playwright end-to-end flows);
-6. Step-by-step estimated delivery schedule where every milestone ends in a clickable demo.
+**Status:** Proposal only. No application or frontend code is authorized by this document.
+**Scope:** Login-first browser experience using the existing M5 APIs plus the specific backend work listed below.
+**Design references:** [Market list](design/Market%20list.png) and [Market page](design/Market%20page.png). Keep their dark, compact visual style; the unsupported controls and claims in the mockups are not part of M6.
 
 ---
 
-## 2. Technology Stack Choice & Rationale
+## 1. Product and technical boundaries
 
-| Layer | Selection | Justification |
-| :--- | :--- | :--- |
-| **Framework & Build** | **Vite + React 19 + TypeScript** | Instant HMR development cycles, minimal overhead, small bundle footprint. Fast build times and native ESM output. No unnecessary SSR server tier needed for this play-money application. |
-| **Styling & Theme** | **Tailwind CSS v4 + Radix UI Primitives** | Matches the dark financial terminal aesthetics shown in `docs/design/Market page.png` and `docs/design/Market list.png` (deep slate `#0c0e14`, vibrant mint `#00d084` for YES/bids, neon coral `#ff4d6a` for NO/asks, crisp typography). Headless, accessible primitives for popovers, tooltips, dialogs, and tabs. |
-| **State & Server Sync** | **TanStack Query (React Query v5)** | Declarative server state management, query caching, background polling, automatic stale-while-revalidate, and effortless integration with Server-Sent Events (SSE) for live market updates. |
-| **Charts** | **Lightweight Charts (TradingView) / Custom SVG** | High-performance Canvas/SVG charting that renders crisp probability curves (`1D`, `7D`, `1M`, `All`) with responsive crosshairs and zero layout shift. Matches the smooth YES probability line in `Market page.png`. |
-| **Icons & Micro-animations** | **Lucide React** | Lightweight, clean icon set matching modern trading interfaces (arrows, shields, external links, indicators). |
-| **E2E Testing** | **Playwright Test** | Fast, cross-browser browser automation with built-in tracing, video capture, and robust waiting strategies for asynchronous quote updates, order execution, and settlement flows. |
+- Every browser visitor must log in or sign up before seeing a market page. `/` redirects to login; after authentication, return to the requested page. Login and signup are the only normal unauthenticated browser screens.
+- This is a play-money demo. Show **PLAY MONEY — no cash value** in the application shell and near order confirmation and balances. Do not imply that balances can be deposited or withdrawn.
+- Build the screens around the actual M5 market states, limit-order API, history limits, and lifecycle data below. Do not add a control the backend cannot honor.
+- Use bounded polling first. Do not add SSE, replay buffers, market images, or an activity ticker in M6.
+- Enforce market visibility on the server for every market list, polling feed, and market-specific read. A hidden market must not leak its ID, title, trades, book, history, or log to an unauthorized user.
 
-### Why Not Next.js or Remix?
-PRAXIS already has a high-performance Fastify backend service in TypeScript running on Node. Adding a Node-based SSR framework (like Next.js) would introduce a second server tier, redundant routing, and session synchronization complexity. A client-side SPA served directly or statically proxied by Fastify keeps architecture simple: **one backend server, one REST/SSE API, one static frontend bundle**.
+### Existing behavior and M6 work
 
----
+| Area | Existing support | M6 proposal |
+|---|---|---|
+| Markets and read data | M5 provides market list/detail, order book, trades, price history, lifecycle, and public-log reads. Market visibility is enforced by the API. | Reuse these APIs. Cover every market-specific polling/read path with visibility tests. Do not create a cross-market activity feed. |
+| Orders | M2 supports **limit orders** with a price and quantity. The quote API also takes a limit price and quantity. | Keep the order ticket limit-only. To make the design’s PLAY-denominated amount field and quick-amount chips accurate, extend the existing quote capability to quote the maximum whole-share quantity within a PLAY budget, including fees and reservations. Confirm the exact quote before submission. |
+| Chart | M5 history takes a bounded `from`/`to` range, supports `1m`, `5m`, `15m`, `1h`, `6h`, and `1d` buckets, and limits windows to 90 days and dense results to 1,000 buckets. | Offer `1D`, `7D`, `30D`, and `90D`, mapping each to a bucket that stays within the API limit. Remove `All`; unlimited history is not supported. Show a no-trades state instead of inventing prices for empty periods. |
+| Faucet | `POST /v1/ledger/faucet-grants` already exists. Current grant configuration does not match the M6 policy below. | Reuse this route; do not add another faucet endpoint. Change its policy and add the balance threshold check described in section 3. |
+| Portfolio and orders | The M5 order APIs place and cancel orders; the M6 proposal needs a user's consolidated positions and open-order view. | Add self-scoped position and order read models if no existing route provides them. Derive the user from the authenticated session; never accept another user's ID as the account selector. |
+| Dispute eligibility | The database currently allows a dispute from a user with either a nonzero position **or any trade history** in that market. | M6 must require a current nonzero position in the API/database as well as hiding the UI action from users with no position. A past trade after selling all shares is not enough. |
+| Lifecycle/admin | Existing lifecycle operations support resolution proposals, dispute decisions, and emergency VOID with role checks. | Build a small role-protected admin interface on those operations; do not create a second lifecycle mechanism. |
+| Streams | There is no M6 requirement for SSE. | Poll first. Defer SSE and replay to a later proposal. Any later stream must enforce market visibility and have visibility, reconnect, and hidden-ID leak tests before release. |
 
-## 3. API Gaps & Supporting Endpoints
+### Explicitly excluded
 
-While M5 provides robust discovery, read models, history, quotes, and admin queries, a client application requires endpoints for user portfolio tracking, open order management, live streaming, and self-service onboarding.
+- Market images and an `image_url` migration.
+- Activity ticker or a new platform-wide trades feed.
+- SSE, authenticated or public, and SSE replay.
+- “Market” orders. They are not supported: the backend only accepts priced limit orders. A true market order would need explicit price/slippage protection, immediate-or-cancel or fill-or-kill behavior, remainder handling, reservation and fee rules, and corresponding API, schema, and concurrency tests. Do not label a marketable limit order as a market order.
+- An “All” chart range. The existing history API is capped at 90 days.
 
-### 3.1 Portfolio & Position Aggregation (`GET /v1/me/positions`)
-* **Current state:** `GET /v1/markets/:marketId/positions` only returns positions for a single specified market.
-* **Gap:** The user cannot view their total positions, market breakdown, cost basis, or unrealized PnL without querying every market individually.
-* **Proposed Route:** `GET /v1/me/positions`
-  * **Auth:** Authenticated user session.
-  * **Response:**
-    ```json
-    {
-      "positions": [
-        {
-          "marketId": "uuid",
-          "symbol": "US-FED-26DEC",
-          "question": "Will the Fed cut rates at the December 2026 meeting?",
-          "status": "open",
-          "closeTime": "2026-12-16T19:00:00Z",
-          "outcome": "YES",
-          "balanceShares": "158",
-          "currentPriceCents": 62,
-          "currentValueCents": "9796",
-          "costBasisCents": "10000",
-          "unrealizedPnlCents": "-204",
-          "claimablePayoutCents": "0"
-        }
-      ],
-      "totals": {
-        "investedCents": "10000",
-        "currentValueCents": "9796",
-        "unrealizedPnlCents": "-204"
-      }
-    }
-    ```
+### Automatic close and finalization
 
-### 3.2 User Order Management (`GET /v1/me/orders`)
-* **Current state:** M2/M4 provides `POST /v1/orders` and `POST /v1/orders/:orderId/cancel`. There is no authenticated endpoint to list the current user's resting orders across markets.
-* **Gap:** The UI cannot display an "Open Orders" tab or allow users to cancel active limit orders without storing IDs client-side.
-* **Proposed Route:** `GET /v1/me/orders?status=open,partially_filled&marketId=...&limit=25`
-  * **Auth:** Authenticated user session.
-  * **Response:** Cursor-paginated list of orders with `id`, `marketId`, `symbol`, `side`, `outcome`, `priceCents`, `initialQuantity`, `remainingQuantity`, `status`, `createdAt`.
+The lifecycle tick already runs in the standalone server: `src/server.ts` starts `startTickLoop` before listening, and it checks due work every five seconds using the database clock. `npm run dev` uses that entry point. The tick closes open markets at `close_time` (and closes/cancels their open orders), VOID-settles a closed market that reaches `max_resolution_time` without a proposal, and auto-rejects an open dispute at its decision deadline before finalizing and settling the proposal.
 
-### 3.3 Real-Time Updates via Server-Sent Events (SSE) (`GET /v1/events`)
-* **Current state:** Clients must poll `GET /v1/markets/:marketId`, `GET /v1/markets/:marketId/book`, and `GET /v1/me/wallet`.
-* **Gap:** Order book updates, trade executions, and market status transitions feel sluggish when polled; polling also creates unnecessary database read traffic.
-* **Proposed SSE Route:** `GET /v1/events?channels=market:{marketId},user`
-  * **Protocol:** Server-Sent Events (HTTP text/event-stream), multiplexed over HTTP/1.1 or HTTP/2.
-  * **Events Emitted:**
-    * `book_update`: `{ marketId, bookVersion, bestBidCents, bestAskCents, impliedProbabilityBps, depth }`
-    * `trade_executed`: `{ marketId, tradeId, at, priceCents, outcome, quantity, takerOutcome }`
-    * `lifecycle_transition`: `{ marketId, status, closeTime, resolvedAt, resolution }`
-    * `user_order_fill`: `{ orderId, marketId, filledQuantity, remainingQuantity, feeCents }`
-    * `user_balance`: `{ availableCents, reservedCents }`
-  * **Reconnection:** Standard `Last-Event-ID` tracking for message deduplication. Graceful fallback to TanStack Query polling (every 3 seconds) if SSE connection fails or disconnects.
+A proposal with **no dispute** is not automatically finalized when its dispute window ends. A resolver must call the existing finalize operation after that window. The tick is wired into the standalone server, not automatically into an app created only with `buildServer()` or embedded by another process. No scheduler change is needed for the standalone app.
 
-### 3.4 Self-Service Play-Money Faucet (`POST /v1/me/faucet`)
-* **Current state:** `POST /v1/ledger/faucet-grants` is an internal ledger route.
-* **Gap:** New play-money users need an explicit onboarding button to request an initial `1,000.00 PLAY` or claim daily replenishment if their balance runs dry.
-* **Proposed Route:** `POST /v1/me/faucet`
-  * **Auth:** Authenticated user session.
-  * **Rules:** Grants `100,000` cents (`1,000.00 PLAY`) up to once per 24 hours per account if available cash is below `50.00 PLAY`.
+### Local-only demo seed
 
-### 3.5 Global Platform Activity Feed (`GET /v1/activity`)
-* **Current state:** Trades are only listed per market (`GET /v1/markets/:marketId/trades`).
-* **Gap:** The home page "Trending / Hot Topics" sidebar needs recent platform-wide trades to calculate 24h category velocity and show live activity ticker.
-* **Proposed Route:** `GET /v1/activity?limit=20`
-  * Returns recent anonymized executed trades across all public markets.
+Add `scripts/seed-m6-demo.ts`, exposed as `npm run demo:m6:seed`. It creates deterministic demo markets and four **separate** accounts with only their intended roles: creator (`market_creator`), resolver (`resolver`), reviewer (`dispute_reviewer`), and trader (no admin role). It must set a short dispute window (one minute) **only on these demo market specs**; production markets keep their normal configured window.
 
----
+The script must fail closed unless explicitly opted in for local seeding, `NODE_ENV` is not `production`, and the target database is a loopback/local demo database with the expected demo database name. It must reject production and non-local database URLs before connecting or writing. Do not put demo passwords in source control; generate local-only credentials and display them only to the person running the script. Re-running the seed should be safe and must not grant extra roles or duplicate balances.
 
-## 4. Screen List & Build Order
+## 2. Authentication comes before market pages
 
-Following the requirement to prioritize the **Market Detail Page**, the build order is structured around the primary decision-and-action center first, followed by discovery, proof verification, portfolio management, and authentication.
+### Browser route flow
 
-```mermaid
-flowchart TD
-    S1["Screen 1: Market Detail Page<br/>(Core Trading & Quotes)"] --> S2["Screen 2: Market Discovery / Home<br/>(Browse, Search, Filter)"]
-    S2 --> S3["Screen 3: Public Resolution Log<br/>(Cryptographic Proof Viewer)"]
-    S3 --> S4["Screen 4: Portfolio & Wallet<br/>(Positions, PnL, Open Orders)"]
-    S4 --> S5["Screen 5: Auth & Faucet Modal<br/>(Signup, Login, Play Grant)"]
-```
+1. A logged-out visitor lands on `/login`, with a clear link to `/signup`.
+2. Successful login or signup returns the visitor to the originally requested, allow-listed in-app route; otherwise send them to the market list.
+3. Only authenticated users can open market list/detail, portfolio, public-log, or admin pages in the browser. The browser does not fetch those pages' data before authentication.
+4. The server remains the authority for authentication, authorization, privacy, and market visibility. Hiding a link or page is not an access control.
 
----
+### Separate cookie-auth milestone
 
-### Screen 1: Market Detail Page (`/markets/:marketId`) — BUILD FIRST
-*Direct visual reference: `docs/design/Market page.png`*
+Complete and test this backend/security step before building the browser trading flow:
 
-The centerpiece of the entire application. Designed for immediate comprehension of odds, executable depth, and risk.
+- Browser login/signup establishes a server-side session and sets a `Secure`, `HttpOnly`, `SameSite=Lax`, host-only session cookie. Rotate the session on authentication and logout. Never put the session/bearer token in a browser-readable response body, local storage, or JavaScript state.
+- Keep bearer authentication available for API clients and API tests. Tests that use bearer auth must continue to do so; do not weaken that path to make the browser cookie flow work.
+- Use a separate, session-bound CSRF token for browser requests. The browser may read/send this CSRF value; it is **not** an authentication token. Bind it to the pre-login session for login/signup, rotate it as appropriate after authentication, and reject missing or incorrect tokens.
+- For **every** state-changing request in cookie mode, require both a valid CSRF token and an exact allowed `Origin`. This includes signup, login, logout, `POST`, `PUT`, **`PATCH`**, and `DELETE`, including future mutation methods. Reject missing, malformed, or untrusted origins. SameSite cookies are defense in depth, not a replacement.
+- Do not allow credentialed cross-origin requests from wildcard origins. Configure the exact browser origin(s); use an appropriate CSP and normal output escaping as additional XSS defenses.
+- Test browser-cookie and bearer modes separately: token never returned to browser code; cookie flags and session rotation; CSRF and Origin rejection for every mutation method; login/signup CSRF; logout; and successful bearer API tests.
 
-```
-┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ PRAXIS   [Search markets...                 ]                Markets   Portfolio   1,000.00 PLAY │
-├──────────────────────────────────────────────────────────────────────────────────────────────────┤
-│ MACRO • FOMC • US-FED-26DEC                                                                      │
-│ Will the Fed cut rates at the December 2026 meeting?                       62% chance YES        │
-│ [• Open] [Closed] [Proposed] [Dispute window] [Resolved]             [YES 62%   ][   NO 38%]     │
-│ Closes Dec 16, 2026   24h volume 1,240,500 PLAY   Spread 1¢      Public resolution log: proof ↗  │
-├────────────────────────────────────────────────────────┬─────────────────────────────────────────┤
-│ YES probability                         1D 7D 1M All   │ [Buy] [Sell]                            │
-│ ┌────────────────────────────────────────────────────┐ │ [  Yes 63¢  ]       [  No 38¢  ]        │
-│ │                     /\                             │ │ Market · Limit                          │
-│ │  \                 /  \             /─────────     │ │ Amount                      Avail 1,000 │
-│ │   \──/\           /    \───────────/               │ │ [ 100.00                               ] │
-│ └────────────────────────────────────────────────────┘ │ [+10]  [+50]  [+100]  [+500]            │
-│                                                        │ ─────────────────────────────────────── │
-│ Order book                            YES · price in ¢ │ Average price                     63.2¢ │
-│ Ask                            65               14,200 │ Shares                              158 │
-│ Ask                            64                9,150 │ Fee                           0.00 PLAY │
-│ Ask                            63                5,840 │ Total cost                  100.00 PLAY │
-│ ────────────────────────────────────────────────────── │ Max payout                  158.00 PLAY │
-│ Last trade                     62¢                     │ Profit if YES                +58.00 PLAY│
-│ ────────────────────────────────────────────────────── │ ┌─────────────────────────────────────┐ │
-│ Bid                            62                7,920 │ │              Buy YES                │ │
-│ Bid                            61               12,850 │ └─────────────────────────────────────┘ │
-│ Bid                            60               18,400 │ "This quote is exact for current book.  │
-│                                                        │ If book moves, you confirm new price."  │
-│ Rules and sources                                      └─────────────────────────────────────────┘
-│ Resolves YES if FOMC lowers target range by at least 25 bps. Otherwise NO.                       │
-│ SOURCE: Federal Reserve Board, official statement    CLOSE TIME: Dec 16, 2026, 2:00 PM EST       │
-└──────────────────────────────────────────────────────────────────────────────────────────────────┘
-```
+## 3. PLAY grants and rate limits
 
-#### Components & Behaviors:
-1. **Header & Context:**
-   - Category and tag pills (`MACRO • FOMC • US-FED-26DEC`).
-   - Market question in bold header typography.
-   - **Lifecycle Status Bar:** Horizontal pill sequence (`Open`, `Closed`, `Proposed`, `Dispute window`, `Resolved`) reflecting `status`, with active phase highlighted in green dot/pill.
-   - **Key Metrics:** Close time (with humanized countdown), 24h executed volume (`PLAY`), best spread.
-   - **Odds Display:** Large `62% chance YES` with segmented dual probability bar (YES green vs. NO red).
-   - **Public Proof Link:** Prominent clickable link with external icon: *"Public resolution log: every step hash-chained ↗"*.
-2. **Chart Widget:**
-   - Interactive historical probability line chart driven by `GET /v1/markets/:id/history`.
-   - Time window selectors (`1D`, `7D`, `1M`, `All`) switching buckets (`1m`, `5m`, `1h`, `1d`).
-   - Crosshair showing exact timestamp and last executed price.
-3. **Effective Order Book Ladder:**
-   - Real-time bids and asks from `pricing.book` (capped at 20 levels).
-   - Relative depth background bars proportional to total volume at each price level.
-   - Prominent divider showing `Last trade 62¢` with price and spread indicator.
-4. **Interactive Trade Slip / Quote Widget:**
-   - `Buy` vs. `Sell` tabs.
-   - Outcome toggle: `Yes 63¢` (mint accent) vs. `No 38¢` (coral accent).
-   - Execution mode: `Market` (fill immediate book) or `Limit` (custom price).
-   - Amount input with quick-add chips (`+10`, `+50`, `+100`, `+500`).
-   - **Live Quote Engine Integration:** Debounced call to `POST /v1/markets/:id/quote` on every keystroke:
-     - Calculates exact `Average price`, `Shares`, `Fee`, `Total cost`, `Max payout`, and `Profit if YES`.
-     - Warns if quote has partial fills or if residual would rest on book.
-   - Single-click action button (`Buy YES` / `Buy NO`).
-   - Immediate feedback with trade confirmation toast and balance update.
-5. **Rules & Sources Card:**
-   - Explicit primary and fallback source links.
-   - Tie-break, postponement, and cancellation void rules from `market_specs`.
+Use the existing `POST /v1/ledger/faucet-grants` endpoint for self-service top-ups. Signup and top-up are different grant events, but do not add a second top-up route.
 
----
+- **Signup:** grant exactly **1,000 PLAY = 100,000 cents** once when an account is created.
+- **Top-up:** grant exactly **100 PLAY = 10,000 cents**, no more than once per user per UTC day.
+- A top-up is allowed only if the user's **available + reserved** PLAY balance, measured before the grant, is strictly below **50 PLAY = 5,000 cents**. A balance of exactly 50 PLAY is not eligible. The balance check and daily limit must be concurrency-safe; concurrent or retried requests must not create extra grants.
+- Retain server-side per-user and per-IP rate limiting. The daily grant limit is a business rule, not a substitute for request throttling. Return a clear validation/limit response and never report success without a ledger grant.
+- Update signup and faucet configuration and tests; the existing values are lower and do not implement this policy. Browser retries must reuse an idempotency key.
 
-### Screen 2: Market Discovery & Home Page (`/` or `/markets`)
-*Direct visual reference: `docs/design/Market list.png`*
+Test signup amount, exact fixed top-up amount, UTC-day boundary, below/at/above-threshold balances, reserved balance inclusion, concurrent claims, duplicate requests, and per-user/IP throttling.
 
-The entry point for exploring active prediction markets, identifying market momentum, and understanding market integrity.
+## 4. Screens and interaction
 
-#### Components:
-1. **Top Navigation Bar:**
-   - PRAXIS logo.
-   - Global search bar with autocomplete across symbols, questions, and tags.
-   - Quick navigation: `Markets`, `Portfolio`.
-   - User wallet balance pill: `1,000.00 PLAY` with quick-faucet reload popover.
-2. **Taxonomy Navigation Tabs:**
-   - `Trending`, `New`, `Politics`, `Economy`, `Crypto`, `Tech`, `Sports`, `Elections`, `Culture`.
-   - Driven by `GET /v1/categories` and `GET /v1/tags`.
-3. **Market List Grid/Table:**
-   - Filterable by Status (`Open`, `Closed`, `Resolved`).
-   - Sortable dropdown: `24h volume` (default), `Closing soon`, `Recent`, `Symbol`.
-   - Each row/card displays:
-     - Full question and symbol.
-     - 24h volume formatted with `PLAY` denomination and close date.
-     - Implied probability percentage in large typography (or `—` / `No price yet` if no trades/book exist).
-     - Direct quick-action quote buttons (`Yes 63¢`, `No 38¢`) that open the market with outcome pre-selected.
-   - Keyset infinite scroll / "Load more" using `nextCursor`.
-4. **Right Sidebar Widgets:**
-   - **Hot Topics Card:** Highest-volume tag categories (e.g., `Fed: 1.2M PLAY`, `Crypto: 864K PLAY`, `Tech: 412K PLAY`).
-   - **"How markets resolve" Card:** Explanatory callout: *"Every step is written to a public, hash-chained log. Nobody, including PRAXIS, can change it afterwards."* with direct link to explanation modal.
+### Login and signup
 
----
+Use the same dark theme as the supplied mockups, but make authentication the first browser experience. Signup explains the play-money grant and that PLAY has no cash value. Do not show markets, balances, or private account data before login.
 
-### Screen 3: Public Resolution Log & Cryptographic Proof Viewer (`/markets/:marketId/log`)
-*Visible Proof of PRAXIS Invariant Architecture*
+### Market list (`/`)
 
-The public resolution log is PRAXIS's defining integrity mechanism: every proposal, dispute, finalization, and settlement is written to an immutable, hash-chained ledger. The UI must turn this backend cryptographic feature into an intuitive, accessible visual proof.
+- Use the supplied market-list design as a visual reference: clear market questions, prominent probability, YES/NO prices, close time, category filters, search, and sort.
+- Remove the market images, hot-topic/activity ticker, and one-click order placement from cards. Market cards navigate to market detail; placing an order requires the full quote and confirmation.
+- Show an empty state when no visible markets match, loading placeholders while fetching, and a recoverable error with retry. Do not reveal hidden-market names or IDs in counts, error text, search suggestions, or filters.
 
-#### UX & Visual Presentation:
-1. **Interactive Hash-Chain Timeline:**
-   - Vertical timeline visualization of `public_log_entries`:
-     - **Node 1 (`market.opened`):** Genesis sequence `#1`, timestamp, market creator bot ID, initial spec snapshot hash.
-     - **Node 2 (`market.closed`):** System close triggered by `close_time`.
-     - **Node 3 (`resolution.proposed`):** Resolver bot outcome proposal (`YES` / `NO`), evidence URL link, proposal rationale.
-     - **Node 4 (`dispute.opened` or `dispute.bypassed`):** Dispute window status and reviewer actions.
-     - **Node 5 (`market.finalized` / `market.settled`):** Final payout settlement execution and cleared collateral.
-2. **Cryptographic Link Visualization:**
-   - Between each node, a stylized chain link showing `previous_hash` connecting into the current entry's `entry_hash`.
-   - Hovering over a hash highlights the source fields (actor, event, payload) that produced it.
-3. **One-Click In-Browser Verification Button:**
-   - Prominent **"Verify Cryptographic Chain"** button.
-   - When clicked, a browser WebCrypto runner executes client-side:
-     - Fetches all log entries via `GET /v1/markets/:id/log?limit=500`.
-     - Recomputes SHA-256 over canonical JSON payloads in the browser JS thread.
-     - Reconstructs the hash chain from sequence `1` to `headSequence`.
-     - Compares calculated hashes with recorded `entry_hash` and matches against `/v1/markets/:id/log/verify`.
-   - Animates a green verification shield: **"Cryptographically Verified: All 5 log entries are unaltered and sequence-continuous"**.
+### Market detail (`/markets/:marketId`)
 
----
+- Match the supplied market-page layout: a large probability number and YES/NO price bar; a status strip; a responsive chart and order book; an order ticket; and rules/source information.
+- Use the server's probability when available. If there is no usable market price, show `—`/“No price yet,” not a made-up 50%. Label probability as a market price/estimate, not a guaranteed forecast.
+- The order ticket supports Buy/Sell, YES/NO, a limit price, a PLAY budget, and quick-amount chips (`+10`, `+50`, `+100`, `+500` PLAY). Display quoted whole shares, average price, fee, total cost/proceeds, and the maximum payout or loss where supported. Require explicit confirmation of the current quote; refresh it if the book changes. The UI must not call this a “Market” order.
+- Show order-book depth and executed-trade history from the existing APIs. Poll at a bounded interval, allow only one in-flight request per resource, pause or slow polling in a background tab, and respect server throttling/`Retry-After`. No scrolling live ticker.
+- Show the market rules, primary and fallback sources, scheduled close time, proposal evidence, and resolution/VOID times from lifecycle data. Give timestamps a clear timezone.
+- Show **Dispute this proposal** only to a logged-in user with a current nonzero position in that market, while a proposal exists and the server's dispute window is open. Explain the deadline and that the reason is included in the public lifecycle log. The server/database must independently check current holdings and reject ineligible or late disputes; client-side hiding alone is not authorization.
 
-### Screen 4: User Portfolio & Orders (`/portfolio`)
-*Tracking Holdings, Open Orders, and Performance*
+### Real status strip and lifecycle states
 
-#### Components:
-1. **Portfolio Summary Ribbon:**
-   - Available cash (`PLAY`), Reserved cash in open orders, Total portfolio value.
-   - Realized and unrealized PnL with percentage change.
-   - Claim Winnings button (active when resolved markets have unclaimed share balances).
-2. **Positions Tab:**
-   - Table of active positions across markets:
-     - Market question and symbol.
-     - Outcome held (`YES` or `NO`).
-     - Number of shares owned.
-     - Average entry price vs. current market probability.
-     - Current value (`shares * currentPrice`).
-     - Unrealized return (`+58.00 PLAY (+58%)`).
-     - One-click "Trade / Close" button linking to trading widget.
-3. **Open Orders Tab:**
-   - Table of all resting limit orders (`status IN ('open', 'partially_filled')`):
-     - Date placed, market symbol, side (`Buy`/`Sell`), outcome, limit price, filled/total quantity.
-     - One-click `Cancel` button calling `POST /v1/orders/:orderId/cancel` with immediate row update.
-4. **Settled History Tab:**
-   - Historical ledger of settled positions and payout credits.
+`disputed` is a dispute state, not a `market_status`. Display the actual market status (`draft`, `open`, `closed`, `proposed`, `resolved`, `voided`) and a separate dispute label where applicable. For example, an open dispute appears as **Proposed · Disputed**, not as a fabricated market status.
 
----
+Display the source/evidence and relevant time from the actual lifecycle record: scheduled close, proposal time and dispute-window end, decision time, `resolvedAt`, or `voidedAt`. When a market is voided, label it **VOID / Voided**, show the void reason, source (`proposal`, `dispute`, `timeout`, or `emergency`), void price, and time. Do not present VOID as a YES or NO win.
 
-### Screen 5: Authentication & Faucet Modal
-*Frictionless Play-Money Onboarding*
+| UI condition | Required behavior |
+|---|---|
+| Loading | Accessible skeletons; do not show stale values as current without labeling them. |
+| Empty/no trades | Explain there is no price history yet; probability and chart remain unavailable rather than fabricated. |
+| Error | Plain-language error, retry, and no success-shaped fallback data. |
+| Closed | Keep rules, history, and lifecycle readable; disable new orders and explain that the close time has passed. |
+| Disputed | Prominently show the open dispute, proposal, deadline/status, and that trading is unavailable where the server says so. |
+| VOID/voided | Show VOID outcome, void record, source/reason/time, and settlement information; disable trading. |
 
-#### Components:
-1. **Sign Up / Log In Modal:**
-   - Minimalist form: Username / Handle and Password (minimum 12 chars).
-   - First-party authentication hitting `POST /v1/auth/signup` and `/v1/auth/login`.
-   - Immediate session token generation stored in local storage and in-memory auth context.
-2. **Automatic Starter Grant:**
-   - Upon signup, automatically triggers `POST /v1/me/faucet` to deposit `1,000.00 PLAY` into the user's available cash balance.
-   - Welcomes user with celebratory toast: *"Welcome to PRAXIS! 1,000 PLAY credited to your wallet."*
+### Public log (`/markets/:marketId/log`)
 
----
+Show the public event sequence, previous-hash links, event times, and a **Verify chain consistency** action. Explain in plain language that verification detects inconsistency in the data received, but does not establish that the operator never rewrote the database. Stronger tamper evidence requires publishing/anchoring log heads outside the operator's control.
 
-## 5. Surfacing the Public Resolution Log as Visible Proof
+Do not call the log a “proof” without that limitation. Respect the same market-visibility checks and API rate limits as other market reads; keep any server-side log-verification route rate-limited too.
 
-A central architectural differentiator of PRAXIS is that resolution is not an opaque administrative decree; it is a verifiable cryptographic chain. M6 surfaces this across three distinct touchpoints:
+### Portfolio (`/portfolio`)
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                        CRYPTOGRAPHIC VERIFICATION                      │
-│                                                                        │
-│   Genesis [Seq #1: market.opened]                                      │
-│     Hash: a7f89b...                                                    │
-│         │                                                              │
-│         ▼ (previous_hash verified)                                     │
-│   Phase 2 [Seq #2: market.closed]                                      │
-│     Hash: 3c4d1e...                                                    │
-│         │                                                              │
-│         ▼ (previous_hash verified)                                     │
-│   Phase 3 [Seq #3: resolution.proposed (YES)]                          │
-│     Evidence: https://federalreserve.gov/releases/...                  │
-│     Hash: 8b1f20...                                                    │
-│         │                                                              │
-│         ▼ (previous_hash verified)                                     │
-│   Phase 4 [Seq #4: market.settled]                                     │
-│     Final Payout: 100¢ per YES share                                   │
-│     Hash: e99a02...                                                    │
-│                                                                        │
-│   [ ✓ Verified: 4/4 entries match SHA-256 chain. Zero tampering. ]     │
-└────────────────────────────────────────────────────────────────────────┘
-```
+Show available and reserved PLAY, each market/outcome position, open sell reservations, cost basis, mark, realized and unrealized PnL, and open limit orders with cancel actions. Use self-scoped APIs only. Empty, loading, and error states should explain what is missing without exposing another user's data.
 
-1. **Top-Level Proof Indicator on Market Page:**
-   - Next to market metadata, a badge: `Public resolution log: 7 entries [Hash: 8b1f20...] ↗`.
-   - Clicking opens the full verification drawer.
-2. **Direct Evidence Linking:**
-   - For proposed/resolved markets, the source evidence URL (`primarySourceUrl` or dispute URL) is presented side-by-side with the resolution payload.
-3. **Client-Side Verification Algorithm:**
-   - The browser calculates:
-     $$\text{expectedHash} = \text{SHA256}(\text{sequence} + \text{eventType} + \text{actorId} + \text{canonicalJson(payload)} + \text{previousHash})$$
-   - Matches every entry against the next entry's `previous_hash` up to `head_hash`.
-   - Demonstrates to users that even the database operators cannot rewrite market history without breaking the cryptographic chain.
+### Admin lifecycle (`/admin`)
 
----
+Provide a minimal role-protected console using the existing lifecycle operations:
 
-## 6. Testing Plan
+- **Propose resolution:** enter YES/NO/VOID, evidence URL, notes, and the required VOID price where applicable.
+- **Review dispute:** list open disputes; reject with reasoning or uphold with a selected outcome and reasoning.
+- **Emergency VOID:** enter a reason, show the selected market and consequences, and require explicit confirmation before calling the existing operation.
 
-To guarantee system integrity and prevent regressions across the frontend-backend boundary, M6 incorporates a two-layer automated testing strategy:
+Only show actions to users with the relevant server-assigned roles; every operation must still be rejected server-side for an unauthorized user. Do not provide UI to grant roles or edit/delete public-log history. For the demo, use pre-provisioned role accounts/test fixtures and explain how to sign into them; do not add a bypass or self-service admin signup.
 
-```mermaid
-flowchart LR
-    API["Layer 1: Backend API Tests<br/>(Vitest + Postgres)"] --> E2E["Layer 2: Playwright E2E Tests<br/>(Headless Chromium)"]
-    E2E --> Flow["Signup → Faucet → Discovery →<br/>Quote → Order Match → Settlement → Proof"]
-```
+## 5. Design and responsive behavior
 
-### 6.1 Backend API Tests for New Endpoints
-* **Positions & Portfolio (`tests/m6-portfolio.test.ts`):**
-  - Verify `GET /v1/me/positions` aggregates positions across multiple markets correctly.
-  - Verify cash calculations, unrealized PnL, and exclusion of zero-balance accounts.
-  - Verify wrong-user isolation: User A cannot read User B's portfolio.
-* **Orders Management (`tests/m6-orders.test.ts`):**
-  - Verify `GET /v1/me/orders` returns only caller's orders.
-  - Verify filtering by status (`open`, `partially_filled`, `filled`, `cancelled`).
-  - Verify cursor pagination stability.
-* **Realtime SSE (`tests/m6-events.test.ts`):**
-  - Verify client receives `book_update` upon order placement.
-  - Verify client receives `trade_executed` upon execution fill.
-  - Verify client receives `lifecycle_transition` on market resolution.
-* **Faucet Rate Limits (`tests/m6-faucet.test.ts`):**
-  - Verify 24-hour claim window and balance threshold gates.
+- Retain the supplied design tokens: background `#0E0F11`, card `#16181B`, border `#25282D`, text `#ECEDEE`, muted `#8B9097`, YES `#4FC9A0`, NO `#F07A8C`; use Inter for UI and JetBrains Mono for tabular values.
+- Keep the probability visually dominant on desktop. Keep the order ticket beside the chart/book on wide screens; on phones stack the question/probability, status, chart, book, rules, and order ticket in a readable order.
+- On phone widths, use full-width controls and chips, avoid horizontal page scrolling, keep the current status and PLAY-money label visible, and do not let a sticky trade action obscure the quote or confirmation details.
+- Support keyboard operation, visible focus, screen-reader labels for prices/statuses, and non-color status cues. Do not encode YES/NO or success/error by color alone.
 
-### 6.2 Playwright End-to-End Automation (`tests/e2e/lifecycle.spec.ts`)
-A complete browser automation test running headless Chromium against a live Fastify backend and Vite dev server, exercising the full lifecycle:
+## 6. PnL definition
 
-1. **User Signup & Faucet:**
-   - Navigate to `/`.
-   - Open Sign Up dialog, submit unique username & password.
-   - Assert wallet pill updates to `1,000.00 PLAY`.
-2. **Market Discovery:**
-   - Filter by category `Economy`.
-   - Click on market row `"Will the Fed cut rates at the December 2026 meeting?"`.
-   - Assert URL navigates to `/markets/:marketId`.
-3. **Interactive Quoting:**
-   - Type `100` into Amount input.
-   - Wait for `/v1/markets/:marketId/quote` response.
-   - Assert UI displays calculated shares (e.g. `158`), average price (`63.2¢`), and total cost (`100.00 PLAY`).
-4. **Order Placement & Book Update:**
-   - Click `Buy YES`.
-   - Assert trade success toast appears.
-   - Assert available balance decreases to `900.00 PLAY`.
-   - Assert resting shares appear in order book or position widget.
-5. **Market Settlement Flow:**
-   - Test harness helper invokes lifecycle backend commands:
-     - Closes market (`POST /v1/markets/:id/close`).
-     - Proposes resolution outcome `YES` (`POST /v1/markets/:id/proposals`).
-     - Finalizes and settles market (`POST /v1/markets/:id/finalize`).
-6. **Portfolio Settlement Verification:**
-   - Navigate to `/portfolio`.
-   - Assert settled position displays `YES Won`.
-   - Assert wallet balance increases by payout (`+158.00 PLAY`).
-7. **Cryptographic Proof Verification:**
-   - Navigate back to market page or click resolution proof link.
-   - Click `Verify Cryptographic Chain`.
-   - Assert browser verification completes and green verification badge is rendered.
+Calculate money in integer cents; do not use floating-point arithmetic for ledger or PnL calculations. Keep positions separate by market and outcome.
 
----
+- **Cost basis:** weighted-average acquisition cost for the remaining shares of one market/outcome. Each buy adds its principal plus the actual fee paid for that fill. An executed sale removes the weighted-average basis for the shares sold.
+- **Realized PnL:** sale proceeds after actual fees, minus the basis removed for those shares. Include settlement/VOID proceeds and the remaining basis when a market settles; do not count an open order as a filled position.
+- **Unrealized PnL:** current marked value of remaining shares, minus remaining fee-inclusive basis, and minus an estimated taker fee to exit at the mark. Show the mark and estimated exit fee separately and label this as an estimate; it is not guaranteed proceeds.
+- Mark YES at the current YES price and NO at its complement when an M5 price is available. If no reliable mark exists, show PnL as unavailable rather than zero. Round only for display; expose exact integer-cent amounts to calculations.
 
-## 7. Estimated Implementation Steps (Demo at Every Step)
+The M6 position read model should return enough fill/fee and mark data to implement this definition consistently. Add server/API and browser tests with partial fills, partial sells, fees, no-price positions, and final settlement.
 
-Each step is strictly scoped, independently testable, and concludes with a clickable browser demo.
+## 7. Public-log verification details
 
-| Step | Milestone Scope | Clickable Demo Deliverable |
-| :---: | :--- | :--- |
-| **Step 1** | **Frontend Shell & Market Detail Page UI**<br/>- Vite + React 19 + Tailwind setup.<br/>- Static dark financial theme layout matching `Market page.png`.<br/>- Mock order book ladder, probability chart component, and trade slip. | **Demo 1: Interactive Market Detail Shell**<br/>Open `http://localhost:5173/markets/demo`. Click Buy/Sell tabs, toggle Yes/No, type amounts, inspect responsive order book bars and probability chart. |
-| **Step 2** | **Live M5 Market Detail & Reactive Quote Engine**<br/>- Wire `GET /v1/markets/:id`, `/history`, and `POST /v1/markets/:id/quote`.<br/>- Real chart rendering from executed trade history buckets.<br/>- Dynamic quote breakdown (price, shares, fees, max payout) updating on input. | **Demo 2: Live Market & Real-Time Quoting**<br/>View real market data loaded from Postgres. Change amount in trade box and observe exact quotes calculated on the fly by the backend engine. |
-| **Step 3** | **Auth, Wallet Faucet, and Live Order Placement**<br/>- First-party signup/login modals.<br/>- 1,000 PLAY starter faucet button.<br/>- Live order placement (`POST /v1/orders`) and order cancellation. | **Demo 3: Playable Trading Loop**<br/>Sign up a new account, claim 1,000 PLAY, execute a live Buy order against resting makers, watch the order book move, and see wallet balance update. |
-| **Step 4** | **Market Discovery Home Page**<br/>- Category/tag tabs (`Trending`, `Economy`, `Politics`) matching `Market list.png`.<br/>- Keyset pagination, search filter, and volume sorting.<br/>- Sidebar hot topics and resolution explainer card. | **Demo 4: Full Discovery Experience**<br/>Browse the market catalogue, filter by tags, search questions, sort by 24h volume, and click through to any market. |
-| **Step 5** | **Public Resolution Log & In-Browser Proof Verifier**<br/>- Timeline view of hash-chained resolution events.<br/>- WebCrypto client-side SHA-256 chain verification engine.<br/>- Visual validation report and link to external evidence. | **Demo 5: Cryptographic Proof Verification**<br/>Resolve a test market, view its public resolution log, and click "Verify Cryptographic Chain" to watch the browser verify every hash link in real time. |
-| **Step 6** | **Portfolio Management & Realtime Updates (SSE)**<br/>- Backend routes: `GET /v1/me/positions`, `GET /v1/me/orders`, SSE `GET /v1/events`.<br/>- Portfolio dashboard: PnL, holdings, active orders, settlement history.<br/>- Server-Sent Events push for instant book and balance updates. | **Demo 6: Complete Playable Platform**<br/>Full end-to-end web app with live book streaming, active position tracking, limit order cancellations, and settlement payout collections. |
-| **Step 7** | **Playwright E2E Test Suite & Hardening**<br/>- Automated headless test covering signup → quote → trade → settle → proof.<br/>- Error boundary hardening, responsive mobile polish. | **Demo 7: Green CI & Automated Verification**<br/>`npm run test:e2e` executing the complete user journey in headless Chromium with passing assertions. |
+The current hash implementation is in `migrations/009_m3_invariants.sql`; it is **not** the simpler concatenation of `sequence`, `event_type`, `actor_id`, payload, and previous hash described in the old proposal.
 
----
+The database hashes SHA-256 over UTF-8 bytes of the PostgreSQL text representation of a `jsonb_build_object` containing version `1`, market ID, sequence, event type, actor, payload, previous hash, and creation time. The timestamp is formatted in UTC with microsecond precision. The payload is JSONB. PostgreSQL's JSONB text serialization is part of the bytes being hashed, so ordinary browser `JSON.stringify` is not a safe substitute.
 
-## 8. Summary of Deliverables & Approval Gate
+For a participant event, the stored `actor_id` is redacted (`NULL`), and the hashed actor is `{kind: "participant", label: "market participant"}`. The browser must use that exact actor object; it must not insert the redacted ID or substitute `{id: null, role: null}`. Other actor forms hash their actual kind, ID, and role.
 
-* **Proposal Document:** `docs/M6_FRONTEND_PROPOSAL.md` (this file).
-* **Code Implementation:** **Zero M6 code has been written.** Awaiting user review and formal approval.
-* **Next Immediate Action upon Approval:** Begin **Step 1** (Initialize frontend app directory, dark theme system, and the Screen 1 Market Detail Page shell).
+**M6 implementation requirement:** have the API return a versioned `hashInput` string/bytes generated by the same database-side canonicalization used by the hash function, alongside the entry fields, hash, and previous hash. The browser parses `hashInput` and, **before hashing**, checks that every field matches the entry being displayed: market ID, sequence, event type, actor, payload, previous hash, and creation time. Also check the version and reject missing, extra, malformed, or mismatched fields. Use lossless parsing for 64-bit sequence values; ordinary JavaScript number parsing can silently round large integers. For a participant entry, compare the exact redacted participant actor object, not the underlying identity.
+
+Only after all fields match should WebCrypto hash the exact UTF-8 `hashInput` bytes and verify the entry hash and chain links. Do not independently recreate PostgreSQL JSONB formatting in JavaScript. Keep the participant preimage redacted.
+
+Test vectors must be generated from the real database function and cover participant events with redacted IDs, admin/system actors, nested payloads, Unicode and escaping, numeric values, and microsecond timestamps. Assert browser SHA-256 matches the database entry hash and that changing **each displayed field** (market, sequence, event, actor, payload, previous hash, or time) while keeping the original `hashInput` makes verification fail before hash acceptance. Also test malformed/missing fields and changed chain order/head.
+
+The UI must say that a valid chain is internally consistent, **not externally anchored**. An operator able to rewrite the database and recompute the chain can replace its history; independent anchoring is future work.
+
+## 8. Visibility, privacy, and testing requirements
+
+### Market visibility
+
+- Apply the existing server-side visibility rule to the market list/search and every market-specific polling/read request: detail, book, trades, history, lifecycle, and both public-log read/verification routes.
+- Add tests proving a user who cannot see a local market cannot discover its ID/title in lists or search and cannot read its book, trades, history, lifecycle, or log. Also verify the allowed user can read it.
+- If an aggregate polling feed is introduced later, filter each included market using the same server-side rule and test that hidden IDs/events never appear. The M6 proposal does not add one.
+- Any future SSE implementation must apply visibility to initial subscriptions, each emitted event, and reconnect/replay; add hidden-market and reconnect tests before enabling it.
+
+### API and browser tests
+
+- Cookie security: all mutation methods including PATCH require valid CSRF and Origin; browser responses never expose the authentication token; bearer API tests remain supported.
+- Faucet policy: signup/top-up amounts, balance threshold including reservations, UTC daily boundary, fixed grant, idempotency, concurrency, and rate limits.
+- Market reads: visibility matrix above, cursor validation/errors, history boundary and bucket limits, throttling, and no cross-user identity/KYC/balance/order/restriction data.
+- Orders: limit-only UI and exact quote confirmation; reject stale/changed quotes and disabled/closed/disputed/voided market trading. Test that budgets include actual fee rules and reservations.
+- Portfolio/PnL: all fields are scoped to the logged-in user; fee-inclusive cost basis, realized/unrealized values, rounding, and settlement.
+- Log verifier: parse `hashInput`, compare every field with the displayed entry, then hash; database-generated vectors, redacted participant actor behavior, malformed inputs, and a mismatch test for every field described above; rate-limit log reads and any server-side verification route.
+- Disputes: the button is absent for a user with no current position; the backend rejects a direct dispute request from a user who has only past trade history or no position.
+- Lifecycle admin: role enforcement, valid proposal/dispute/decision/VOID transitions, clear errors for invalid or late actions, and idempotent browser retries.
+- Playwright journeys: unauthenticated redirect → signup/login → visible market → quote and limit order → portfolio → close/proposal/dispute/settlement or VOID → verify public log. Include phone viewport and empty, loading, error, closed, disputed, and VOID states.
+
+## 9. Delivery order
+
+Each substep has a concrete command or browser action so it can be reviewed on its own.
+
+| Step | Scope | Runnable or clickable acceptance |
+|---|---|---|
+| 1 | Cookie-auth backend: browser session cookie, CSRF, exact Origin checks, and token non-disclosure. Keep bearer API auth intact. | Run `npm run typecheck`, `npm test`, and `npm run test:fuzz`; the cookie-auth tests cover POST/PUT/PATCH/DELETE and bearer compatibility. |
+| 2a | Local-only demo seed with separate creator, resolver, reviewer, and trader accounts and demo-only short dispute windows. | Run `npm run demo:m6:seed`; sign in with the printed local-only credentials and confirm a second run is safe. |
+| 2b | Self-scoped positions and open-order read models; current-position dispute eligibility in API/database. | Run `npm test`; query positions/orders as the trader and verify another account cannot be selected; try the dispute action with and without a position. |
+| 2c | Budget-based limit quote and the requested signup/top-up faucet policy. | Run `npm test`; quote a fixed PLAY budget, then exercise below/at/above threshold and same-day top-up attempts. |
+| 2d | Database-produced log `hashInput` and browser field-by-field verifier. | Run `npm test`; open a seeded market log, click **Verify chain consistency**, then run mismatch tests for each displayed field. |
+| 3 | Login/signup and protected application shell. | Open `/` in a private browser window, confirm redirect to login, then sign up and land on the market list. |
+| 4a | Responsive market list, filters, search, empty/loading/error states. | Sign in as the seeded trader, open `/`, filter/search visible markets, and check the phone viewport. |
+| 4b | Market detail reads: probability, bounded chart ranges, order book, sources, status strip, and lifecycle states. | Open each seeded market and confirm the no-trades, closed, disputed, resolved, and VOID views; confirm no `All` range or market images. |
+| 4c | Limit-only order ticket, budget chips, exact quote confirmation, and cancel flow. | On an open seeded market, select YES/NO, choose a budget chip, review fee/shares, confirm a limit order, and cancel it from the portfolio. |
+| 4d | Position-gated dispute action and lifecycle/status refresh. | As a trader holding shares, open the dispute during the demo window; sign in as a user with no position and confirm the button is absent. |
+| 5 | Portfolio and public-log verifier. | Open `/portfolio`, compare fee-inclusive position/PnL values to API test fixtures, and verify a redacted participant log entry in the browser. |
+| 6 | Admin lifecycle screens and complete browser journey. | Sign in separately as creator/resolver/reviewer, propose and decide a resolution or VOID, and run the Playwright lifecycle suite. |
+
+No frontend or application changes are included in this proposal revision.
