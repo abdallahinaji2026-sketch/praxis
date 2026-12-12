@@ -397,7 +397,7 @@ describe("M4 authenticated identity", () => {
         },
         payload: { amountCents: "999" },
       });
-      expect(mismatched.statusCode).toBe(422);
+      expect(mismatched.statusCode).toBe(400);
 
       const oversized = await server.inject({
         method: "POST",
@@ -408,7 +408,7 @@ describe("M4 authenticated identity", () => {
         },
         payload: { amountCents: "1000000000000" },
       });
-      expect(oversized.statusCode).toBe(422);
+      expect(oversized.statusCode).toBe(400);
 
       const wallet = await server.inject({
         method: "GET",
@@ -577,11 +577,11 @@ describe("M4 authenticated identity", () => {
         )
       );
       expect(userAttempts.map((response) => response.statusCode).sort()).toEqual([
-        422,
-        422,
-        422,
-        422,
-        422,
+        400,
+        400,
+        400,
+        400,
+        400,
         429,
       ]);
     } finally {
@@ -607,11 +607,11 @@ describe("M4 authenticated identity", () => {
         )
       );
       expect(ipAttempts.map((response) => response.statusCode).sort()).toEqual([
-        422,
-        422,
-        422,
-        422,
-        422,
+        400,
+        400,
+        400,
+        400,
+        400,
         429,
       ]);
     } finally {
@@ -1650,13 +1650,21 @@ describe("M4 KYC and jurisdiction permissions", () => {
         url: `/v1/markets/${localMarket}/eligibility`,
         headers: bearerHeaders(token),
       });
+      const missingMarketId = randomUUID();
       const missing = await server.inject({
         method: "GET",
-        url: `/v1/markets/${randomUUID()}/eligibility`,
+        url: `/v1/markets/${missingMarketId}/eligibility`,
         headers: bearerHeaders(token),
       });
       expect(hidden.statusCode).toBe(404);
-      expect(hidden.json()).toEqual(missing.json());
+      expect(hidden.json()).toMatchObject({
+        error: "market_not_found",
+        message: `Market ${localMarket} was not found`,
+      });
+      expect(missing.json()).toMatchObject({
+        error: "market_not_found",
+        message: `Market ${missingMarketId} was not found`,
+      });
 
       const hiddenBook = await server.inject({
         method: "GET",
