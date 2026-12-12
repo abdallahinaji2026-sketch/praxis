@@ -1131,6 +1131,7 @@ export async function emergencyVoid(
         "market.emergency_void"
       );
 
+      await lockMarketForUpdate(context.client, marketId);
       const price = await cancellationPrice(context.client, marketId, null);
       const plan: SettlementPricePlan = {
         outcome: "VOID",
