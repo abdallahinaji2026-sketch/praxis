@@ -14,6 +14,7 @@ import {
   type MarketDetail,
   type MarketListItem,
 } from "../src/readModel.js";
+import { encodeCursor, filterHash } from "../src/pagination.js";
 import { buildServer } from "../src/server.js";
 import { createFundedUsers } from "./m2-helpers.js";
 import { MARKET_CREATOR_BOT_ID } from "./m3-helpers.js";
@@ -850,4 +851,54 @@ describe("M5 market read model", () => {
       await limited.close();
     }
   }, 60_000);
+});
+
+describe("M5 public log verification read limit", () => {
+  it("applies the configured read limit to public-log verification", async () => {
+    const user = await createUser(appPool);
+    const tokenValue = await issueTestToken(appPool, user.userId);
+    const marketId = await makeMarket({ label: "verifylimit" });
+    const app = server({ readRateLimitPerMinute: 1 });
+    const headers = bearerHeaders(tokenValue);
+
+    try {
+      const first = await app.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/log/verify`,
+        headers,
+      });
+      const second = await app.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/log/verify`,
+        headers,
+      });
+      expect(first.statusCode).toBe(200);
+      expect(second.statusCode).toBe(429);
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+describe("M5 cursor validation", () => {
+  it("rejects a cursor with the wrong key tuple before querying", async () => {
+    const user = await createUser(appPool);
+    const statuses = ["closed", "open", "proposed", "resolved", "voided"];
+    const hash = filterHash({
+      status: statuses,
+      category: null,
+      tags: [],
+      tagMode: "any",
+      productType: null,
+      visibility: null,
+    });
+    const cursor = encodeCursor("recent", hash, [
+      "not-a-timestamp",
+      "not-a-uuid",
+    ]);
+
+    await expect(
+      listMarkets(appPool, { userId: user.userId, cursor })
+    ).rejects.toMatchObject({ code: "invalid_cursor" });
+  });
 });

@@ -95,6 +95,7 @@ async function market(
     productType?: "event_contract" | "sports_contract" | "financial_contract";
     visibility?: "global" | "local";
     countryCode?: string;
+    closeTime?: string;
   } = {}
 ): Promise<string> {
   const created = await createOpenMarket(appPool, {
@@ -102,7 +103,10 @@ async function market(
     actorId: MARKET_CREATOR_BOT_ID,
     visibility: options.visibility,
     countryCode: options.countryCode,
-    spec: { productType: options.productType ?? "event_contract" },
+    spec: {
+      productType: options.productType ?? "event_contract",
+      ...(options.closeTime === undefined ? {} : { closeTime: options.closeTime }),
+    },
   });
   return created.marketId;
 }
@@ -373,6 +377,34 @@ describe("M4 authenticated identity", () => {
         headers: bearerHeaders(systemToken),
       });
       expect(reconciliation.statusCode).toBe(200);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects an oversized self-service faucet grant", async () => {
+    const user = await createUser(appPool);
+    const token = await authToken(user.userId);
+    const server = makeServer();
+
+    try {
+      const grant = await server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: { amountCents: "1000000000000" },
+      });
+      expect(grant.statusCode).toBe(422);
+
+      const wallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(token),
+      });
+      expect(wallet.json()).toMatchObject({ availableCents: "0" });
     } finally {
       await server.close();
     }
@@ -1425,6 +1457,20 @@ describe("M4 KYC and jurisdiction permissions", () => {
       });
       expect(hiddenBook.statusCode).toBe(403);
 
+      const hiddenLog = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${localMarket}/log`,
+        headers: bearerHeaders(token),
+      });
+      expect(hiddenLog.statusCode).toBe(403);
+
+      const hiddenLogVerification = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${localMarket}/log/verify`,
+        headers: bearerHeaders(token),
+      });
+      expect(hiddenLogVerification.statusCode).toBe(403);
+
       const travelling = await server.inject({
         method: "GET",
         url: "/v1/markets?scope=local",
@@ -1725,6 +1771,39 @@ describe("M4 risk and lifecycle gates", () => {
       });
       expect(denied.statusCode).toBe(422);
       expect(denied.json()).toMatchObject({ error: "market_not_open" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rejects orders after scheduled close_time before the tick changes status", async () => {
+    const user = await createUser(appPool);
+    await fund(user);
+    const token = await authToken(user.userId);
+    const closeAt = Date.now() + 2_000;
+    const marketId = await market({ closeTime: new Date(closeAt).toISOString() });
+    const server = makeServer();
+
+    try {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(0, closeAt - Date.now() + 100))
+      );
+      const response = await server.inject({
+        method: "POST",
+        url: "/v1/orders",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: {
+          marketId,
+          side: "buy",
+          outcome: "YES",
+          priceCents: 60,
+          quantity: "1",
+        },
+      });
+      expect(response.statusCode).not.toBe(201);
     } finally {
       await server.close();
     }
