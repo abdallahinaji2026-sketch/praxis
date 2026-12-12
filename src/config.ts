@@ -14,6 +14,12 @@ export interface AuthConfig {
   passwordMinLength: number;
   /** Play-money cents granted automatically to each new account. */
   signupPlayGrantCents: number;
+  /** Fixed play-money cents granted by a self-service faucet request. */
+  faucetGrantCents: number;
+  /** Maximum self-service faucet grants per user per UTC day, in cents. */
+  faucetDailyLimitCents: number;
+  /** Self-service faucet requests allowed per user and IP per minute. */
+  faucetRateLimitPerMinute: number;
   /** Failed logins from one (account, IP) pair before a temporary lock. */
   loginMaxFailures: number;
   /** Lock duration after too many failed logins from one (account, IP) pair. */
@@ -120,6 +126,27 @@ export function loadAuthConfig(): AuthConfig {
       1_000,
       0,
       100_000_000
+    ),
+    faucetGrantCents: parseInteger(
+      process.env.AUTH_FAUCET_GRANT_CENTS,
+      "AUTH_FAUCET_GRANT_CENTS",
+      1_000,
+      1,
+      100_000_000
+    ),
+    faucetDailyLimitCents: parseInteger(
+      process.env.AUTH_FAUCET_DAILY_LIMIT_CENTS,
+      "AUTH_FAUCET_DAILY_LIMIT_CENTS",
+      1_000,
+      1,
+      100_000_000
+    ),
+    faucetRateLimitPerMinute: parseInteger(
+      process.env.AUTH_FAUCET_RATE_LIMIT_PER_MINUTE,
+      "AUTH_FAUCET_RATE_LIMIT_PER_MINUTE",
+      5,
+      1,
+      100_000
     ),
     loginMaxFailures: parseInteger(
       process.env.AUTH_LOGIN_MAX_FAILURES,

@@ -329,7 +329,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(verifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "500" },
+        payload: { amountCents: "1000" },
       });
       expect(faucet.statusCode).toBe(201);
 
@@ -343,7 +343,7 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "500",
+        availableCents: "1000",
       });
 
       const unverifiedFaucet = await server.inject({
@@ -353,7 +353,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(unverifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "500" },
+        payload: { amountCents: "1000" },
       });
       expect(unverifiedFaucet.statusCode).toBe(201);
 
@@ -367,7 +367,7 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "500",
+        availableCents: "1000",
       });
 
       const systemToken = await authToken(SYSTEM_USER_ID);
@@ -382,13 +382,24 @@ describe("M4 authenticated identity", () => {
     }
   });
 
-  it("rejects an oversized self-service faucet grant", async () => {
+  it("rejects self-service faucet amounts that differ from the fixed grant", async () => {
     const user = await createUser(appPool);
     const token = await authToken(user.userId);
     const server = makeServer();
 
     try {
-      const grant = await server.inject({
+      const mismatched = await server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: { amountCents: "999" },
+      });
+      expect(mismatched.statusCode).toBe(422);
+
+      const oversized = await server.inject({
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: {
@@ -397,7 +408,7 @@ describe("M4 authenticated identity", () => {
         },
         payload: { amountCents: "1000000000000" },
       });
-      expect(grant.statusCode).toBe(422);
+      expect(oversized.statusCode).toBe(422);
 
       const wallet = await server.inject({
         method: "GET",
@@ -407,6 +418,204 @@ describe("M4 authenticated identity", () => {
       expect(wallet.json()).toMatchObject({ availableCents: "0" });
     } finally {
       await server.close();
+    }
+  });
+
+  it("limits fixed grants per UTC day and serializes concurrent requests", async () => {
+    const user = await createUser(appPool);
+    const token = await authToken(user.userId);
+    const server = makeServer({
+      auth: { faucetGrantCents: 1_000, faucetDailyLimitCents: 1_000 },
+    });
+    const headers = bearerHeaders(token);
+    const firstKey = key();
+    const secondKey = key();
+    const requestGrant = (idempotencyKey: string) =>
+      server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: { ...headers, "idempotency-key": idempotencyKey },
+        payload: { amountCents: "1000" },
+      });
+
+    try {
+      const concurrent = await Promise.all([
+        requestGrant(firstKey),
+        requestGrant(secondKey),
+      ]);
+      expect(concurrent.map((response) => response.statusCode).sort()).toEqual([
+        201,
+        429,
+      ]);
+
+      const successfulKey =
+        concurrent[0]!.statusCode === 201 ? firstKey : secondKey;
+      const replay = await requestGrant(successfulKey);
+      expect(replay.statusCode).toBe(200);
+      expect(replay.json()).toMatchObject({ replayed: true });
+
+      const anotherGrant = await requestGrant(key());
+      expect(anotherGrant.statusCode).toBe(429);
+
+      const wallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers,
+      });
+      expect(wallet.json()).toMatchObject({ availableCents: "1000" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("does not count the signup grant toward the self-service daily cap", async () => {
+    const user = await createUser(appPool);
+    const account = await ownerPool.query<{ id: string }>(
+      `SELECT id FROM accounts
+        WHERE user_id = $1 AND account_type = 'user_cash_available'`,
+      [user.userId]
+    );
+    const client = await appPool.connect();
+    try {
+      await client.query("BEGIN");
+      await grantSignupPlayMoney(client, {
+        userId: user.userId,
+        availableAccountId: account.rows[0]!.id,
+        amountCents: 1_000,
+      });
+      await client.query("COMMIT");
+    } finally {
+      client.release();
+    }
+
+    const token = await authToken(user.userId);
+    const server = makeServer();
+    try {
+      const grant = await server.inject({
+        method: "POST",
+        url: "/v1/ledger/faucet-grants",
+        headers: {
+          ...bearerHeaders(token),
+          "idempotency-key": key(),
+        },
+        payload: { amountCents: "1000" },
+      });
+      expect(grant.statusCode).toBe(201);
+
+      const wallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(token),
+      });
+      expect(wallet.json()).toMatchObject({ availableCents: "2000" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("allows only ledgered system-role grants to bypass the self-service cap", async () => {
+    const target = await createUser(appPool);
+    const systemToken = await authToken(SYSTEM_USER_ID);
+    const server = makeServer();
+    try {
+      const grants = await Promise.all(
+        [key(), key()].map((idempotencyKey) =>
+          server.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            headers: {
+              ...bearerHeaders(systemToken),
+              "idempotency-key": idempotencyKey,
+            },
+            payload: { userId: target.userId, amountCents: "1000" },
+          })
+        )
+      );
+      expect(grants.map((grant) => grant.statusCode)).toEqual([201, 201]);
+      expect(grants[0]!.json()).toMatchObject({
+        actorId: SYSTEM_USER_ID,
+        txType: "faucet_grant",
+      });
+      expect(grants[1]!.json()).toMatchObject({
+        actorId: SYSTEM_USER_ID,
+        txType: "faucet_grant",
+      });
+      const balance = await ownerPool.query<{ balance_cents: string }>(
+        `SELECT balance_cents::text
+           FROM accounts
+          WHERE user_id = $1 AND account_type = 'user_cash_available'`,
+        [target.userId]
+      );
+      expect(balance.rows[0]?.balance_cents).toBe("2000");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("rate limits faucet requests separately by user and by IP", async () => {
+    const users = await Promise.all(
+      Array.from({ length: 6 }, () => createUser(appPool))
+    );
+    const userServer = makeServer({
+      auth: { faucetRateLimitPerMinute: 5 },
+    });
+
+    const userToken = await authToken(users[0]!.userId);
+    try {
+      const userAttempts = await Promise.all(
+        Array.from({ length: 6 }, (_, index) =>
+          userServer.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            remoteAddress: `192.0.2.${index + 1}`,
+            headers: {
+              ...bearerHeaders(userToken),
+              "idempotency-key": key(),
+            },
+            payload: { amountCents: "999" },
+          })
+        )
+      );
+      expect(userAttempts.map((response) => response.statusCode).sort()).toEqual([
+        422,
+        422,
+        422,
+        422,
+        422,
+        429,
+      ]);
+    } finally {
+      await userServer.close();
+    }
+
+    const ipServer = makeServer({
+      auth: { faucetRateLimitPerMinute: 5 },
+    });
+    try {
+      const ipAttempts = await Promise.all(
+        users.map(async (user) =>
+          ipServer.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            remoteAddress: "192.0.2.100",
+            headers: {
+              ...bearerHeaders(await authToken(user.userId)),
+              "idempotency-key": key(),
+            },
+            payload: { amountCents: "999" },
+          })
+        )
+      );
+      expect(ipAttempts.map((response) => response.statusCode).sort()).toEqual([
+        422,
+        422,
+        422,
+        422,
+        422,
+        429,
+      ]);
+    } finally {
+      await ipServer.close();
     }
   });
 

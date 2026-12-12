@@ -183,6 +183,9 @@ M4 settings (optional):
 $env:AUTH_SESSION_TTL_SECONDS = "604800"   # default: 7 days
 $env:AUTH_DEV_SESSION_ISSUER  = "true"     # default: false; always off when NODE_ENV=production
 $env:AUTH_SIGNUP_PLAY_GRANT_CENTS = "1000" # default: 1,000 PLAY cents ($10.00)
+$env:AUTH_FAUCET_GRANT_CENTS = "1000"      # default: fixed 1,000-cent self-service grant
+$env:AUTH_FAUCET_DAILY_LIMIT_CENTS = "1000" # default: 1,000 cents per user per UTC day
+$env:AUTH_FAUCET_RATE_LIMIT_PER_MINUTE = "5" # default: per user and per IP
 $env:AUTH_TRUSTED_COUNTRY_HEADER = "x-praxis-country"  # default: disabled
 $env:AUTH_TRUSTED_REGION_HEADER  = "x-praxis-region"   # default: disabled
 $env:AUTH_PASSWORD_MIN_LENGTH = "12"       # default: 12 (allowed 8..128)
@@ -755,6 +758,18 @@ Replaying `grantSignupPlayMoney` returns the original transaction id and does
 not credit again; reusing the key with a different amount returns
 `409 idempotency_conflict`. Setting the configured amount to `0` disables the
 grant.
+
+Self-service `POST /v1/ledger/faucet-grants` always grants the configured fixed
+amount (default 1,000 cents) and rejects requests that ask for another amount.
+Each user is limited to 1,000 cents per UTC day by default; this check is
+serialized with the ledger posting so concurrent requests cannot exceed it.
+Signup grants are excluded from this cap. The default request limit is five
+per minute per user and per IP. These faucet settings are configurable with
+`AUTH_FAUCET_GRANT_CENTS`, `AUTH_FAUCET_DAILY_LIMIT_CENTS`, and
+`AUTH_FAUCET_RATE_LIMIT_PER_MINUTE`. System-role grants remain ledgered and are
+exempt from the self-service amount, daily, and rate limits. The per-minute
+limits use the existing process-local limiter; deployments with multiple API
+instances need a shared rate-limit store for a service-wide limit.
 
 Passwords are stored only as Argon2id PHC strings using 19 MiB memory, time
 cost 2, parallelism 1, and a 32-byte output. The database rejects a hash that

@@ -4,7 +4,7 @@ import Fastify, {
   type FastifyInstance,
   type FastifyRequest,
 } from "fastify";
-import type { Pool } from "pg";
+import type { Pool, PoolClient } from "pg";
 import {
   AccountNotFoundError,
   LedgerError,
@@ -15,6 +15,7 @@ import {
   reverseLedgerTransaction,
   type Currency,
   type LedgerTransactionType,
+  type PostLedgerInput,
 } from "./ledger.js";
 import {
   cancelOrder,
@@ -451,6 +452,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   const signupIpLimiter = new FixedWindowRateLimiter(
     auth.signupRateLimitPerHour,
     3_600_000
+  );
+  const faucetActorLimiter = new FixedWindowRateLimiter(
+    auth.faucetRateLimitPerMinute,
+    60_000
+  );
+  const faucetIpLimiter = new FixedWindowRateLimiter(
+    auth.faucetRateLimitPerMinute,
+    60_000
   );
   const limits: ReadLimitConfig = {
     ...loadReadLimitConfig(),
@@ -1147,20 +1156,37 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
     let userId: string;
     if (actor.userId === SYSTEM_USER_ID) {
+      await requireAdminRole(pool, actor.userId, ["system"]);
       userId = requiredString(body.userId, "userId");
+      if (!isUuid(userId)) {
+        throw new ValidationError("userId must be a UUID");
+      }
     } else {
       if (body.userId !== undefined && body.userId !== actor.userId) {
         throw new PermissionDeniedError(
           "A user may only request a faucet grant for their own account"
         );
       }
-      await assertCanDeposit(pool, actor.userId);
       userId = actor.userId;
+      if (
+        !faucetActorLimiter.consume(actor.userId) ||
+        !faucetIpLimiter.consume(request.ip)
+      ) {
+        throw new RateLimitError();
+      }
     }
 
     const amountCents = parseCents(body.amountCents, "amountCents");
     if (amountCents <= 0n) {
       throw new ValidationError("amountCents must be positive");
+    }
+    if (
+      actor.userId !== SYSTEM_USER_ID &&
+      amountCents !== BigInt(auth.faucetGrantCents)
+    ) {
+      throw new ValidationError(
+        `Self-service faucet grants must be exactly ${auth.faucetGrantCents} cents`
+      );
     }
 
     const accountResult = await pool.query<{ id: string }>(
@@ -1176,7 +1202,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       throw new AccountNotFoundError(`available cash account for user ${userId}`);
     }
 
-    const result = await postLedgerTransaction(pool, {
+    const grantInput: PostLedgerInput = {
       actorId: actor.userId,
       idempotencyKey: idempotencyKeyFrom(request.headers),
       operation: "faucet.grant",
@@ -1187,7 +1213,70 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         { accountId: SYSTEM_FAUCET_ACCOUNT_ID, amountCents: -amountCents },
         { accountId: account.id, amountCents },
       ],
-    });
+    };
+    const grantGuard =
+      actor.userId === SYSTEM_USER_ID
+        ? undefined
+        : async (client: PoolClient) => {
+          await client.query(
+            `SELECT user_id
+               FROM user_profiles
+              WHERE user_id = $1
+              FOR UPDATE`,
+            [userId]
+          );
+          await assertCanDeposit(client, userId);
+
+          const dailyUsage = await client.query<{
+            granted_cents: string;
+            retry_after_seconds: number;
+          }>(
+            `WITH bounds AS (
+               SELECT db_now,
+                      date_trunc('day', db_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+                        AS day_start
+                 FROM (SELECT transaction_timestamp() AS db_now) clock
+             )
+             SELECT COALESCE((
+                      SELECT SUM(entry.amount_cents)
+                        FROM ledger_transactions ledger_tx
+                        JOIN ledger_entries entry
+                          ON entry.transaction_id = ledger_tx.id
+                        JOIN accounts acct
+                          ON acct.id = entry.account_id
+                       WHERE ledger_tx.actor_id = $1
+                         AND ledger_tx.tx_type = 'faucet_grant'
+                         AND ledger_tx.created_at >= bounds.day_start
+                         AND ledger_tx.created_at < bounds.day_start + interval '1 day'
+                         AND acct.user_id = $1
+                         AND acct.account_type = 'user_cash_available'
+                         AND entry.amount_cents > 0
+                    ), 0)::text AS granted_cents,
+                    GREATEST(
+                      1,
+                      CEIL(EXTRACT(EPOCH FROM (
+                        bounds.day_start + interval '1 day' - bounds.db_now
+                      )))
+                    )::integer AS retry_after_seconds
+               FROM bounds`,
+            [userId]
+          );
+          const usage = dailyUsage.rows[0];
+          if (!usage) {
+            throw new LedgerError(
+              "Unable to check the daily faucet limit",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+          if (
+            BigInt(usage.granted_cents) + amountCents >
+            BigInt(auth.faucetDailyLimitCents)
+          ) {
+            throw new RateLimitError(usage.retry_after_seconds);
+          }
+        };
+    const result = await postLedgerTransaction(pool, grantInput, grantGuard);
 
     return reply.status(result.replayed ? 200 : 201).send(result);
   });
