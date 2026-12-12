@@ -1804,6 +1804,19 @@ describe("M4 risk and lifecycle gates", () => {
         },
       });
       expect(response.statusCode).not.toBe(201);
+
+      await expect(
+        appPool.query(
+          `INSERT INTO orders
+             (user_id, market_id, side, outcome, price_cents, quantity,
+              remaining_quantity, fee_bps, placement_actor_id,
+              placement_idempotency_key)
+           SELECT $1, m.id, 'buy', 'YES', 60, 1, 1, m.taker_fee_bps, $1, $3
+             FROM markets m
+            WHERE m.id = $2`,
+          [user.userId, marketId, key()]
+        )
+      ).rejects.toMatchObject({ constraint: "orders_market_not_open" });
     } finally {
       await server.close();
     }

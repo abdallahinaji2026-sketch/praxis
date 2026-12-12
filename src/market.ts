@@ -1417,6 +1417,15 @@ export async function placeOrder(
       if (market.status !== "open") {
         throw new MarketNotOpenError(market.status);
       }
+      const deadline = await context.client.query<{ closed: boolean }>(
+        `SELECT close_time IS NOT NULL AND close_time <= clock_timestamp() AS closed
+           FROM market_specs
+          WHERE market_id = $1`,
+        [marketId]
+      );
+      if (deadline.rows[0]?.closed) {
+        throw new MarketNotOpenError("closed");
+      }
 
       // This is the authorization gate, not the UI. It shares the order
       // transaction and therefore the same snapshot as reservations, trades,
