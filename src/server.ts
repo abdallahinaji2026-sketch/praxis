@@ -547,6 +547,24 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return decision;
   }
 
+  async function requirePublicMarketView(
+    request: FastifyRequest,
+    marketId: string
+  ): Promise<void> {
+    if (!isUuid(marketId)) {
+      throw new ValidationError("marketId must be a UUID");
+    }
+    const market = await pool.query<{ visibility: MarketVisibility }>(
+      "SELECT visibility FROM markets WHERE id = $1",
+      [marketId]
+    );
+    if (market.rows[0]?.visibility !== "local") {
+      return;
+    }
+    const actor = await requireActor(request);
+    await requireMarketView(actor, request, marketId);
+  }
+
   app.get("/health", async () => ({ status: "ok", currency: "PLAY" }));
 
   // -------------------------------------------------------------------------
@@ -1134,6 +1152,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/v1/markets/:marketId/log", async (request) => {
     consumeRead(request);
     const { marketId } = request.params as { marketId: string };
+    await requirePublicMarketView(request, marketId);
     const query = request.query as Record<string, unknown>;
     return getPublicLogPage(pool, marketId, {
       limit: queryString(query.limit, "limit") ?? undefined,
@@ -1142,7 +1161,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.get("/v1/markets/:marketId/log/verify", async (request) => {
+    consumeRead(request);
     const { marketId } = request.params as { marketId: string };
+    await requirePublicMarketView(request, marketId);
     return verifyPublicLog(pool, marketId);
   });
 

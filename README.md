@@ -679,7 +679,9 @@ one row to `public_log_entries` for that market:
 - Administrator and system actors expose actor id and role.
 - Participant actors are stored as `actor_id = NULL`, `actor_role = NULL`, and
   are rendered as `"market participant"`. The hash covers that redacted form.
-- Public reads need no authentication. `verifyPublicLog` (and the SQL
+- Global-market log reads need no authentication. Local-market log reads
+  require a bearer token and pass the same visibility check as other market
+  reads. Both log routes are rate-limited by IP. `verifyPublicLog` (and the SQL
   `verify_public_log(market_id)`) recomputes the chain and reports the first
   broken sequence.
 
@@ -1085,11 +1087,11 @@ Authorization: Bearer <opaque-session-token>
 Idempotency-Key: <unique-key>   # on money-moving requests
 ```
 
-Public routes are `GET /health`, `GET /v1/markets/:marketId/log`,
-`GET /v1/markets/:marketId/log/verify`, `POST /v1/auth/signup`,
+Public routes are `GET /health`, global-market
+`GET /v1/markets/:marketId/log` and `/log/verify`, `POST /v1/auth/signup`,
 `POST /v1/auth/login`, and the development-only `POST /v1/auth/dev-session`.
-Everything else requires a bearer token. Actor ids in request bodies are
-ignored; the actor is always the session user.
+Local-market log reads and all other protected routes require a bearer token.
+Actor ids in request bodies are ignored; the actor is always the session user.
 
 M1 and M4 identity/wallet:
 
