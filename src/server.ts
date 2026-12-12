@@ -1206,15 +1206,6 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     if (amountCents <= 0n) {
       throw new ValidationError("amountCents must be positive");
     }
-    if (
-      actor.userId !== SYSTEM_USER_ID &&
-      amountCents !== BigInt(auth.faucetGrantCents)
-    ) {
-      throw new ValidationError(
-        `Self-service faucet grants must be exactly ${auth.faucetGrantCents} cents`
-      );
-    }
-
     const accountResult = await pool.query<{ id: string }>(
       `SELECT id
          FROM accounts
@@ -1244,6 +1235,11 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       actor.userId === SYSTEM_USER_ID
         ? undefined
         : async (client: PoolClient) => {
+          if (amountCents !== BigInt(auth.faucetGrantCents)) {
+            throw new ValidationError(
+              `Self-service faucet grants must be exactly ${auth.faucetGrantCents} cents`
+            );
+          }
           await client.query(
             `SELECT user_id
                FROM user_profiles
