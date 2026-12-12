@@ -41,6 +41,8 @@ The lifecycle tick already runs in the standalone server: `src/server.ts` starts
 
 A proposal with **no dispute** is not automatically finalized when its dispute window ends. A resolver must call the existing finalize operation after that window. The tick is wired into the standalone server, not automatically into an app created only with `buildServer()` or embedded by another process. No scheduler change is needed for the standalone app.
 
+**Later lifecycle step, not step 1:** extend the tick to automatically finalize and settle an undisputed proposal once its dispute window ends. The tick, an incoming dispute, and a manual finalize can race at the deadline, so all three must use one database-clock decision and a consistent market/proposal lock order. Whichever valid transition commits first determines the state: a timely dispute prevents finalization; a completed finalization prevents a later dispute. Idempotency and database constraints must ensure settlement happens exactly once, never paying twice or leaving a finalized proposal unsettled.
+
 ### Local-only demo seed
 
 Add `scripts/seed-m6-demo.ts`, exposed as `npm run demo:m6:seed`. It creates deterministic demo markets and four **separate** accounts with only their intended roles: creator (`market_creator`), resolver (`resolver`), reviewer (`dispute_reviewer`), and trader (no admin role). It must set a short dispute window (one minute) **only on these demo market specs**; production markets keep their normal configured window.
@@ -201,6 +203,7 @@ Each substep has a concrete command or browser action so it can be reviewed on i
 | 2b | Self-scoped positions and open-order read models; current-position dispute eligibility in API/database. | Run `npm test`; query positions/orders as the trader and verify another account cannot be selected; try the dispute action with and without a position. |
 | 2c | Budget-based limit quote and the requested signup/top-up faucet policy. | Run `npm test`; quote a fixed PLAY budget, then exercise below/at/above threshold and same-day top-up attempts. |
 | 2d | Database-produced log `hashInput` and browser field-by-field verifier. | Run `npm test`; open a seeded market log, click **Verify chain consistency**, then run mismatch tests for each displayed field. |
+| 2e | **Later lifecycle work:** automatic finalization/settlement of undisputed proposals after the dispute window. | Race the tick against manual finalize and a dispute at the deadline; verify one allowed final state and exactly one settlement transaction/payout. |
 | 3 | Login/signup and protected application shell. | Open `/` in a private browser window, confirm redirect to login, then sign up and land on the market list. |
 | 4a | Responsive market list, filters, search, empty/loading/error states. | Sign in as the seeded trader, open `/`, filter/search visible markets, and check the phone viewport. |
 | 4b | Market detail reads: probability, bounded chart ranges, order book, sources, status strip, and lifecycle states. | Open each seeded market and confirm the no-trades, closed, disputed, resolved, and VOID views; confirm no `All` range or market images. |
