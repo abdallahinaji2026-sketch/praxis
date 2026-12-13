@@ -19,13 +19,45 @@ const marketState = {
   requestId: 0,
   marketsController: null,
 };
+const marketDetailState = {
+  marketId: "",
+  user: null,
+  range: "7D",
+  resources: {
+    detail: { data: null, error: null, updatedAt: null },
+    lifecycle: { data: null, error: null, updatedAt: null },
+    book: { data: null, error: null, updatedAt: null },
+    trades: { data: null, error: null, updatedAt: null },
+    history: { data: null, error: null, updatedAt: null },
+    wallet: { data: null, error: null, updatedAt: null },
+  },
+  inFlight: false,
+  refreshAgain: false,
+  timer: null,
+  controller: null,
+  visibilityHandler: null,
+  pageHideHandler: null,
+};
 
 class ApiError extends Error {
-  constructor(status, code, message) {
+  constructor(status, code, message, retryAfterMs = null) {
     super(message);
     this.status = status;
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
+}
+
+function retryAfterMilliseconds(value) {
+  if (!value) {
+    return null;
+  }
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return seconds * 1_000;
+  }
+  const date = Date.parse(value);
+  return Number.isNaN(date) ? null : Math.max(0, date - Date.now());
 }
 
 async function requestJson(url, options = {}) {
@@ -44,7 +76,8 @@ async function requestJson(url, options = {}) {
     throw new ApiError(
       response.status,
       body.error,
-      typeof body.message === "string" ? body.message : "The request could not be completed."
+      typeof body.message === "string" ? body.message : "The request could not be completed.",
+      retryAfterMilliseconds(response.headers.get("retry-after"))
     );
   }
   return body;
@@ -686,8 +719,1039 @@ function renderMarketList(user) {
   void loadMarkets();
 }
 
+function formatInteger(value) {
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") {
+    return "—";
+  }
+  try {
+    return BigInt(value).toLocaleString();
+  } catch {
+    return "—";
+  }
+}
+
+function formatCents(value) {
+  return Number.isInteger(value) ? `${value}¢` : "—";
+}
+
+function detailResourceMessage(container, name) {
+  const resource = marketDetailState.resources[name];
+  if (resource.error && !resource.data) {
+    container.setAttribute("aria-busy", "false");
+    const message = createTextElement(
+      "p",
+      "detail-resource-error",
+      resource.error === "not_found"
+        ? "This market is unavailable or not visible to your account."
+        : "Could not load this information. Try again."
+    );
+    message.setAttribute("role", "alert");
+    container.append(message);
+    const retry = createTextElement(
+      "button",
+      "secondary-button detail-retry-button",
+      "Try again"
+    );
+    retry.type = "button";
+    retry.addEventListener("click", () => void refreshMarketDetail());
+    container.append(retry);
+    return false;
+  }
+  if (!resource.data) {
+    container.setAttribute("aria-busy", "true");
+    const skeleton = document.createElement("div");
+    skeleton.className = "detail-skeleton";
+    skeleton.setAttribute("aria-hidden", "true");
+    const loading = createTextElement("p", "sr-only", "Loading market data");
+    loading.setAttribute("role", "status");
+    container.append(skeleton, loading);
+    return false;
+  }
+  container.setAttribute("aria-busy", "false");
+  return true;
+}
+
+function renderDetailFrame(user) {
+  app.innerHTML = `
+    <div class="market-page detail-page">
+      <header class="market-header detail-header">
+        <div class="detail-header-main">
+          <a class="wordmark" href="/" aria-label="PRAXIS markets">
+            <span class="brand-mark" aria-hidden="true">P</span>
+            <span>PRAXIS</span>
+          </a>
+          <nav class="app-nav" aria-label="Main navigation">
+            <a href="/">Markets</a>
+          </nav>
+        </div>
+        <div class="market-header-actions">
+          <div class="header-balance">
+            <span class="header-balance-label">Available</span>
+            <strong id="detail-available-balance">Loading…</strong>
+            <span id="detail-wallet-status" class="sr-only" role="status" aria-live="polite"></span>
+          </div>
+          <p class="play-label">PLAY MONEY — no cash value</p>
+          <span id="detail-account-handle" class="account-handle"></span>
+          <button id="detail-logout" class="secondary-button" type="button">Log out</button>
+        </div>
+      </header>
+      <main class="detail-main">
+        <a class="detail-back-link" href="/">← All markets</a>
+        <p id="detail-page-status" class="detail-page-status" role="status" aria-live="polite">Loading market…</p>
+        <div id="detail-page-skeleton" class="detail-page-skeleton" aria-hidden="true"></div>
+        <section id="detail-page-error" class="detail-page-error" aria-live="polite" hidden></section>
+        <div id="detail-content" hidden>
+          <p id="detail-stale-notice" class="detail-stale-warning" role="status" hidden></p>
+          <section id="detail-overview" class="detail-overview" aria-labelledby="detail-question">
+            <div class="detail-overview-copy">
+              <p id="detail-eyebrow" class="eyebrow"></p>
+              <h1 id="detail-question"></h1>
+              <div id="detail-meta" class="detail-meta"></div>
+            </div>
+            <div class="detail-price-summary">
+              <p id="detail-probability-label" class="probability-label">Market estimate</p>
+              <strong id="detail-probability" class="detail-probability">—</strong>
+              <p id="detail-probability-source" class="detail-probability-source"></p>
+              <div id="detail-price-bar" class="detail-price-bar" role="img"></div>
+              <div class="detail-outcome-prices">
+                <span id="detail-yes-price" class="yes-price"></span>
+                <span id="detail-no-price" class="no-price"></span>
+              </div>
+              <p id="detail-no-price-message" class="detail-no-price-message" hidden></p>
+            </div>
+          </section>
+          <section id="detail-status-strip" class="detail-status-strip" aria-label="Market status"></section>
+          <div class="detail-data-grid">
+            <div class="detail-data-column">
+              <section class="detail-panel" aria-labelledby="detail-chart-title">
+                <div class="detail-panel-heading">
+                  <h2 id="detail-chart-title">YES price history</h2>
+                  <div id="detail-history-ranges" class="detail-range-controls" role="group" aria-label="Chart range">
+                    <button type="button" data-range="1D" aria-pressed="false">1D</button>
+                    <button type="button" data-range="7D" aria-pressed="true">7D</button>
+                    <button type="button" data-range="30D" aria-pressed="false">30D</button>
+                    <button type="button" data-range="90D" aria-pressed="false">90D</button>
+                  </div>
+                </div>
+                <div id="detail-history-content" class="detail-chart-content" aria-live="polite"></div>
+              </section>
+              <section class="detail-panel" aria-labelledby="detail-book-title">
+                <div class="detail-panel-heading">
+                  <h2 id="detail-book-title">Order book</h2>
+                  <span class="detail-panel-note">Open limit orders · PLAY market</span>
+                </div>
+                <div id="detail-book-content"></div>
+              </section>
+              <section class="detail-panel" aria-labelledby="detail-trades-title">
+                <div class="detail-panel-heading">
+                  <h2 id="detail-trades-title">Executed trades</h2>
+                  <span class="detail-panel-note">Prices shown as YES probability</span>
+                </div>
+                <div id="detail-trades-content"></div>
+              </section>
+            </div>
+            <aside class="detail-side-column">
+              <section class="detail-panel" aria-labelledby="detail-rules-title">
+                <h2 id="detail-rules-title">Rules and sources</h2>
+                <div id="detail-rules-content"></div>
+              </section>
+              <section class="detail-panel" aria-labelledby="detail-lifecycle-title">
+                <h2 id="detail-lifecycle-title">Resolution timeline</h2>
+                <div id="detail-lifecycle-content"></div>
+              </section>
+            </aside>
+          </div>
+        </div>
+      </main>
+    </div>`;
+
+  document.querySelector("#detail-account-handle").textContent = user.handle;
+  document
+    .querySelector("#detail-logout")
+    .addEventListener("click", () => void logout());
+  document
+    .querySelector("#detail-history-ranges")
+    .addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-range]");
+      if (!button || button.dataset.range === marketDetailState.range) {
+        return;
+      }
+      marketDetailState.range = button.dataset.range;
+      for (const rangeButton of document.querySelectorAll(
+        "#detail-history-ranges button"
+      )) {
+        rangeButton.setAttribute(
+          "aria-pressed",
+          String(rangeButton === button)
+        );
+      }
+      marketDetailState.resources.history.data = null;
+      marketDetailState.resources.history.error = null;
+      marketDetailState.resources.history.updatedAt = null;
+      renderDetailHistory();
+      void refreshMarketDetail();
+    });
+  renderDetailHeaderWallet();
+}
+
+function renderDetailHeaderWallet() {
+  const wallet = marketDetailState.resources.wallet;
+  const balance = document.querySelector("#detail-available-balance");
+  const status = document.querySelector("#detail-wallet-status");
+  if (!balance || !status) {
+    return;
+  }
+  if (wallet.data?.can_view_wallet) {
+    balance.textContent = formatPlayCents(wallet.data.availableCents);
+    status.textContent = wallet.error ? "Balance may be out of date" : "Available";
+  } else if (wallet.error) {
+    balance.textContent = "Unavailable";
+    status.textContent = "Balance unavailable";
+  } else {
+    balance.textContent = "Loading…";
+    status.textContent = "";
+  }
+}
+
+const HISTORY_RANGES = {
+  "1D": { durationMs: 24 * 60 * 60 * 1_000, bucket: "15m" },
+  "7D": { durationMs: 7 * 24 * 60 * 60 * 1_000, bucket: "1h" },
+  "30D": { durationMs: 30 * 24 * 60 * 60 * 1_000, bucket: "6h" },
+  "90D": { durationMs: 90 * 24 * 60 * 60 * 1_000, bucket: "1d" },
+};
+
+function marketDetailRequestUrls() {
+  const marketId = encodeURIComponent(marketDetailState.marketId);
+  const now = Date.now();
+  const range = HISTORY_RANGES[marketDetailState.range];
+  const historyQuery = new URLSearchParams({
+    outcome: "YES",
+    bucket: range.bucket,
+    from: new Date(now - range.durationMs).toISOString(),
+    to: new Date(now).toISOString(),
+    limit: "200",
+  });
+  return {
+    detail: `/v1/markets/${marketId}`,
+    lifecycle: `/v1/markets/${marketId}/lifecycle`,
+    book: `/v1/markets/${marketId}/book`,
+    trades: `/v1/markets/${marketId}/trades?limit=100`,
+    history: `/v1/markets/${marketId}/history?${historyQuery.toString()}`,
+    wallet: "/v1/me/wallet",
+  };
+}
+
+function renderDetailPageError(message) {
+  const status = document.querySelector("#detail-page-status");
+  const error = document.querySelector("#detail-page-error");
+  const content = document.querySelector("#detail-content");
+  const skeleton = document.querySelector("#detail-page-skeleton");
+  status.hidden = true;
+  skeleton.hidden = true;
+  error.hidden = false;
+  content.hidden = true;
+  error.replaceChildren();
+  const heading = createTextElement("h1", "", "Market unavailable");
+  const description = createTextElement("p", "", message);
+  const retry = createTextElement(
+    "button",
+    "secondary-button detail-retry-button",
+    "Try again"
+  );
+  retry.type = "button";
+  retry.addEventListener("click", () => void refreshMarketDetail());
+  error.append(heading, description, retry);
+}
+
+function renderDetailLoading() {
+  const status = document.querySelector("#detail-page-status");
+  const error = document.querySelector("#detail-page-error");
+  const content = document.querySelector("#detail-content");
+  const skeleton = document.querySelector("#detail-page-skeleton");
+  if (!marketDetailState.resources.detail.data) {
+    if (marketDetailState.resources.detail.error) {
+      skeleton.hidden = true;
+      renderDetailPageError(
+        marketDetailState.resources.detail.error === "not_found"
+          ? "This market is unavailable or not visible to your account."
+          : "We could not load this market. Check your connection and try again."
+      );
+      return;
+    }
+    status.hidden = false;
+    status.textContent = "Loading market details…";
+    skeleton.hidden = false;
+    error.hidden = true;
+    content.hidden = true;
+    return;
+  }
+  status.hidden = true;
+  skeleton.hidden = true;
+  error.hidden = true;
+  content.hidden = false;
+}
+
+function renderDetailOverview() {
+  const detail = marketDetailState.resources.detail.data;
+  if (!detail) {
+    return;
+  }
+  const question = detail.question || detail.symbol;
+  document.querySelector("#detail-eyebrow").textContent = [
+    detail.symbol,
+    ...((detail.categories ?? []).map((category) => category.name)),
+  ].join(" · ");
+  document.querySelector("#detail-question").textContent = question;
+
+  const meta = document.querySelector("#detail-meta");
+  meta.replaceChildren();
+  const closeTime = detail.closeTime
+    ? `Closes ${formatCloseTime(detail.closeTime)}`
+    : "Close time unavailable";
+  const volume = formatPlayCents(detail.pricing.volume24hCents);
+  const spread =
+    detail.pricing.spreadCents === null
+      ? "Spread unavailable"
+      : `Spread ${formatCents(detail.pricing.spreadCents)}`;
+  for (const value of [closeTime, `24h volume ${volume}`, spread]) {
+    meta.append(createTextElement("span", "", value));
+  }
+
+  const bps = detail.pricing.impliedProbabilityBps;
+  const hasPrice =
+    Number.isInteger(bps) && bps >= 0 && bps <= 10_000;
+  const probability = document.querySelector("#detail-probability");
+  const source = document.querySelector("#detail-probability-source");
+  const priceBar = document.querySelector("#detail-price-bar");
+  const yesPrice = document.querySelector("#detail-yes-price");
+  const noPrice = document.querySelector("#detail-no-price");
+  const noPriceMessage = document.querySelector("#detail-no-price-message");
+  probability.textContent = hasPrice
+    ? `${new Intl.NumberFormat(undefined, {
+        maximumFractionDigits: 1,
+      }).format(bps / 100)}%`
+    : "—";
+  source.textContent = hasPrice
+    ? detail.pricing.impliedProbabilitySource === "book_midpoint"
+      ? "Order book midpoint"
+      : "Last executed trade"
+    : "No reliable market price";
+  priceBar.hidden = !hasPrice;
+  if (hasPrice) {
+    const yesCents = Math.round(bps / 100);
+    const noCents = 100 - yesCents;
+    priceBar.replaceChildren();
+    const yesSegment = document.createElement("span");
+    yesSegment.className = "detail-price-bar-yes";
+    yesSegment.style.width = `${bps / 100}%`;
+    yesSegment.setAttribute("aria-hidden", "true");
+    const noSegment = document.createElement("span");
+    noSegment.className = "detail-price-bar-no";
+    noSegment.style.width = `${100 - bps / 100}%`;
+    noSegment.setAttribute("aria-hidden", "true");
+    priceBar.append(yesSegment, noSegment);
+    priceBar.setAttribute(
+      "aria-label",
+      `YES ${yesCents} cents, NO ${noCents} cents`
+    );
+    yesPrice.textContent = `YES ${yesCents}¢`;
+    noPrice.textContent = `NO ${noCents}¢`;
+    yesPrice.hidden = false;
+    noPrice.hidden = false;
+    noPriceMessage.hidden = true;
+  } else {
+    priceBar.replaceChildren();
+    priceBar.removeAttribute("aria-label");
+    yesPrice.hidden = true;
+    noPrice.hidden = true;
+    noPriceMessage.textContent = "No price yet";
+    noPriceMessage.hidden = false;
+  }
+}
+
+function renderDetailStatus() {
+  const detail = marketDetailState.resources.detail.data;
+  const lifecycle = marketDetailState.resources.lifecycle.data;
+  const strip = document.querySelector("#detail-status-strip");
+  strip.replaceChildren();
+  if (!detail) {
+    return;
+  }
+  const voided = detail.status === "voided" || detail.resolution === "VOID";
+  const statusLabel = voided
+    ? "VOID / Voided"
+    : detail.status.charAt(0).toUpperCase() + detail.status.slice(1);
+  const statusBadge = createTextElement(
+    "span",
+    `market-status status-${detail.status}`,
+    statusLabel
+  );
+  strip.append(statusBadge);
+
+  const dispute = lifecycle?.dispute;
+  if (dispute) {
+    const disputeLabel =
+      dispute.status === "open" ? "Disputed" : `Dispute ${dispute.status}`;
+    strip.append(
+      createTextElement(
+        "span",
+        `detail-dispute-badge${dispute.status === "open" ? " is-open" : ""}`,
+        disputeLabel
+      )
+    );
+  }
+
+  let summary = "Market is open. Its order book and price history are shown below.";
+  if (voided) {
+    summary = "This market was voided; neither YES nor NO is a winning outcome.";
+  } else if (detail.status === "closed") {
+    summary = "Trading is closed. The rules, price history, and lifecycle remain available.";
+  } else if (detail.status === "proposed") {
+    const proposal = lifecycle?.proposal;
+    summary = proposal
+      ? `Resolution proposed as ${proposal.outcome}.`
+      : "A resolution proposal is pending.";
+    if (dispute?.status === "open") {
+      summary += " Trading is unavailable while the dispute is open.";
+    } else if (proposal?.disputeWindowEndsAt) {
+      summary += ` Dispute window ends ${formatCloseTime(proposal.disputeWindowEndsAt)}.`;
+    }
+  } else if (detail.status === "resolved") {
+    summary = `Resolved ${detail.resolution ?? ""}${detail.resolvedAt ? ` at ${formatCloseTime(detail.resolvedAt)}` : ""}.`;
+  } else if (detail.status === "voided") {
+    summary = "This market is voided; settlement uses the recorded VOID price.";
+  }
+  strip.append(createTextElement("p", "detail-status-summary", summary));
+}
+
+function renderResourceErrorNotice(container, name) {
+  const resource = marketDetailState.resources[name];
+  if (resource.error && resource.data) {
+    const updated = resource.updatedAt
+      ? ` Last successful update: ${formatCloseTime(resource.updatedAt)}.`
+      : "";
+    const warning = createTextElement(
+      "p",
+      "detail-stale-warning",
+      `Could not refresh this information.${updated}`
+    );
+    warning.setAttribute("role", "status");
+    container.append(warning);
+  }
+}
+
+function renderDetailHistory() {
+  const container = document.querySelector("#detail-history-content");
+  container.replaceChildren();
+  const resource = marketDetailState.resources.history;
+  if (!detailResourceMessage(container, "history")) {
+    return;
+  }
+  renderResourceErrorNotice(container, "history");
+  const buckets = resource.data.buckets;
+  if (buckets.length === 0) {
+    const empty = createTextElement(
+      "p",
+      "detail-empty-state",
+      "No executed trades in this range. The chart remains unavailable until there is price history."
+    );
+    container.append(empty);
+    return;
+  }
+
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 1000 300");
+  svg.setAttribute("role", "img");
+  svg.setAttribute(
+    "aria-label",
+    `YES price history for the selected ${marketDetailState.range} range`
+  );
+  const title = document.createElementNS("http://www.w3.org/2000/svg", "title");
+  title.textContent = "Executed YES prices";
+  svg.append(title);
+  for (const y of [50, 100, 150, 200, 250]) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("x1", "0");
+    line.setAttribute("x2", "1000");
+    line.setAttribute("y1", String(y));
+    line.setAttribute("y2", String(y));
+    line.setAttribute("class", "detail-chart-gridline");
+    svg.append(line);
+  }
+  const points = buckets.map((bucket, index) => {
+    const x =
+      buckets.length === 1 ? 500 : (index / (buckets.length - 1)) * 1_000;
+    const y = 270 - (bucket.lastPriceCents / 100) * 240;
+    return `${x},${y}`;
+  });
+  const line = document.createElementNS(
+    "http://www.w3.org/2000/svg",
+    "polyline"
+  );
+  line.setAttribute("points", points.join(" "));
+  line.setAttribute("class", "detail-chart-line");
+  svg.append(line);
+  if (buckets.length === 1) {
+    const marker = document.createElementNS(
+      "http://www.w3.org/2000/svg",
+      "circle"
+    );
+    marker.setAttribute("cx", "500");
+    marker.setAttribute(
+      "cy",
+      String(270 - (buckets[0].lastPriceCents / 100) * 240)
+    );
+    marker.setAttribute("r", "7");
+    marker.setAttribute("class", "detail-chart-marker");
+    svg.append(marker);
+  }
+  container.append(svg);
+  const summary = createTextElement(
+    "p",
+    "detail-chart-summary",
+    `${buckets.length} price ${buckets.length === 1 ? "point" : "points"} · first ${formatCents(buckets[0].lastPriceCents)} · latest ${formatCents(buckets[buckets.length - 1].lastPriceCents)}`
+  );
+  container.append(summary);
+}
+
+function renderOrderBookSide(outcome, bids, asks) {
+  const side = document.createElement("section");
+  side.className = "detail-book-outcome";
+  const title = createTextElement("h3", "", `${outcome} book`);
+  side.append(title);
+  const table = document.createElement("table");
+  table.className = "detail-data-table";
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Side", "Price", "Shares"]) {
+    headRow.append(createTextElement("th", "", label));
+  }
+  head.append(headRow);
+  table.append(head);
+  const body = document.createElement("tbody");
+  const entries = [
+    ...asks.map((level) => ({ ...level, label: "Ask" })),
+    ...bids.map((level) => ({ ...level, label: "Bid" })),
+  ];
+  if (entries.length === 0) {
+    const row = document.createElement("tr");
+    const cell = createTextElement("td", "detail-empty-cell", "No resting orders");
+    cell.colSpan = 3;
+    row.append(cell);
+    body.append(row);
+  } else {
+    for (const entry of entries) {
+      const row = document.createElement("tr");
+      row.append(
+        createTextElement(
+          "td",
+          entry.label === "Bid" ? "book-bid" : "book-ask",
+          entry.label
+        ),
+        createTextElement("td", "detail-mono", formatCents(entry.priceCents)),
+        createTextElement("td", "detail-mono", formatInteger(entry.quantity))
+      );
+      body.append(row);
+    }
+  }
+  table.append(body);
+  side.append(table);
+  return side;
+}
+
+function renderDetailBook() {
+  const container = document.querySelector("#detail-book-content");
+  container.replaceChildren();
+  const resource = marketDetailState.resources.book;
+  if (!detailResourceMessage(container, "book")) {
+    return;
+  }
+  renderResourceErrorNotice(container, "book");
+  const grid = document.createElement("div");
+  grid.className = "detail-book-grid";
+  for (const outcome of ["YES", "NO"]) {
+    grid.append(
+      renderOrderBookSide(
+        outcome,
+        resource.data.bids[outcome],
+        resource.data.asks[outcome]
+      )
+    );
+  }
+  container.append(grid);
+}
+
+function tradeYesPrice(trade) {
+  const yesLegs = trade.legs.filter((leg) => leg.outcome === "YES");
+  const noLegs = trade.legs.filter((leg) => leg.outcome === "NO");
+  if (yesLegs.length > 0) {
+    const takerYes = yesLegs.find((leg) => leg.role === "taker");
+    if (yesLegs.length === 2 && takerYes) {
+      return takerYes.priceCents;
+    }
+    return Math.max(...yesLegs.map((leg) => leg.priceCents));
+  }
+  if (noLegs.length > 0) {
+    const takerNo = noLegs.find((leg) => leg.role === "taker");
+    const noPrice =
+      noLegs.length === 2 && takerNo
+        ? takerNo.priceCents
+        : Math.max(...noLegs.map((leg) => leg.priceCents));
+    return 100 - noPrice;
+  }
+  return null;
+}
+
+function renderDetailTrades() {
+  const container = document.querySelector("#detail-trades-content");
+  container.replaceChildren();
+  const resource = marketDetailState.resources.trades;
+  if (!detailResourceMessage(container, "trades")) {
+    return;
+  }
+  renderResourceErrorNotice(container, "trades");
+  const trades = resource.data.trades;
+  if (trades.length === 0) {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-empty-state",
+        "No executed trades have been recorded for this market."
+      )
+    );
+    return;
+  }
+  const table = document.createElement("table");
+  table.className = "detail-data-table";
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of ["Time", "YES price", "Shares"]) {
+    headRow.append(createTextElement("th", "", label));
+  }
+  head.append(headRow);
+  table.append(head);
+  const body = document.createElement("tbody");
+  for (const trade of trades) {
+    const row = document.createElement("tr");
+    row.append(
+      createTextElement("td", "", formatCloseTime(trade.createdAt)),
+      createTextElement(
+        "td",
+        "detail-mono",
+        formatCents(tradeYesPrice(trade))
+      ),
+      createTextElement("td", "detail-mono", formatInteger(trade.quantity))
+    );
+    body.append(row);
+  }
+  table.append(body);
+  container.append(table);
+  if (resource.data.nextCursor) {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-panel-note",
+        `Showing the first ${trades.length} trades in chronological order.`
+      )
+    );
+  }
+}
+
+function appendExternalSource(container, label, name, url) {
+  if (!name && !url) {
+    return;
+  }
+  const item = document.createElement("div");
+  item.className = "detail-source-item";
+  item.append(createTextElement("span", "detail-source-label", label));
+  let safeUrl = null;
+  if (typeof url === "string") {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        safeUrl = parsed.href;
+      }
+    } catch {
+      safeUrl = null;
+    }
+  }
+  if (safeUrl) {
+    const link = createTextElement("a", "", name || safeUrl);
+    link.href = safeUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    item.append(link);
+  } else {
+    item.append(createTextElement("span", "", name || "Source unavailable"));
+  }
+  container.append(item);
+}
+
+function appendRule(container, label, value) {
+  if (value === null || value === undefined || value === "") {
+    return;
+  }
+  const item = document.createElement("div");
+  item.className = "detail-rule-item";
+  item.append(
+    createTextElement("dt", "", label),
+    createTextElement("dd", "", String(value))
+  );
+  container.append(item);
+}
+
+function renderDetailRules() {
+  const container = document.querySelector("#detail-rules-content");
+  container.replaceChildren();
+  const resource = marketDetailState.resources.detail;
+  if (!detailResourceMessage(container, "detail")) {
+    return;
+  }
+  const detail = resource.data;
+  const sources = document.createElement("div");
+  sources.className = "detail-sources";
+  appendExternalSource(
+    sources,
+    "Primary source",
+    detail.sources.primary.name,
+    detail.sources.primary.url
+  );
+  appendExternalSource(
+    sources,
+    "Fallback source",
+    detail.sources.fallback.name,
+    detail.sources.fallback.url
+  );
+  if (sources.childElementCount > 0) {
+    container.append(sources);
+  }
+  const rules = document.createElement("dl");
+  rules.className = "detail-rules-list";
+  appendRule(rules, "Resolution rule", detail.rules.tieBreakRule);
+  appendRule(rules, "Postponement rule", detail.rules.postponementRule);
+  appendRule(rules, "Cancellation rule", detail.rules.cancellationRule);
+  if (detail.rules.cancellationVoidPriceCents !== null) {
+    appendRule(
+      rules,
+      "Cancellation VOID price",
+      formatCents(detail.rules.cancellationVoidPriceCents)
+    );
+  }
+  if (detail.rules.lastTradeFallbackPriceCents !== null) {
+    appendRule(
+      rules,
+      "Fallback price",
+      formatCents(detail.rules.lastTradeFallbackPriceCents)
+    );
+  }
+  if (detail.rules.disputeWindowMinutes !== null) {
+    appendRule(
+      rules,
+      "Dispute window",
+      `${detail.rules.disputeWindowMinutes} minutes`
+    );
+  }
+  if (rules.childElementCount > 0) {
+    container.append(rules);
+  }
+  renderResourceErrorNotice(container, "detail");
+}
+
+function appendTimelineItem(container, label, value) {
+  if (!value) {
+    return;
+  }
+  const item = document.createElement("li");
+  const timestamp = createTextElement(
+    "time",
+    "detail-mono",
+    formatCloseTime(value)
+  );
+  timestamp.dateTime = value;
+  item.append(
+    createTextElement("span", "detail-timeline-label", label),
+    timestamp
+  );
+  container.append(item);
+}
+
+function renderDetailLifecycle() {
+  const container = document.querySelector("#detail-lifecycle-content");
+  container.replaceChildren();
+  const resource = marketDetailState.resources.lifecycle;
+  if (!detailResourceMessage(container, "lifecycle")) {
+    return;
+  }
+  renderResourceErrorNotice(container, "lifecycle");
+  const detail = marketDetailState.resources.detail.data;
+  const lifecycle = resource.data;
+  const timeline = document.createElement("ol");
+  timeline.className = "detail-timeline";
+  appendTimelineItem(timeline, "Scheduled close", detail.closeTime);
+  appendTimelineItem(timeline, "Market closed", lifecycle.closedAt);
+  appendTimelineItem(
+    timeline,
+    "Resolution proposed",
+    lifecycle.proposal?.proposedAt ?? lifecycle.proposedAt
+  );
+  appendTimelineItem(
+    timeline,
+    "Dispute deadline",
+    lifecycle.proposal?.disputeWindowEndsAt
+  );
+  appendTimelineItem(timeline, "Dispute opened", lifecycle.dispute?.openedAt);
+  appendTimelineItem(
+    timeline,
+    "Dispute decision deadline",
+    lifecycle.dispute?.decisionDeadlineAt
+  );
+  appendTimelineItem(timeline, "Dispute decided", lifecycle.dispute?.decidedAt);
+  appendTimelineItem(
+    timeline,
+    "Resolved",
+    lifecycle.resolvedAt ?? detail.resolvedAt
+  );
+  appendTimelineItem(
+    timeline,
+    "VOID recorded",
+    lifecycle.voidRecord?.createdAt ?? lifecycle.voidedAt ?? detail.voidedAt
+  );
+  if (timeline.childElementCount > 0) {
+    container.append(timeline);
+  }
+
+  const proposal = lifecycle.proposal;
+  if (proposal) {
+    const section = document.createElement("section");
+    section.className = "detail-lifecycle-record";
+    section.append(
+      createTextElement("h3", "", `Proposal: ${proposal.outcome}`),
+      createTextElement("p", "", proposal.notes)
+    );
+    appendExternalSource(
+      section,
+      "Evidence",
+      proposal.evidenceUrl,
+      proposal.evidenceUrl
+    );
+    container.append(section);
+  }
+  const dispute = lifecycle.dispute;
+  if (dispute) {
+    const section = document.createElement("section");
+    section.className = "detail-lifecycle-record";
+    section.append(
+      createTextElement("h3", "", `Dispute: ${dispute.status}`),
+      createTextElement("p", "", dispute.reason)
+    );
+    if (dispute.reasoning) {
+      section.append(
+        createTextElement("p", "detail-resolution-reasoning", dispute.reasoning)
+      );
+    }
+    if (dispute.decisionOutcome) {
+      section.append(
+        createTextElement(
+          "p",
+          "",
+          `Decision outcome: ${dispute.decisionOutcome}`
+        )
+      );
+    }
+    container.append(section);
+  }
+  const voidRecord = lifecycle.voidRecord;
+  if (voidRecord) {
+    const section = document.createElement("section");
+    section.className = "detail-lifecycle-record is-void";
+    section.append(
+      createTextElement("h3", "", "VOID / Voided"),
+      createTextElement("p", "", `Source: ${voidRecord.source}`),
+      createTextElement(
+        "p",
+        "",
+        `VOID settlement price: ${formatCents(voidRecord.voidPriceCents)}`
+      ),
+      createTextElement("p", "", voidRecord.reason),
+      createTextElement(
+        "p",
+        "detail-mono",
+        `Recorded ${formatCloseTime(voidRecord.createdAt)}`
+      )
+    );
+    container.append(section);
+  } else if (detail.resolution === "VOID") {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-empty-state",
+        "The market is voided, but the VOID record is unavailable."
+      )
+    );
+  }
+  if (timeline.childElementCount === 0 && !proposal && !dispute && !voidRecord) {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-empty-state",
+        "No resolution or dispute events have been recorded."
+      )
+    );
+  }
+}
+
+function renderMarketDetail() {
+  renderDetailLoading();
+  if (!marketDetailState.resources.detail.data) {
+    return;
+  }
+  const staleNotice = document.querySelector("#detail-stale-notice");
+  const detailResource = marketDetailState.resources.detail;
+  staleNotice.hidden = !detailResource.error;
+  if (detailResource.error) {
+    staleNotice.textContent = `Could not refresh market data. Showing the last successful update from ${formatCloseTime(detailResource.updatedAt)}.`;
+  }
+  renderDetailOverview();
+  renderDetailStatus();
+  renderDetailHistory();
+  renderDetailBook();
+  renderDetailTrades();
+  renderDetailRules();
+  renderDetailLifecycle();
+  renderDetailHeaderWallet();
+}
+
+async function refreshMarketDetail() {
+  if (marketDetailState.inFlight) {
+    marketDetailState.refreshAgain = true;
+    return;
+  }
+  if (!marketDetailState.marketId) {
+    return;
+  }
+  if (marketDetailState.timer !== null) {
+    clearTimeout(marketDetailState.timer);
+    marketDetailState.timer = null;
+  }
+  marketDetailState.inFlight = true;
+  const controller = new AbortController();
+  marketDetailState.controller = controller;
+  const rangeAtStart = marketDetailState.range;
+  const urls = marketDetailRequestUrls();
+  const names = Object.keys(urls);
+  const results = await Promise.allSettled(
+    names.map((name) =>
+      requestJson(urls[name], { signal: controller.signal })
+    )
+  );
+  let retryAfterMs = 0;
+  let shouldRedirect = false;
+  const updatedAt = new Date().toISOString();
+  for (let index = 0; index < names.length; index += 1) {
+    const name = names[index];
+    const result = results[index];
+    if (result.status === "fulfilled") {
+      if (name === "history" && rangeAtStart !== marketDetailState.range) {
+        marketDetailState.refreshAgain = true;
+        continue;
+      }
+      const resource = marketDetailState.resources[name];
+      resource.data = result.value;
+      resource.error = null;
+      resource.updatedAt = updatedAt;
+      continue;
+    }
+    if (result.reason?.name === "AbortError") {
+      continue;
+    }
+    if (result.reason?.status === 401) {
+      shouldRedirect = true;
+    }
+    if (result.reason?.retryAfterMs !== null && result.reason?.retryAfterMs !== undefined) {
+      retryAfterMs = Math.max(retryAfterMs, result.reason.retryAfterMs);
+    }
+    marketDetailState.resources[name].error =
+      result.reason?.status === 403 || result.reason?.status === 404
+        ? "not_found"
+        : "unavailable";
+  }
+  marketDetailState.inFlight = false;
+  marketDetailState.controller = null;
+  if (shouldRedirect) {
+    window.location.replace(
+      `/login?next=${encodeURIComponent(window.location.pathname)}`
+    );
+    return;
+  }
+  renderMarketDetail();
+  if (marketDetailState.refreshAgain && !document.hidden) {
+    marketDetailState.refreshAgain = false;
+    void refreshMarketDetail();
+  } else if (!document.hidden) {
+    marketDetailState.timer = setTimeout(
+      () => void refreshMarketDetail(),
+      Math.max(20_000, retryAfterMs)
+    );
+  }
+}
+
+function stopMarketDetailPolling() {
+  if (marketDetailState.timer !== null) {
+    clearTimeout(marketDetailState.timer);
+    marketDetailState.timer = null;
+  }
+  marketDetailState.controller?.abort();
+  if (marketDetailState.visibilityHandler) {
+    document.removeEventListener(
+      "visibilitychange",
+      marketDetailState.visibilityHandler
+    );
+  }
+  if (marketDetailState.pageHideHandler) {
+    window.removeEventListener("pagehide", marketDetailState.pageHideHandler);
+  }
+  marketDetailState.visibilityHandler = null;
+  marketDetailState.pageHideHandler = null;
+}
+
+function startMarketDetail(user, marketId) {
+  stopMarketDetailPolling();
+  marketDetailState.marketId = marketId;
+  marketDetailState.user = user;
+  marketDetailState.range = "7D";
+  marketDetailState.resources = {
+    detail: { data: null, error: null, updatedAt: null },
+    lifecycle: { data: null, error: null, updatedAt: null },
+    book: { data: null, error: null, updatedAt: null },
+    trades: { data: null, error: null, updatedAt: null },
+    history: { data: null, error: null, updatedAt: null },
+    wallet: { data: null, error: null, updatedAt: null },
+  };
+  marketDetailState.inFlight = false;
+  marketDetailState.refreshAgain = false;
+  renderDetailFrame(user);
+  marketDetailState.visibilityHandler = () => {
+    if (document.hidden) {
+      if (marketDetailState.timer !== null) {
+        clearTimeout(marketDetailState.timer);
+        marketDetailState.timer = null;
+      }
+    } else {
+      marketDetailState.refreshAgain = false;
+      void refreshMarketDetail();
+    }
+  };
+  marketDetailState.pageHideHandler = () => stopMarketDetailPolling();
+  document.addEventListener(
+    "visibilitychange",
+    marketDetailState.visibilityHandler
+  );
+  window.addEventListener("pagehide", marketDetailState.pageHideHandler);
+  void refreshMarketDetail();
+}
+
 async function logout() {
-  const button = document.querySelector("#logout");
+  const button = document.querySelector("#logout, #detail-logout");
   button.disabled = true;
   button.textContent = "Logging out…";
   try {
@@ -763,7 +1827,14 @@ async function initializePage() {
     if (window.location.pathname === "/") {
       renderMarketList(me.user);
     } else {
-      renderPlaceholderShell(me.user, window.location.pathname);
+      const marketMatch = window.location.pathname.match(
+        /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+      );
+      if (marketMatch) {
+        startMarketDetail(me.user, marketMatch[1]);
+      } else {
+        renderPlaceholderShell(me.user, window.location.pathname);
+      }
     }
   } catch (error) {
     if (error.status === 401) {
