@@ -56,6 +56,10 @@
 
 **Tested:** Typecheck passed; fast suite passed (17 files, 184 tests); fuzz suite passed (17 files, 184 tests); scale suite passed (1 test). The seeded lifecycle integration uses the test-only database clock and a disposable database.
 
-**Not tested:** The entire signup-to-settlement journey in one live browser session; the admin browser actions used intercepted fixtures. Physical phones or other browser engines.
+**Live browser journey:** On a fresh disposable database, signed up a new browser user, verified it through the existing compliance service, bought one YES share using the limit-order ticket, closed the market and proposed YES through the existing lifecycle services, and let the normal tick finalize and settle it. The browser then showed the resolved zero-share position and +0.38 PLAY realized PnL; the public verifier confirmed all five lifecycle entries. The generated test credential stayed in a temporary local file and was deleted during cleanup.
+
+**Tested:** The market, portfolio, and verified public log were checked at 390×844 with no horizontal overflow. The desktop admin-console checks and integration suites are listed above. The live admin forms were not used for market close/proposal; those existing service calls were executed against the disposable fixture database.
+
+**Not tested:** Admin-console writes against live HTTP endpoints in the browser; physical phones or other browser engines. The live browser journey used the automatic tick for settlement.
 
 **Local demo access:** For this work, run `npm run demo:m6:seed` only against an explicitly allowed loopback disposable `praxis_test_*` database (`M6_DEMO_SEED_ALLOW_LOCAL=1`); never point it at `praxis` or `praxis_old`. The fixture handles are `m6demo_resolver` and `m6demo_reviewer`; generated credentials are kept in the ignored `.m6-demo-credentials.json` file and must not be committed.
