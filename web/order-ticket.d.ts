@@ -4,3 +4,8 @@ export function formatAveragePriceCents(
   principalCents: string,
   quantity: string
 ): string | null;
+export function ticketErrorMessage(error: {
+  code?: string;
+  message?: string;
+  retryAfterMs?: number | null;
+} | null | undefined): string;

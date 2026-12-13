@@ -16,4 +16,12 @@
 
 **Not tested:** Physical phones or other browser engines; no application passwords or session tokens were printed.
 
-**Next:** Verify the existing order ticket in a browser: confirmation, double click, retry, stale quote, low balance, and cancel. Then implement the dispute action, portfolio/log verifier, and admin journey in order.
+## Step 4c order-ticket browser verification
+
+**Done:** Verified quote confirmation, a rapid double click (one order request), safe retry after the server accepted an order but the response was replaced with a retryable failure, stale-quote detection after another tab changed the book, low-balance rejection, and cancellation of a partially filled order. The low-balance screen now shows a generic PLAY message instead of the backend's internal account identifier.
+
+**Tested:** Browser checks at 1366×900 and 390×844; neither viewport had horizontal overflow. The order retry reused the original idempotency key and returned the accepted order without duplicating it. The stale quote was marked and disabled until refresh. The low-balance request was rejected with HTTP 422 and no order was added; cancellation released the remaining reserve. Typecheck passed; `npm test` and fuzz passed (16 files, 176 tests each); scale passed (1 test).
+
+**Not tested:** Physical phones or other browser engines.
+
+**Next:** Implement the dispute action, portfolio/log verifier, and admin journey in order.

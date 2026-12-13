@@ -3,6 +3,7 @@ import {
   formatAveragePriceCents,
   parsePlayAmountCents,
   parseWholeShares,
+  ticketErrorMessage,
 } from "../web/order-ticket.js";
 
 describe("M6 order ticket money inputs", () => {
@@ -28,5 +29,15 @@ describe("M6 order ticket money inputs", () => {
     expect(formatAveragePriceCents("-508", "10")).toBe("50.80¢");
     expect(formatAveragePriceCents("2", "3")).toBe("0.67¢");
     expect(formatAveragePriceCents("0", "0")).toBeNull();
+  });
+
+  it("does not show internal account identifiers for insufficient-funds errors", () => {
+    const message = ticketErrorMessage({
+      code: "insufficient_funds",
+      message: "Insufficient funds in account 123e4567-e89b-12d3-a456-426614174000",
+    });
+
+    expect(message).toBe("There isn't enough available PLAY to place this order.");
+    expect(message).not.toContain("123e4567");
   });
 });

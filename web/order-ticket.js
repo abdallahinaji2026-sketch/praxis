@@ -32,3 +32,15 @@ export function formatAveragePriceCents(principalCents, quantity) {
   const fraction = (hundredthsOfCent % 100n).toString().padStart(2, "0");
   return `${cents}.${fraction}¢`;
 }
+
+export function ticketErrorMessage(error) {
+  if (error?.code === "insufficient_funds") {
+    return "There isn't enough available PLAY to place this order.";
+  }
+  const message =
+    error instanceof Error ? error.message : "The request could not be completed.";
+  if (error?.retryAfterMs > 0) {
+    return `${message} Try again in about ${Math.ceil(error.retryAfterMs / 1_000)} seconds.`;
+  }
+  return message;
+}

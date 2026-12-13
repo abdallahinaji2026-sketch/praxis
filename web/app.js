@@ -2,6 +2,7 @@ import {
   formatAveragePriceCents,
   parsePlayAmountCents,
   parseWholeShares,
+  ticketErrorMessage,
 } from "./order-ticket.js";
 
 const app = document.querySelector("#app");
@@ -1103,15 +1104,6 @@ async function fetchDetailOrderQuote(snapshot) {
       body: JSON.stringify(snapshot),
     }
   );
-}
-
-function ticketErrorMessage(error) {
-  const message =
-    error instanceof Error ? error.message : "The request could not be completed.";
-  if (error?.retryAfterMs > 0) {
-    return `${message} Try again in about ${Math.ceil(error.retryAfterMs / 1_000)} seconds.`;
-  }
-  return message;
 }
 
 function formatSignedPlayCents(value) {
