@@ -182,9 +182,9 @@ M4 settings (optional):
 ```powershell
 $env:AUTH_SESSION_TTL_SECONDS = "604800"   # default: 7 days
 $env:AUTH_DEV_SESSION_ISSUER  = "true"     # default: false; always off when NODE_ENV=production
-$env:AUTH_SIGNUP_PLAY_GRANT_CENTS = "1000" # default: 1,000 PLAY cents ($10.00)
-$env:AUTH_FAUCET_GRANT_CENTS = "1000"      # default: fixed 1,000-cent self-service grant
-$env:AUTH_FAUCET_DAILY_LIMIT_CENTS = "1000" # default: 1,000 cents per user per UTC day
+$env:AUTH_SIGNUP_PLAY_GRANT_CENTS = "100000" # default: 1,000 PLAY
+$env:AUTH_FAUCET_GRANT_CENTS = "10000"      # default: fixed 100 PLAY top-up
+$env:AUTH_FAUCET_DAILY_LIMIT_CENTS = "10000" # default: one 100 PLAY grant per UTC day
 $env:AUTH_FAUCET_RATE_LIMIT_PER_MINUTE = "5" # default: per user and per IP
 $env:AUTH_TRUSTED_COUNTRY_HEADER = "x-praxis-country"  # default: disabled
 $env:AUTH_TRUSTED_REGION_HEADER  = "x-praxis-region"   # default: disabled
@@ -752,7 +752,7 @@ in REAL it does. Signup creates the user, credential, profile, available and
 reserved cash accounts, the automatic play-money grant, and the first session in
 one transaction. A duplicate handle returns `409 handle_taken`.
 
-The signup grant defaults to **1,000 PLAY cents** (`$10.00`) and is configurable
+The signup grant defaults to **1,000 PLAY** (100,000 cents) and is configurable
 with `AUTH_SIGNUP_PLAY_GRANT_CENTS`. It posts faucet → available cash as a
 `faucet_grant` with the system actor and the deterministic idempotency key
 `signup.play-grant:<userId>`, completing that key in the same transaction.
@@ -762,12 +762,14 @@ not credit again; reusing the key with a different amount returns
 grant.
 
 Self-service `POST /v1/ledger/faucet-grants` always grants the configured fixed
-amount (default 1,000 cents) and rejects requests that ask for another amount.
-Each user is limited to 1,000 cents per UTC day by default; this check is
-serialized with the ledger posting so concurrent requests cannot exceed it.
-Signup grants are excluded from this cap. The default request limit is five
-per minute per user and per IP. These faucet settings are configurable with
-`AUTH_FAUCET_GRANT_CENTS`, `AUTH_FAUCET_DAILY_LIMIT_CENTS`, and
+amount (default 10,000 cents / 100 PLAY) and rejects requests that ask for
+another amount. A user can receive at most one top-up per UTC day. The check is
+serialized with the ledger posting so concurrent requests cannot create a
+second grant, and signup grants are excluded. A top-up is available only when
+available plus reserved cash is below 5,000 cents / 50 PLAY before the grant.
+The default request limit is five per minute per user and per IP. These faucet
+settings are configurable with `AUTH_FAUCET_GRANT_CENTS`,
+`AUTH_FAUCET_DAILY_LIMIT_CENTS`, and
 `AUTH_FAUCET_RATE_LIMIT_PER_MINUTE`. System-role grants remain ledgered and are
 exempt from the self-service amount, daily, and rate limits. The per-minute
 limits use the existing process-local limiter; deployments with multiple API

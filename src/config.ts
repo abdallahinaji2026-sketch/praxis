@@ -160,21 +160,21 @@ export function loadAuthConfig(): AuthConfig {
     signupPlayGrantCents: parseInteger(
       process.env.AUTH_SIGNUP_PLAY_GRANT_CENTS,
       "AUTH_SIGNUP_PLAY_GRANT_CENTS",
-      1_000,
+      100_000,
       0,
       100_000_000
     ),
     faucetGrantCents: parseInteger(
       process.env.AUTH_FAUCET_GRANT_CENTS,
       "AUTH_FAUCET_GRANT_CENTS",
-      1_000,
+      10_000,
       1,
       100_000_000
     ),
     faucetDailyLimitCents: parseInteger(
       process.env.AUTH_FAUCET_DAILY_LIMIT_CENTS,
       "AUTH_FAUCET_DAILY_LIMIT_CENTS",
-      1_000,
+      10_000,
       1,
       100_000_000
     ),

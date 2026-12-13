@@ -86,6 +86,7 @@ import {
 } from "./readModel.js";
 import { getMarketHistory, type HistoryBucket } from "./history.js";
 import { quoteOrder } from "./quote.js";
+import { utcDayRange } from "./faucetPolicy.js";
 import { MarketNotFoundError } from "./marketErrors.js";
 import {
   listCategories,
@@ -460,6 +461,16 @@ function parsePositiveInteger(value: unknown, field: string): bigint {
     throw new ValidationError(`${field} must be a positive integer encoded as a string`);
   }
   return BigInt(value);
+}
+
+function quoteQuantityFrom(value: unknown): string {
+  if (typeof value !== "number") {
+    return requiredString(value, "quantity");
+  }
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ValidationError("quantity must be a positive safe integer");
+  }
+  return String(value);
 }
 
 function parsePriceCents(value: unknown): number {
@@ -1371,16 +1382,29 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ) {
       throw new ValidationError("priceCents must be an integer");
     }
-    return quoteOrder(pool, {
+    const hasQuantity = body.quantity !== undefined;
+    const hasBudget = body.budgetCents !== undefined;
+    if (hasQuantity === hasBudget) {
+      throw new ValidationError(
+        "Provide either quantity or budgetCents, but not both"
+      );
+    }
+    const quoteInput = {
       marketId,
       actorId: actor.userId,
       side: side as Side,
       outcome: outcome as Outcome,
       priceCents: body.priceCents,
-      quantity:
-        typeof body.quantity === "number"
-          ? String(body.quantity)
-          : requiredString(body.quantity, "quantity"),
+    };
+    if (hasBudget) {
+      return quoteOrder(pool, {
+        ...quoteInput,
+        budgetCents: requiredString(body.budgetCents, "budgetCents"),
+      });
+    }
+    return quoteOrder(pool, {
+      ...quoteInput,
+      quantity: quoteQuantityFrom(body.quantity),
     });
   });
 
@@ -1496,10 +1520,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         );
       }
       userId = actor.userId;
-      if (
-        !faucetActorLimiter.consume(actor.userId) ||
-        !faucetIpLimiter.consume(request.ip)
-      ) {
+      const withinUserLimit = faucetActorLimiter.consume(actor.userId);
+      const withinIpLimit = faucetIpLimiter.consume(request.ip);
+      if (!withinUserLimit || !withinIpLimit) {
         throw new RateLimitError();
       }
     }
@@ -1551,39 +1574,35 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           );
           await assertCanDeposit(client, userId);
 
+          const databaseClock = await client.query<{ db_now: Date }>(
+            "SELECT transaction_timestamp() AS db_now"
+          );
+          const dbNow = databaseClock.rows[0]?.db_now;
+          if (!(dbNow instanceof Date) || Number.isNaN(dbNow.getTime())) {
+            throw new LedgerError(
+              "Unable to read the database clock for the daily faucet limit",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+          const { start, end } = utcDayRange(dbNow);
           const dailyUsage = await client.query<{
             granted_cents: string;
-            retry_after_seconds: number;
           }>(
-            `WITH bounds AS (
-               SELECT db_now,
-                      date_trunc('day', db_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-                        AS day_start
-                 FROM (SELECT transaction_timestamp() AS db_now) clock
-             )
-             SELECT COALESCE((
-                      SELECT SUM(entry.amount_cents)
-                        FROM ledger_transactions ledger_tx
-                        JOIN ledger_entries entry
-                          ON entry.transaction_id = ledger_tx.id
-                        JOIN accounts acct
-                          ON acct.id = entry.account_id
-                       WHERE ledger_tx.actor_id = $1
-                         AND ledger_tx.tx_type = 'faucet_grant'
-                         AND ledger_tx.created_at >= bounds.day_start
-                         AND ledger_tx.created_at < bounds.day_start + interval '1 day'
-                         AND acct.user_id = $1
-                         AND acct.account_type = 'user_cash_available'
-                         AND entry.amount_cents > 0
-                    ), 0)::text AS granted_cents,
-                    GREATEST(
-                      1,
-                      CEIL(EXTRACT(EPOCH FROM (
-                        bounds.day_start + interval '1 day' - bounds.db_now
-                      )))
-                    )::integer AS retry_after_seconds
-               FROM bounds`,
-            [userId]
+            `SELECT COALESCE(SUM(entry.amount_cents), 0)::text AS granted_cents
+               FROM ledger_transactions ledger_tx
+               JOIN ledger_entries entry
+                 ON entry.transaction_id = ledger_tx.id
+               JOIN accounts acct
+                 ON acct.id = entry.account_id
+              WHERE ledger_tx.actor_id = $1
+                AND ledger_tx.tx_type = 'faucet_grant'
+                AND ledger_tx.created_at >= $2
+                AND ledger_tx.created_at < $3
+                AND acct.user_id = $1
+                AND acct.account_type = 'user_cash_available'
+                AND entry.amount_cents > 0`,
+            [userId, start, end]
           );
           const usage = dailyUsage.rows[0];
           if (!usage) {
@@ -1594,10 +1613,60 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             );
           }
           if (
+            BigInt(usage.granted_cents) > 0n ||
             BigInt(usage.granted_cents) + amountCents >
-            BigInt(auth.faucetDailyLimitCents)
+              BigInt(auth.faucetDailyLimitCents)
           ) {
-            throw new RateLimitError(usage.retry_after_seconds);
+            throw new RateLimitError(
+              Math.max(
+                1,
+                Math.ceil((end.getTime() - dbNow.getTime()) / 1000)
+              )
+            );
+          }
+
+          // Freeze cash balances through the grant commit using ledger lock order.
+          const cashAccounts = await client.query<{ id: string }>(
+            `SELECT id
+               FROM accounts
+              WHERE (user_id = $1
+                     AND account_type IN ('user_cash_available', 'user_cash_reserved'))
+                 OR id = $2
+              ORDER BY id`,
+            [userId, SYSTEM_FAUCET_ACCOUNT_ID]
+          );
+          const accountIds = cashAccounts.rows.map((row) => row.id);
+          const lockedAccounts = await client.query<{ id: string }>(
+            "SELECT id FROM lock_accounts($1::uuid[])",
+            [accountIds]
+          );
+          if (accountIds.length !== 3 || lockedAccounts.rowCount !== 3) {
+            throw new LedgerError(
+              "Unable to lock the faucet and user cash accounts",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+
+          const walletBalance = await client.query<{ total_cents: string }>(
+            `SELECT COALESCE(SUM(balance_cents), 0)::text AS total_cents
+               FROM accounts
+              WHERE user_id = $1
+                AND account_type IN ('user_cash_available', 'user_cash_reserved')`,
+            [userId]
+          );
+          const totalCents = walletBalance.rows[0]?.total_cents;
+          if (totalCents === undefined) {
+            throw new LedgerError(
+              "Unable to check the available and reserved PLAY balance",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+          if (BigInt(totalCents) >= 5_000n) {
+            throw new ValidationError(
+              "Self-service top-ups require available plus reserved balance below 5000 cents"
+            );
           }
         };
     const result = await postLedgerTransaction(pool, grantInput, grantGuard);

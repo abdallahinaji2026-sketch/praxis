@@ -651,7 +651,7 @@ export async function signup(
     const playGrant = await grantSignupPlayMoney(client, {
       userId,
       availableAccountId,
-      amountCents: input.playGrantCents ?? 1_000,
+      amountCents: input.playGrantCents ?? 100_000,
     });
     const session = await issueSession(client, {
       userId,

@@ -922,7 +922,7 @@ describe("HTTP API", () => {
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: { ...authHeaders, "idempotency-key": key },
-        payload: { userId: user.userId, amountCents: "1000" },
+        payload: { userId: user.userId, amountCents: "10000" },
       });
       expect(first.statusCode).toBe(201);
       const firstBody = first.json() as LedgerResult;
@@ -933,7 +933,7 @@ describe("HTTP API", () => {
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: { ...authHeaders, "idempotency-key": key },
-        payload: { userId: user.userId, amountCents: "1000" },
+        payload: { userId: user.userId, amountCents: "10000" },
       });
       expect(replay.statusCode).toBe(200);
       expect((replay.json() as LedgerResult).transactionId).toBe(firstBody.transactionId);
@@ -953,7 +953,7 @@ describe("HTTP API", () => {
         headers: authHeaders,
       });
       expect(balance.statusCode).toBe(200);
-      expect((balance.json() as { balanceCents: string }).balanceCents).toBe("1000");
+      expect((balance.json() as { balanceCents: string }).balanceCents).toBe("10000");
     } finally {
       await server.close();
     }

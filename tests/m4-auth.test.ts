@@ -13,6 +13,7 @@ import { createOpenMarket } from "../src/lifecycle.js";
 import { evaluatePermissions } from "../src/permissions.js";
 import { buildServer } from "../src/server.js";
 import { postLedgerTransaction } from "../src/ledger.js";
+import { utcDayRange } from "../src/faucetPolicy.js";
 import {
   MARKET_CREATOR_BOT_ID,
 } from "./m3-helpers.js";
@@ -358,7 +359,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(verifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
       expect(faucet.statusCode).toBe(201);
 
@@ -372,7 +373,7 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "1000",
+        availableCents: "10000",
       });
 
       const unverifiedFaucet = await server.inject({
@@ -382,7 +383,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(unverifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
       expect(unverifiedFaucet.statusCode).toBe(201);
 
@@ -396,7 +397,7 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "1000",
+        availableCents: "10000",
       });
 
       const systemToken = await authToken(SYSTEM_USER_ID);
@@ -453,9 +454,7 @@ describe("M4 authenticated identity", () => {
   it("limits fixed grants per UTC day and serializes concurrent requests", async () => {
     const user = await createUser(appPool);
     const token = await authToken(user.userId);
-    const server = makeServer({
-      auth: { faucetGrantCents: 1_000, faucetDailyLimitCents: 1_000 },
-    });
+    const server = makeServer({ auth: { faucetDailyLimitCents: 20_000 } });
     const headers = bearerHeaders(token);
     const firstKey = key();
     const secondKey = key();
@@ -464,7 +463,7 @@ describe("M4 authenticated identity", () => {
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: { ...headers, "idempotency-key": idempotencyKey },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
 
     try {
@@ -491,7 +490,94 @@ describe("M4 authenticated identity", () => {
         url: "/v1/me/wallet",
         headers,
       });
-      expect(wallet.json()).toMatchObject({ availableCents: "1000" });
+      expect(wallet.json()).toMatchObject({ availableCents: "10000" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("uses UTC midnight as the faucet daily-limit boundary", () => {
+    expect(utcDayRange(new Date("2025-01-01T23:59:59.999Z"))).toEqual({
+      start: new Date("2025-01-01T00:00:00.000Z"),
+      end: new Date("2025-01-02T00:00:00.000Z"),
+    });
+    expect(utcDayRange(new Date("2025-01-02T00:00:00.000Z"))).toEqual({
+      start: new Date("2025-01-02T00:00:00.000Z"),
+      end: new Date("2025-01-03T00:00:00.000Z"),
+    });
+    expect(utcDayRange(new Date("2025-01-02T01:00:00.000+01:00"))).toEqual({
+      start: new Date("2025-01-02T00:00:00.000Z"),
+      end: new Date("2025-01-03T00:00:00.000Z"),
+    });
+  });
+
+  it("checks available plus reserved balance strictly below 50 PLAY before top-up", async () => {
+    const [below, at, above, reserved] = await Promise.all([
+      createUser(appPool),
+      createUser(appPool),
+      createUser(appPool),
+      createUser(appPool),
+    ]);
+    await fund(below, 4_999n);
+    await fund(at, 5_000n);
+    await fund(above, 5_001n);
+    await fund(reserved, 6_000n);
+
+    const marketId = await market();
+    await placeOrder(appPool, {
+      actorId: reserved.userId,
+      idempotencyKey: key(),
+      marketId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 49,
+      quantity: 20n,
+    });
+
+    const server = makeServer();
+    try {
+      const users = [below, at, above, reserved];
+      const tokens = await Promise.all(users.map((user) => authToken(user.userId)));
+      const responses = await Promise.all(
+        users.map((user, index) =>
+          server.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            headers: {
+              ...bearerHeaders(tokens[index]!),
+              "idempotency-key": key(),
+            },
+            payload: { amountCents: "10000" },
+          })
+        )
+      );
+      expect(responses.map((response) => response.statusCode)).toEqual([
+        201, 400, 400, 400,
+      ]);
+      expect(responses[1]!.json().message).toContain(
+        "available plus reserved balance below 5000 cents"
+      );
+      expect(responses[2]!.json().message).toContain(
+        "available plus reserved balance below 5000 cents"
+      );
+      const reservedWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(tokens[3]!),
+      });
+      expect(reservedWallet.json()).toMatchObject({
+        availableCents: "4980",
+        reservedCents: "1020",
+      });
+      expect(responses[3]!.json().message).toContain(
+        "available plus reserved balance below 5000 cents"
+      );
+      const belowWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(tokens[0]!),
+      });
+      expect(belowWallet.json()).toMatchObject({ availableCents: "14999" });
     } finally {
       await server.close();
     }
@@ -527,7 +613,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(token),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
       expect(grant.statusCode).toBe(201);
 
@@ -536,7 +622,7 @@ describe("M4 authenticated identity", () => {
         url: "/v1/me/wallet",
         headers: bearerHeaders(token),
       });
-      expect(wallet.json()).toMatchObject({ availableCents: "2000" });
+      expect(wallet.json()).toMatchObject({ availableCents: "11000" });
     } finally {
       await server.close();
     }
@@ -765,7 +851,7 @@ describe("M4 first-party auth", () => {
       expect(body.token.length).toBeGreaterThan(32);
       expect(JSON.stringify(body)).not.toContain("$argon2");
       expect(body.playGrant).toMatchObject({
-        amountCents: "1000",
+        amountCents: "100000",
         currency: "PLAY",
         replayed: false,
       });
@@ -777,7 +863,7 @@ describe("M4 first-party auth", () => {
         headers: bearerHeaders(body.token),
       });
       expect(startingWallet.json()).toMatchObject({
-        availableCents: "1000",
+        availableCents: "100000",
         currency: "PLAY",
       });
 
@@ -907,11 +993,11 @@ describe("M4 first-party auth", () => {
         const replay = await grantSignupPlayMoney(client, {
           userId: body.userId,
           availableAccountId: account.rows[0]!.id,
-          amountCents: 1_000,
+          amountCents: 100_000,
         });
         await client.query("COMMIT");
         expect(replay).toMatchObject({
-          amountCents: "1000",
+          amountCents: "100000",
           transactionId: body.playGrant.transactionId,
           replayed: true,
         });
