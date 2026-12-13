@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import { readFile } from "node:fs/promises";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -669,6 +670,56 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return authenticateRequest(pool, authorizationFromRequest(request));
   }
 
+  async function sendWebPage(reply: FastifyReply): Promise<FastifyReply> {
+    const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
+    return reply
+      .header("cache-control", "no-store")
+      .header(
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+      )
+      .header("referrer-policy", "same-origin")
+      .header("x-content-type-options", "nosniff")
+      .type("text/html; charset=utf-8")
+      .send(html);
+  }
+
+  async function sendWebAsset(
+    reply: FastifyReply,
+    fileName: "app.css" | "app.js" | "favicon.svg",
+    contentType: string
+  ): Promise<FastifyReply> {
+    const contents = await readFile(new URL(`../web/${fileName}`, import.meta.url), "utf8");
+    return reply
+      .header("cache-control", "no-store")
+      .header("x-content-type-options", "nosniff")
+      .type(contentType)
+      .send(contents);
+  }
+
+  async function serveProtectedWebPage(
+    request: FastifyRequest,
+    reply: FastifyReply
+  ): Promise<FastifyReply> {
+    const requestedPath = request.url.split("?", 1)[0] || "/";
+    const loginUrl = `/login?next=${encodeURIComponent(requestedPath)}`;
+    if (!cookieValue(request, SESSION_COOKIE_NAME)) {
+      return reply.redirect(loginUrl);
+    }
+
+    try {
+      await requireActor(request);
+    } catch (error) {
+      if (error instanceof LedgerError && error.httpStatus === 401) {
+        clearSessionCookies(reply);
+        return reply.redirect(loginUrl);
+      }
+      throw error;
+    }
+
+    return sendWebPage(reply);
+  }
+
   /**
    * Location is taken only from headers named in server configuration. The
    * client can never supply these through a request body or query string.
@@ -749,6 +800,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
 
   app.get("/health", async () => ({ status: "ok", currency: "PLAY" }));
+
+  app.get("/login", async (_request, reply) => sendWebPage(reply));
+  app.get("/signup", async (_request, reply) => sendWebPage(reply));
+  app.get("/assets/app.css", async (_request, reply) =>
+    sendWebAsset(reply, "app.css", "text/css; charset=utf-8")
+  );
+  app.get("/assets/app.js", async (_request, reply) =>
+    sendWebAsset(reply, "app.js", "text/javascript; charset=utf-8")
+  );
+  app.get("/assets/favicon.svg", async (_request, reply) =>
+    sendWebAsset(reply, "favicon.svg", "image/svg+xml")
+  );
+  app.get("/", serveProtectedWebPage);
+  app.get("/markets/:marketId", serveProtectedWebPage);
+  app.get("/portfolio", serveProtectedWebPage);
+  app.get("/log", serveProtectedWebPage);
+  app.get("/admin", serveProtectedWebPage);
 
   // -------------------------------------------------------------------------
   // Authentication and self-service identity
