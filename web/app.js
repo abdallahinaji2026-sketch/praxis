@@ -97,6 +97,26 @@ const publicLogState = {
   loading: true,
   verifying: false,
 };
+const adminState = {
+  user: null,
+  roles: null,
+  markets: [],
+  queue: [],
+  disputes: [],
+  notice: "",
+  loading: true,
+  roleError: "",
+  marketsError: "",
+  queueError: "",
+  disputesError: "",
+  proposalAttempt: null,
+  decisionAttempts: new Map(),
+  activeDecisionId: null,
+  voidAttempt: null,
+  voidMarketId: "",
+  voidConfirmed: false,
+  voidLoading: false,
+};
 
 class ApiError extends Error {
   constructor(status, code, message, retryAfterMs = null) {
@@ -342,6 +362,7 @@ function renderPlaceholderShell(user, path) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/admin">Admin</a>
           </nav>
           <p class="play-label">PLAY MONEY — no cash value</p>
         </div>
@@ -718,6 +739,7 @@ function renderMarketList(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/" aria-current="page">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/admin">Admin</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -855,6 +877,7 @@ function renderPortfolioPage(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio" aria-current="page">Portfolio</a>
+            <a href="/admin">Admin</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1240,6 +1263,7 @@ function renderPublicLogPage(user, marketId) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/admin">Admin</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1471,6 +1495,678 @@ async function verifyDisplayedPublicLog() {
   }
 }
 
+function adminNode(tag, className = "", text = "") {
+  const node = document.createElement(tag);
+  if (className) {
+    node.className = className;
+  }
+  if (text) {
+    node.textContent = text;
+  }
+  return node;
+}
+
+function adminField(labelText, control) {
+  const label = adminNode("label", "admin-field", labelText);
+  label.append(control);
+  return label;
+}
+
+function adminSection(title, description = "") {
+  const section = adminNode("section", "admin-card");
+  section.append(adminNode("h2", "", title));
+  if (description) {
+    section.append(adminNode("p", "admin-description", description));
+  }
+  return section;
+}
+
+function adminTextArea(name, value = "") {
+  const control = adminNode("textarea", "admin-control");
+  control.name = name;
+  control.value = value;
+  control.required = true;
+  control.rows = 3;
+  return control;
+}
+
+function adminSelect(name, options, selected = "") {
+  const control = adminNode("select", "admin-control");
+  control.name = name;
+  control.required = true;
+  for (const [value, label] of options) {
+    const option = adminNode("option", "", label);
+    option.value = value;
+    control.append(option);
+  }
+  if (selected) {
+    control.value = selected;
+  }
+  return control;
+}
+
+function adminSafeError(error) {
+  if (error.status === 401) {
+    return "Your session expired. Sign in again to continue.";
+  }
+  if (error.status === 403) {
+    return "Your current role does not permit this action.";
+  }
+  if (error.status === 409) {
+    return "The market or request state changed. Refresh the console and review it before trying again.";
+  }
+  if (error.status === 429) {
+    return "Too many requests. Wait briefly, then retry the same request.";
+  }
+  return "The request did not complete. Retry the same request or refresh the console.";
+}
+
+function adminRequestOptions(body, key) {
+  return {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "idempotency-key": key,
+    },
+    body: JSON.stringify(body),
+  };
+}
+
+function newAdminIdempotencyKey() {
+  return crypto.randomUUID();
+}
+
+function renderAdminPage(user) {
+  adminState.user = user;
+  adminState.loading = true;
+  adminState.roles = null;
+  adminState.roleError = "";
+  adminState.marketsError = "";
+  adminState.queueError = "";
+  adminState.disputesError = "";
+  app.innerHTML = `
+    <div class="market-page admin-page">
+      <header class="market-header detail-header">
+        <div class="detail-header-main">
+          <a class="wordmark" href="/" aria-label="PRAXIS markets">
+            <span class="brand-mark" aria-hidden="true">P</span>
+            <span>PRAXIS</span>
+          </a>
+          <nav class="app-nav" aria-label="Main navigation">
+            <a href="/">Markets</a>
+            <a href="/portfolio">Portfolio</a>
+            <a href="/admin" aria-current="page">Admin</a>
+          </nav>
+        </div>
+        <div class="market-header-actions">
+          <p class="play-label">PLAY MONEY — no cash value</p>
+          <span id="admin-account-handle" class="account-handle"></span>
+          <button id="admin-logout" class="secondary-button" type="button">Log out</button>
+        </div>
+      </header>
+      <main class="market-main admin-main">
+        <p class="eyebrow">Existing lifecycle controls</p>
+        <h1>Admin console</h1>
+        <p class="admin-page-intro">Actions use the existing server-authorized lifecycle APIs. Review each market and its evidence before submitting.</p>
+        <p id="admin-page-status" class="admin-page-status" role="status" aria-live="polite">Checking your assigned role…</p>
+        <div id="admin-global-notice" class="admin-notice" role="status" aria-live="polite" hidden></div>
+        <div id="admin-content" class="admin-content" aria-busy="true"></div>
+        <button id="admin-refresh" class="secondary-button" type="button">Refresh console</button>
+      </main>
+    </div>`;
+  document.querySelector("#admin-account-handle").textContent = user.handle;
+  document.querySelector("#admin-logout").addEventListener("click", () => void logout());
+  document.querySelector("#admin-refresh").addEventListener("click", () => void loadAdminData());
+  void loadAdminData();
+}
+
+async function loadAdminData() {
+  adminState.loading = true;
+  adminState.roleError = "";
+  adminState.marketsError = "";
+  adminState.queueError = "";
+  adminState.disputesError = "";
+  const status = document.querySelector("#admin-page-status");
+  if (status) {
+    status.textContent = "Checking your assigned role…";
+  }
+  renderAdminContent();
+  try {
+    const roleResult = await requestJson("/v1/me/admin-roles");
+    adminState.roles = Array.isArray(roleResult.roles) ? roleResult.roles : [];
+    if (adminState.roles.length === 0) {
+      adminState.markets = [];
+      adminState.queue = [];
+      adminState.disputes = [];
+      adminState.loading = false;
+      renderAdminContent();
+      return;
+    }
+
+    const canReadMarkets = adminState.roles.some((role) =>
+      ["market_creator", "resolver", "dispute_reviewer", "compliance", "system"].includes(role)
+    );
+    const canReadQueue = adminState.roles.some((role) =>
+      ["resolver", "dispute_reviewer", "system"].includes(role)
+    );
+    const canReadDisputes = adminState.roles.some((role) =>
+      ["dispute_reviewer", "system"].includes(role)
+    );
+    const requests = await Promise.allSettled([
+      canReadMarkets
+        ? requestJson("/v1/admin/markets?status=open,closed,proposed&limit=100")
+        : Promise.resolve({ items: [] }),
+      canReadQueue
+        ? requestJson("/v1/admin/resolution-queue?limit=100")
+        : Promise.resolve({ items: [] }),
+      canReadDisputes
+        ? requestJson("/v1/admin/disputes?limit=100")
+        : Promise.resolve({ items: [] }),
+    ]);
+    const [marketsResult, queueResult, disputesResult] = requests;
+    for (const result of requests) {
+      if (result.status === "rejected" && result.reason.status === 401) {
+        window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+        return;
+      }
+    }
+    adminState.markets = marketsResult.status === "fulfilled" && Array.isArray(marketsResult.value.items)
+      ? marketsResult.value.items
+      : [];
+    adminState.queue = queueResult.status === "fulfilled" && Array.isArray(queueResult.value.items)
+      ? queueResult.value.items
+      : [];
+    adminState.disputes = disputesResult.status === "fulfilled" && Array.isArray(disputesResult.value.items)
+      ? disputesResult.value.items
+      : [];
+    if (marketsResult.status === "rejected") {
+      adminState.marketsError = adminSafeError(marketsResult.reason);
+    }
+    if (queueResult.status === "rejected") {
+      adminState.queueError = adminSafeError(queueResult.reason);
+    }
+    if (disputesResult.status === "rejected") {
+      adminState.disputesError = adminSafeError(disputesResult.reason);
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    if (adminState.roles === null) {
+      adminState.roleError = adminSafeError(error);
+    }
+  } finally {
+    adminState.loading = false;
+    if (status && !adminState.roleError) {
+      status.textContent = "";
+    }
+    renderAdminContent();
+  }
+}
+
+function renderAdminContent() {
+  const container = document.querySelector("#admin-content");
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  container.setAttribute("aria-busy", String(adminState.loading));
+  const status = document.querySelector("#admin-page-status");
+  const notice = document.querySelector("#admin-global-notice");
+  if (notice) {
+    notice.hidden = !adminState.notice;
+    notice.textContent = adminState.notice;
+  }
+  if (adminState.loading) {
+    if (status && !adminState.roleError) {
+      status.textContent = "Loading role-authorized lifecycle data…";
+    }
+    return;
+  }
+  if (adminState.roleError) {
+    if (status) {
+      status.textContent = adminState.roleError;
+      status.setAttribute("role", "alert");
+    }
+    return;
+  }
+  if (!adminState.roles?.length) {
+    if (status) {
+      status.textContent = "This account has no assigned admin role. Admin access is provisioned separately for the local demo.";
+    }
+    return;
+  }
+  if (status) {
+    status.textContent = `Assigned roles: ${adminState.roles.join(", ")}.`;
+    status.removeAttribute("role");
+  }
+  if (adminState.marketsError) {
+    const error = adminNode("p", "admin-error", adminState.marketsError);
+    error.setAttribute("role", "alert");
+    container.append(error);
+  }
+  if (adminState.roles.some((role) => ["resolver", "system"].includes(role))) {
+    renderAdminProposal(container);
+  }
+  if (adminState.roles.some((role) => ["dispute_reviewer", "system"].includes(role))) {
+    renderAdminDisputes(container);
+    renderAdminEmergencyVoid(container);
+  }
+  if (adminState.roles.some((role) => ["resolver", "dispute_reviewer", "system"].includes(role))) {
+    renderAdminQueue(container);
+  }
+  if (!adminState.roles.some((role) => ["resolver", "dispute_reviewer", "system"].includes(role))) {
+    container.append(
+      adminNode("p", "admin-muted", "Your assigned role does not include any lifecycle actions in this console.")
+    );
+  }
+}
+
+function renderAdminProposal(container) {
+  const section = adminSection(
+    "Propose a resolution",
+    "Choose a closed market and submit the outcome, source evidence URL, and notes. Proposals are subject to the existing dispute window."
+  );
+  const attempt = adminState.proposalAttempt;
+  const form = adminNode("form", "admin-form");
+  const marketOptions = adminState.markets
+    .filter((market) => market.status === "closed")
+    .map((market) => [market.marketId, `${market.symbol} — ${market.question ?? "Question unavailable"}`]);
+  const market = adminSelect("marketId", [["", "Choose a closed market"], ...marketOptions], attempt?.marketId ?? "");
+  const outcome = adminSelect("outcome", [["YES", "YES"], ["NO", "NO"], ["VOID", "VOID"]], attempt?.outcome ?? "YES");
+  const evidence = adminNode("input", "admin-control");
+  evidence.name = "evidenceUrl";
+  evidence.type = "url";
+  evidence.required = true;
+  evidence.value = attempt?.evidenceUrl ?? "";
+  const notes = adminTextArea("notes", attempt?.notes ?? "");
+  form.append(
+    adminField("Market", market),
+    adminField("Outcome", outcome),
+    adminField("Evidence URL", evidence),
+    adminField("Notes", notes)
+  );
+  const voidNote = adminNode(
+    "p",
+    "admin-warning",
+    "For VOID, the server derives settlement value from this market’s configured cancellation policy; this console does not accept a custom price."
+  );
+  voidNote.hidden = outcome.value !== "VOID";
+  outcome.addEventListener("change", () => {
+    voidNote.hidden = outcome.value !== "VOID";
+  });
+  form.append(voidNote);
+  if (attempt?.error) {
+    const error = adminNode("p", "admin-error", attempt.error);
+    error.setAttribute("role", "alert");
+    form.append(error);
+  }
+  const actions = adminNode("div", "admin-form-actions");
+  const submit = adminNode("button", "primary-button", attempt ? "Retry same proposal" : "Submit proposal");
+  submit.type = "submit";
+  submit.disabled = Boolean(attempt?.loading) || marketOptions.length === 0;
+  if (marketOptions.length === 0) {
+    section.append(adminNode("p", "admin-muted", "No closed markets are currently available to propose."));
+  }
+  actions.append(submit);
+  if (attempt) {
+    const reset = adminNode("button", "secondary-button", "Edit proposal");
+    reset.type = "button";
+    reset.addEventListener("click", () => {
+      adminState.proposalAttempt = null;
+      renderAdminContent();
+    });
+    actions.append(reset);
+    for (const control of form.elements) {
+      control.disabled = true;
+    }
+    reset.disabled = false;
+    submit.disabled = Boolean(attempt.loading);
+  }
+  form.append(actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!adminState.proposalAttempt) {
+      adminState.proposalAttempt = {
+        marketId: market.value,
+        outcome: outcome.value,
+        evidenceUrl: evidence.value,
+        notes: notes.value,
+        idempotencyKey: newAdminIdempotencyKey(),
+        loading: false,
+        error: "",
+      };
+    }
+    void submitAdminProposal();
+  });
+  section.append(form);
+  container.append(section);
+}
+
+async function submitAdminProposal() {
+  const attempt = adminState.proposalAttempt;
+  if (!attempt || attempt.loading) {
+    return;
+  }
+  attempt.loading = true;
+  attempt.error = "";
+  renderAdminContent();
+  try {
+    await requestJson(
+      `/v1/markets/${encodeURIComponent(attempt.marketId)}/proposals`,
+      adminRequestOptions(
+        { outcome: attempt.outcome, evidenceUrl: attempt.evidenceUrl, notes: attempt.notes },
+        attempt.idempotencyKey
+      )
+    );
+    adminState.proposalAttempt = null;
+    adminState.notice = "Resolution proposal submitted. The market now follows its configured dispute-window rules.";
+    await loadAdminData();
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    attempt.loading = false;
+    attempt.error = adminSafeError(error);
+    renderAdminContent();
+  }
+}
+
+function renderAdminDisputes(container) {
+  const section = adminSection(
+    "Open disputes",
+    "Review the filed reason and proposal evidence. An upheld dispute requires a replacement outcome; a rejected dispute keeps the proposed outcome."
+  );
+  if (adminState.disputesError) {
+    section.append(adminNode("p", "admin-error", adminState.disputesError));
+  }
+  if (adminState.disputes.length === 0) {
+    section.append(adminNode("p", "admin-muted", "There are no open disputes."));
+  }
+  for (const dispute of adminState.disputes) {
+    const card = adminNode("article", "admin-dispute-card");
+    card.append(
+      adminNode("h3", "", `${dispute.symbol} — open dispute`),
+      adminNode("p", "admin-market-id", `Market ${dispute.marketId}`),
+      adminNode("p", "admin-dispute-reason", `Reason: ${dispute.reason}`),
+      adminNode("p", "admin-muted", `Current proposal: ${dispute.proposalOutcome} · Decision deadline: ${new Date(dispute.decisionDeadlineAt).toLocaleString()}`)
+    );
+    const evidence = adminNode("a", "admin-evidence-link", "Open proposal evidence");
+    evidence.href = dispute.evidenceUrl;
+    evidence.target = "_blank";
+    evidence.rel = "noopener noreferrer";
+    card.append(evidence);
+    card.append(renderAdminDecisionForm(dispute));
+    section.append(card);
+  }
+  container.append(section);
+}
+
+function renderAdminDecisionForm(dispute) {
+  const attempt = adminState.decisionAttempts.get(dispute.marketId);
+  const form = adminNode("form", "admin-form admin-decision-form");
+  const decision = adminSelect(
+    "decision",
+    [["rejected", "Reject dispute"], ["upheld", "Uphold dispute"]],
+    attempt?.decision ?? "rejected"
+  );
+  const outcome = adminSelect(
+    "outcome",
+    [["YES", "YES"], ["NO", "NO"], ["VOID", "VOID"]],
+    attempt?.outcome ?? dispute.proposalOutcome
+  );
+  const outcomeField = adminField("Replacement outcome (when upheld)", outcome);
+  outcomeField.hidden = decision.value !== "upheld";
+  decision.addEventListener("change", () => {
+    outcomeField.hidden = decision.value !== "upheld";
+  });
+  const reasoning = adminTextArea("reasoning", attempt?.reasoning ?? "");
+  form.append(adminField("Decision", decision), outcomeField, adminField("Reasoning", reasoning));
+  if (attempt?.error) {
+    const error = adminNode("p", "admin-error", attempt.error);
+    error.setAttribute("role", "alert");
+    form.append(error);
+  }
+  const actions = adminNode("div", "admin-form-actions");
+  const submit = adminNode("button", "primary-button", attempt ? "Retry same decision" : "Record decision");
+  submit.type = "submit";
+  submit.disabled =
+    Boolean(attempt?.loading) ||
+    Boolean(adminState.activeDecisionId && adminState.activeDecisionId !== dispute.marketId);
+  actions.append(submit);
+  if (attempt) {
+    const reset = adminNode("button", "secondary-button", "Edit decision");
+    reset.type = "button";
+    reset.addEventListener("click", () => {
+      adminState.decisionAttempts.delete(dispute.marketId);
+      renderAdminContent();
+    });
+    actions.append(reset);
+    for (const control of form.elements) {
+      control.disabled = true;
+    }
+    reset.disabled = false;
+    submit.disabled = Boolean(attempt.loading);
+  }
+  form.append(actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (adminState.activeDecisionId) {
+      return;
+    }
+    if (!adminState.decisionAttempts.has(dispute.marketId)) {
+      adminState.decisionAttempts.set(dispute.marketId, {
+        decision: decision.value,
+        outcome: decision.value === "upheld" ? outcome.value : undefined,
+        reasoning: reasoning.value,
+        idempotencyKey: newAdminIdempotencyKey(),
+        loading: false,
+        error: "",
+      });
+    }
+    void submitAdminDecision(dispute.marketId);
+  });
+  return form;
+}
+
+async function submitAdminDecision(marketId) {
+  const attempt = adminState.decisionAttempts.get(marketId);
+  if (!attempt || attempt.loading || adminState.activeDecisionId) {
+    return;
+  }
+  attempt.loading = true;
+  adminState.activeDecisionId = marketId;
+  renderAdminContent();
+  try {
+    await requestJson(
+      `/v1/markets/${encodeURIComponent(marketId)}/disputes/decision`,
+      adminRequestOptions(
+        {
+          decision: attempt.decision,
+          ...(attempt.decision === "upheld" ? { outcome: attempt.outcome } : {}),
+          reasoning: attempt.reasoning,
+        },
+        attempt.idempotencyKey
+      )
+    );
+    adminState.decisionAttempts.delete(marketId);
+    adminState.notice = "Dispute decision recorded. Settlement remains governed by the existing lifecycle rules.";
+    await loadAdminData();
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    attempt.loading = false;
+    attempt.error = adminSafeError(error);
+    renderAdminContent();
+  } finally {
+    adminState.activeDecisionId = null;
+  }
+}
+
+function renderAdminEmergencyVoid(container) {
+  const section = adminSection(
+    "Emergency VOID",
+    "This immediately voids and settles the selected market. Settlement value is derived by the server from the market’s configured cancellation policy."
+  );
+  const activeMarkets = adminState.markets.filter((market) =>
+    ["open", "closed", "proposed"].includes(market.status)
+  );
+  const attempt = adminState.voidAttempt;
+  const form = adminNode("form", "admin-form");
+  const selectedMarket = adminSelect(
+    "marketId",
+    [["", "Choose an active market"], ...activeMarkets.map((market) => [
+      market.marketId,
+      `${market.symbol} · ${market.status} — ${market.question ?? "Question unavailable"}`,
+    ])],
+    attempt?.marketId ?? adminState.voidMarketId
+  );
+  selectedMarket.addEventListener("change", () => {
+    adminState.voidMarketId = selectedMarket.value;
+    if (attempt && selectedMarket.value !== attempt.marketId) {
+      adminState.voidAttempt = null;
+      renderAdminContent();
+    }
+  });
+  const reason = adminTextArea("reason", attempt?.reason ?? "");
+  form.append(
+    adminField("Market", selectedMarket),
+    adminField("Reason recorded in the lifecycle log", reason)
+  );
+  const confirmationLabel = adminNode("label", "admin-confirmation");
+  const confirmation = adminNode("input");
+  confirmation.type = "checkbox";
+  confirmation.checked = adminState.voidConfirmed;
+  confirmation.disabled = Boolean(attempt || adminState.voidLoading);
+  confirmation.addEventListener("change", () => {
+    adminState.voidConfirmed = confirmation.checked;
+    const button = form.querySelector('button[type="submit"]');
+    if (button && !attempt) {
+      button.disabled = !confirmation.checked || !selectedMarket.value;
+    }
+  });
+  confirmationLabel.append(
+    confirmation,
+    document.createTextNode(" I understand this action immediately settles the market as VOID and cannot be undone.")
+  );
+  form.append(confirmationLabel);
+  if (attempt?.error) {
+    const error = adminNode("p", "admin-error", attempt.error);
+    error.setAttribute("role", "alert");
+    form.append(error);
+  }
+  if (activeMarkets.length === 0) {
+    section.append(adminNode("p", "admin-muted", "No open, closed, or proposed markets are available."));
+  }
+  const actions = adminNode("div", "admin-form-actions");
+  const submit = adminNode("button", "danger-button", attempt ? "Retry same VOID request" : "Emergency VOID market");
+  submit.type = "submit";
+  submit.disabled =
+    Boolean(attempt?.loading || adminState.voidLoading) ||
+    (!attempt && (!adminState.voidConfirmed || !selectedMarket.value || activeMarkets.length === 0));
+  actions.append(submit);
+  if (attempt) {
+    const reset = adminNode("button", "secondary-button", "Start a new VOID request");
+    reset.type = "button";
+    reset.addEventListener("click", () => {
+      adminState.voidAttempt = null;
+      adminState.voidConfirmed = false;
+      renderAdminContent();
+    });
+    actions.append(reset);
+    selectedMarket.disabled = true;
+    reason.disabled = true;
+    reset.disabled = false;
+  }
+  form.append(actions);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!adminState.voidConfirmed) {
+      return;
+    }
+    if (!adminState.voidAttempt) {
+      adminState.voidAttempt = {
+        marketId: selectedMarket.value,
+        reason: reason.value,
+        idempotencyKey: newAdminIdempotencyKey(),
+        loading: false,
+        error: "",
+      };
+    }
+    void submitAdminEmergencyVoid();
+  });
+  section.append(form);
+  container.append(section);
+}
+
+async function submitAdminEmergencyVoid() {
+  const attempt = adminState.voidAttempt;
+  if (!attempt || attempt.loading) {
+    return;
+  }
+  attempt.loading = true;
+  adminState.voidLoading = true;
+  renderAdminContent();
+  try {
+    const result = await requestJson(
+      `/v1/markets/${encodeURIComponent(attempt.marketId)}/void`,
+      adminRequestOptions({ reason: attempt.reason }, attempt.idempotencyKey)
+    );
+    const price = result.settlement?.settlementPriceCents;
+    adminState.notice =
+      typeof price === "number"
+        ? `Market voided and settled at ${formatCents(price)} per YES share under the configured cancellation policy.`
+        : "Market voided and settled under the configured cancellation policy.";
+    adminState.voidAttempt = null;
+    adminState.voidConfirmed = false;
+    await loadAdminData();
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    attempt.loading = false;
+    attempt.error = adminSafeError(error);
+    renderAdminContent();
+  } finally {
+    adminState.voidLoading = false;
+    renderAdminContent();
+  }
+}
+
+function renderAdminQueue(container) {
+  const section = adminSection("Resolution queue", "Markets currently waiting on a resolution proposal, dispute decision, or dispute window.");
+  if (adminState.queueError) {
+    section.append(adminNode("p", "admin-error", adminState.queueError));
+  }
+  if (adminState.queue.length === 0) {
+    section.append(adminNode("p", "admin-muted", "The resolution queue is empty."));
+  }
+  const list = adminNode("ul", "admin-queue-list");
+  for (const item of adminState.queue) {
+    const row = adminNode("li", "admin-queue-item");
+    const headline = `${item.symbol} · ${item.status}${item.disputeStatus === "open" ? " · disputed" : ""}`;
+    row.append(
+      adminNode("strong", "", headline),
+      adminNode(
+        "span",
+        "admin-muted",
+        item.proposalOutcome
+          ? `Proposal ${item.proposalOutcome}${item.disputeStatus ? ` · dispute ${item.disputeStatus}` : ""}`
+          : "Awaiting proposal"
+      ),
+      adminNode("time", "admin-muted", item.deadlineAt ? `Deadline ${new Date(item.deadlineAt).toLocaleString()}` : "No recorded deadline")
+    );
+    list.append(row);
+  }
+  section.append(list);
+  container.append(section);
+}
+
 function detailResourceMessage(container, name) {
   const resource = marketDetailState.resources[name];
   if (resource.error && !resource.data) {
@@ -1520,6 +2216,7 @@ function renderDetailFrame(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/admin">Admin</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -3483,6 +4180,10 @@ async function initializePage() {
       );
       if (window.location.pathname === "/portfolio") {
         renderPortfolioPage(me.user);
+        return;
+      }
+      if (window.location.pathname === "/admin") {
+        renderAdminPage(me.user);
         return;
       }
       if (logMatch) {

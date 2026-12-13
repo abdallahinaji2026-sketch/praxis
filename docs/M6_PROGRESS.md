@@ -42,4 +42,20 @@
 
 **Recorded backend constraint for the admin step:** The existing resolution proposal API does not accept a user-selected VOID price; it derives the settlement price from the market's recorded cancellation policy. The UI must explain and use that server-determined price rather than introduce a settlement-rule change.
 
-**Next:** Build role-gated admin lifecycle screens and validate the signup-to-settlement journey.
+## Step 6 admin lifecycle console
+
+**Done:** Added `/admin` navigation and a role-gated lifecycle console. A new authenticated `GET /v1/me/admin-roles` read exposes only the current user's assigned roles; it does not accept another user selector or grant roles. Resolver/system accounts can propose a resolution, and dispute-reviewer/system accounts can review open disputes and emergency-VOID eligible markets. Actions use the existing lifecycle APIs, require explicit VOID confirmation, and retain the same idempotency key on retry. VOID explanations state that the server applies the market's configured cancellation policy; no custom price or settlement-rule change was added.
+
+**Tested:** Browser-tested at 1366×900 and 390×844. Fixture-backed browser reads rendered all four sections, confirmed the VOID proposal explanation, submitted proposal/dispute/VOID forms with the expected API paths and idempotency headers, and showed no phone-width overflow. A no-role fixture rendered no action sections. Browser write responses were intercepted fixtures, not live lifecycle mutations. The role endpoint integration test covers authenticated role results, no-role results, anonymous rejection, and rejecting a cross-user selector.
+
+**Not tested:** Admin actions in a live browser session against the HTTP server; physical phones or other browser engines.
+
+## Step 7 seeded signup-to-settlement journey
+
+**Done:** Extended the disposable M6 demo-seed integration test: it provisions the accounts through the existing signup flow, creates the demo market and priced book, then drives close → resolution proposal → finalization through existing services. It checks the YES settlement price and the corresponding public lifecycle events. No money, permission, privacy, settlement, or database rules were changed.
+
+**Tested:** Typecheck passed; fast suite passed (17 files, 184 tests); fuzz suite passed (17 files, 184 tests); scale suite passed (1 test). The seeded lifecycle integration uses the test-only database clock and a disposable database.
+
+**Not tested:** The entire signup-to-settlement journey in one live browser session; the admin browser actions used intercepted fixtures. Physical phones or other browser engines.
+
+**Local demo access:** Run `npm run demo:m6:seed` only against an explicitly allowed loopback demo/test database (`M6_DEMO_SEED_ALLOW_LOCAL=1`). The fixture handles are `m6demo_resolver` and `m6demo_reviewer`; generated credentials are kept in the ignored `.m6-demo-credentials.json` file and must not be committed.

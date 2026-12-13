@@ -108,6 +108,7 @@ import {
   requireAdminRole,
   type AdminMarketSort,
 } from "./adminReads.js";
+import { getAdminRoles } from "./m3Context.js";
 
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
@@ -1119,6 +1120,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/v1/me/profile", async (request) => {
     const actor = await requireActor(request);
     return getProfile(pool, actor.userId);
+  });
+
+  app.get("/v1/me/admin-roles", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Admin roles are scoped to the authenticated user");
+    }
+    return { roles: await getAdminRoles(pool, actor.userId) };
   });
 
   app.get("/v1/me/positions", async (request) => {

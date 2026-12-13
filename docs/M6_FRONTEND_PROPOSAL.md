@@ -132,7 +132,7 @@ Show available and reserved PLAY, each market/outcome position, open sell reserv
 
 Provide a minimal role-protected console using the existing lifecycle operations:
 
-- **Propose resolution:** enter YES/NO/VOID, evidence URL, notes, and the required VOID price where applicable.
+- **Propose resolution:** enter YES/NO/VOID, evidence URL, and notes. For VOID, explain that the existing server derives the settlement price from the market's configured cancellation policy; do not accept a user-selected price.
 - **Review dispute:** list open disputes; reject with reasoning or uphold with a selected outcome and reasoning.
 - **Emergency VOID:** enter a reason, show the selected market and consequences, and require explicit confirmation before calling the existing operation.
 

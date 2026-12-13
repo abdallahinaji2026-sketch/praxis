@@ -1135,6 +1135,244 @@ input:focus-visible {
   color: var(--muted);
 }
 
+.admin-main {
+  width: min(100% - 2rem, 68rem);
+}
+
+.admin-main > h1 {
+  margin-bottom: 0.6rem;
+  overflow-wrap: anywhere;
+}
+
+.admin-page-intro,
+.admin-description,
+.admin-muted {
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.6;
+}
+
+.admin-page-status {
+  min-height: 1.5rem;
+  margin: 1.2rem 0;
+  color: var(--muted);
+  font-size: 0.84rem;
+}
+
+.admin-content {
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.admin-card,
+.admin-dispute-card {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 0.9rem;
+  padding: clamp(1rem, 2.5vw, 1.4rem);
+  background: var(--card);
+}
+
+.admin-card > h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.admin-description {
+  margin: 0.55rem 0 1rem;
+}
+
+.admin-form {
+  display: grid;
+  gap: 0.9rem;
+  min-width: 0;
+}
+
+.admin-field {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+  color: #d7d9dc;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.admin-control {
+  width: 100%;
+  min-width: 0;
+  min-height: 2.85rem;
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+  padding: 0.7rem 0.8rem;
+  background: #101113;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.88rem;
+}
+
+.admin-control:focus-visible,
+.admin-confirmation input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.admin-control:disabled {
+  opacity: 0.65;
+}
+
+.admin-control option {
+  max-width: 100%;
+}
+
+.admin-warning {
+  margin: 0;
+  border-left: 2px solid var(--no);
+  padding: 0.65rem 0.8rem;
+  background: rgba(240, 122, 140, 0.06);
+  color: #e6c6cb;
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.admin-error {
+  margin: 0.5rem 0;
+  color: #ffabb7;
+  font-size: 0.84rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.admin-notice {
+  margin: 0.8rem 0 1rem;
+  border-left: 2px solid var(--yes);
+  padding: 0.6rem 0.8rem;
+  color: #b6e8d6;
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+.admin-notice[hidden] {
+  display: none;
+}
+
+.admin-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.65rem;
+}
+
+.admin-form-actions .primary-button,
+.admin-form-actions .secondary-button,
+.admin-form-actions .danger-button {
+  width: auto;
+  min-width: min(100%, 12rem);
+  min-height: 2.8rem;
+  margin: 0;
+}
+
+.danger-button {
+  min-height: 3rem;
+  border: 1px solid rgba(240, 122, 140, 0.45);
+  border-radius: 0.7rem;
+  padding: 0.75rem 1rem;
+  background: #5a202b;
+  color: #fff0f2;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 700;
+}
+
+.danger-button:hover:not(:disabled) {
+  background: #71303d;
+}
+
+.danger-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.admin-confirmation {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.65rem;
+  color: #f0dadd;
+  font-size: 0.82rem;
+  line-height: 1.55;
+}
+
+.admin-confirmation input {
+  flex: 0 0 auto;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0.15rem 0 0;
+  accent-color: var(--no);
+}
+
+.admin-dispute-card {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.85rem;
+}
+
+.admin-dispute-card h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 1rem;
+}
+
+.admin-dispute-card p {
+  margin: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+
+.admin-market-id,
+.admin-dispute-reason {
+  color: #d2d5d8;
+  font-size: 0.84rem;
+}
+
+.admin-evidence-link {
+  width: fit-content;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 0.84rem;
+}
+
+.admin-decision-form {
+  margin-top: 0.5rem;
+  border-top: 1px solid var(--border);
+  padding-top: 1rem;
+}
+
+.admin-queue-list {
+  display: grid;
+  gap: 0.65rem;
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.admin-queue-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.35rem 1rem;
+  border-top: 1px solid var(--border);
+  padding-top: 0.7rem;
+  font-size: 0.82rem;
+}
+
+.admin-queue-item strong {
+  overflow-wrap: anywhere;
+}
+
+.admin-queue-item .admin-muted {
+  margin: 0;
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
 .detail-header-main {
   display: flex;
   min-width: 0;
@@ -2048,6 +2286,25 @@ input:focus-visible {
   .public-log-hash-row {
     grid-template-columns: 1fr;
     gap: 0.2rem;
+  }
+
+  .admin-main {
+    width: min(100% - 2rem, 42rem);
+    padding-top: 1.25rem;
+  }
+
+  .admin-form-actions {
+    display: grid;
+  }
+
+  .admin-form-actions .primary-button,
+  .admin-form-actions .secondary-button,
+  .admin-form-actions .danger-button {
+    width: 100%;
+  }
+
+  .admin-queue-item {
+    grid-template-columns: 1fr;
   }
 
   .detail-probability {

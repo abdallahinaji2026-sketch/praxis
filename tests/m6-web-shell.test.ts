@@ -11,19 +11,22 @@ import {
   issueTestToken,
   resetAndMigrate,
 } from "./helpers.js";
+import { grantRole } from "./m3-helpers.js";
 
 const SESSION_COOKIE = "__Host-praxis_session";
 const BROWSER_ORIGIN = "http://localhost:3000";
 
 let appPool: Pool;
+let ownerPool: Pool;
 
 beforeAll(async () => {
-  await resetAndMigrate();
+  const databaseUrls = await resetAndMigrate();
+  ownerPool = new Pool({ connectionString: databaseUrls.ownerDatabaseUrl });
   appPool = new Pool({ connectionString: getTestDatabaseUrls().appDatabaseUrl });
 });
 
 afterAll(async () => {
-  await appPool.end();
+  await Promise.all([appPool.end(), ownerPool.end()]);
   await cleanupTestDatabase();
 });
 
@@ -40,6 +43,7 @@ describe("M6 protected web shell", () => {
     "/markets/00000000-0000-0000-0000-000000000001",
     "/markets/00000000-0000-0000-0000-000000000001/log",
     "/portfolio",
+    "/admin",
   ])(
     "redirects unauthenticated visits to %s before serving the app",
     async (url) => {
@@ -77,10 +81,16 @@ describe("M6 protected web shell", () => {
         url: "/markets/00000000-0000-0000-0000-000000000001/log",
         headers: { cookie: `${SESSION_COOKIE}=${token}` },
       });
+      const adminPage = await server.inject({
+        method: "GET",
+        url: "/admin",
+        headers: { cookie: `${SESSION_COOKIE}=${token}` },
+      });
 
       expect(response.statusCode).toBe(200);
       expect(portfolioPage.statusCode).toBe(200);
       expect(publicLogPage.statusCode).toBe(200);
+      expect(adminPage.statusCode).toBe(200);
       expect(response.headers["content-type"]).toContain("text/html");
       expect(response.headers["cache-control"]).toBe("no-store");
       expect(response.headers["content-security-policy"]).toContain(
@@ -107,6 +117,50 @@ describe("M6 protected web shell", () => {
 
       expect(response.statusCode).toBe(302);
       expect(response.headers.location).toBe("/login?next=%2F");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("returns only the authenticated user's server-assigned admin roles", async () => {
+    const user = await createUser(appPool);
+    const other = await createUser(appPool);
+    await grantRole(ownerPool, user.userId, "resolver");
+    const token = await issueTestToken(appPool, user.userId);
+    const server = makeServer();
+    try {
+      const response = await server.inject({
+        method: "GET",
+        url: "/v1/me/admin-roles",
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ roles: ["resolver"] });
+      expect(response.body).not.toContain(other.userId);
+
+      const noRole = await server.inject({
+        method: "GET",
+        url: "/v1/me/admin-roles",
+        headers: {
+          authorization: `Bearer ${await issueTestToken(appPool, other.userId)}`,
+        },
+      });
+      expect(noRole.statusCode).toBe(200);
+      expect(noRole.json()).toEqual({ roles: [] });
+
+      const crossUser = await server.inject({
+        method: "GET",
+        url: `/v1/me/admin-roles?userId=${other.userId}`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(crossUser.statusCode).toBe(400);
+      expect(crossUser.body).not.toContain(other.userId);
+
+      const anonymous = await server.inject({
+        method: "GET",
+        url: "/v1/me/admin-roles",
+      });
+      expect(anonymous.statusCode).toBe(401);
     } finally {
       await server.close();
     }
