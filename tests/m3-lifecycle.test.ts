@@ -15,6 +15,7 @@ import {
   finalizeResolution,
   getMarketLifecycle,
   getPublicLog,
+  getPublicLogPage,
   openDispute,
   openMarket,
   proposeResolution,
@@ -24,6 +25,11 @@ import {
 } from "../src/lifecycle.js";
 import { reconcile } from "../src/reconcile.js";
 import { buildServer } from "../src/server.js";
+import {
+  verifyPublicLogChain,
+  verifyPublicLogEntry,
+  type PublicLogVerificationEntry,
+} from "../src/publicLogVerifier.js";
 import {
   SYSTEM_USER_ID,
   bearerHeaders,
@@ -574,6 +580,107 @@ describe("M3 tick", () => {
 });
 
 describe("M3 public log integrity", () => {
+  it("uses decimal cursors without losing 64-bit log sequence precision", async () => {
+    const calls: unknown[][] = [];
+    const db = {
+      async query(_sql: string, values: unknown[] = []) {
+        calls.push(values);
+        return { rows: [] };
+      },
+    } as unknown as Pool;
+    const marketId = randomUUID();
+
+    await getPublicLogPage(db, marketId, {
+      afterSequence: "9007199254740993",
+    });
+    expect(calls[0]?.[1]).toBe("9007199254740993");
+    await expect(
+      getPublicLogPage(db, marketId, {
+        afterSequence: "9223372036854775808",
+      })
+    ).rejects.toThrow("signed 64-bit");
+    expect(calls).toHaveLength(1);
+  });
+
+  it("verifies database-generated UTF-8 inputs and lossless 64-bit sequences", async () => {
+    const marketId = randomUUID();
+    const sequence = "9007199254740993";
+    const previousHash = "a".repeat(64);
+    const createdAt = "2025-07-14T12:34:56.123456Z";
+    const payload = {
+      nested: {
+        message: 'A "quoted" path C:\\temp — café 世界',
+        cents: 125,
+        probability: 0.625,
+      },
+      items: ["quote: \"", "slash: \\", null, true],
+    };
+    const vectors = [
+      {
+        actor_kind: "admin" as const,
+        actor_id: RESOLVER_BOT_ID,
+        actor_role: "resolver",
+        event_type: "resolution_proposed",
+      },
+      {
+        actor_kind: "system" as const,
+        actor_id: SYSTEM_USER_ID,
+        actor_role: "system",
+        event_type: "market_closed",
+      },
+    ];
+
+    for (const vector of vectors) {
+      const generated = await ownerPool.query<{
+        hash_input: string;
+        entry_hash: string;
+      }>(
+        `SELECT public_log_hash_input(
+                  $1::uuid, $2::bigint, $3::public_log_event_type,
+                  $4::public_actor_kind, $5::uuid, $6::admin_role,
+                  $7::jsonb, $8::text, $9::timestamptz
+                ) AS hash_input,
+                public_log_payload_hash(
+                  $1::uuid, $2::bigint, $3::public_log_event_type,
+                  $4::public_actor_kind, $5::uuid, $6::admin_role,
+                  $7::jsonb, $8::text, $9::timestamptz
+                ) AS entry_hash`,
+        [
+          marketId,
+          sequence,
+          vector.event_type,
+          vector.actor_kind,
+          vector.actor_id,
+          vector.actor_role,
+          JSON.stringify(payload),
+          previousHash,
+          createdAt,
+        ]
+      );
+      const hash = generated.rows[0];
+      if (!hash) {
+        throw new Error("Database hash vector was not returned");
+      }
+      const entry: PublicLogVerificationEntry = {
+        market_id: marketId,
+        sequence,
+        event_type: vector.event_type,
+        actor_kind: vector.actor_kind,
+        actor_id: vector.actor_id,
+        actor_role: vector.actor_role,
+        payload,
+        previous_hash: previousHash,
+        entry_hash: hash.entry_hash,
+        created_at: createdAt,
+        hashInput: hash.hash_input,
+      };
+      expect(await verifyPublicLogEntry(entry)).toEqual({
+        ok: true,
+        reason: null,
+      });
+    }
+  });
+
   it("detects a tampered hash chain and refuses app writes", async () => {
     const marketId = await makeOpen();
     await closeAndPropose(marketId, "YES");
@@ -633,19 +740,151 @@ describe("M3 public log integrity", () => {
     });
 
     const log = await getPublicLog(appPool, marketId);
+    const head = log.at(-1);
+    if (!head) {
+      throw new Error("Expected lifecycle log entries");
+    }
+    expect(
+      await verifyPublicLogChain(log, {
+        expectedHead: { sequence: head.sequence, hash: head.entry_hash },
+      })
+    ).toEqual({
+      ok: true,
+      entriesChecked: log.length,
+      firstBrokenSequence: null,
+      reason: null,
+    });
+    expect(await verifyPublicLogChain([...log].reverse())).toMatchObject({
+      ok: false,
+      reason: "sequence_gap",
+    });
+    expect(
+      await verifyPublicLogChain(log, {
+        expectedHead: { sequence: head.sequence, hash: "0".repeat(64) },
+      })
+    ).toMatchObject({ ok: false, reason: "chain_head_mismatch" });
+
     const disputeEntry = log.find((entry) => entry.event_type === "dispute_opened");
     expect(disputeEntry).toBeDefined();
+    if (!disputeEntry) {
+      throw new Error("Missing dispute log entry");
+    }
     expect(disputeEntry?.actor_kind).toBe("participant");
     expect(disputeEntry?.actor_id).toBeNull();
     expect(disputeEntry?.actor_role).toBeNull();
     expect(JSON.stringify(log)).not.toContain(yesUser!.userId);
+    expect(JSON.stringify(log)).not.toContain(noUser!.userId);
+
+    const hashInput = JSON.parse(disputeEntry.hashInput) as {
+      actor: Record<string, unknown>;
+    };
+    expect(hashInput.actor).toEqual({
+      kind: "participant",
+      label: "market participant",
+    });
+    expect(await verifyPublicLogEntry(disputeEntry)).toEqual({
+      ok: true,
+      reason: null,
+    });
+
+    const mismatches: Array<{
+      entry: PublicLogVerificationEntry;
+      reason: string;
+    }> = [
+      {
+        entry: { ...disputeEntry, market_id: randomUUID() },
+        reason: "market_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, sequence: "999" },
+        reason: "sequence_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, event_type: "market_closed" },
+        reason: "event_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, actor_id: yesUser!.userId },
+        reason: "actor_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, actor_kind: "system" },
+        reason: "actor_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, actor_role: "resolver" },
+        reason: "actor_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, payload: { reason: "tampered" } },
+        reason: "payload_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, previous_hash: "f".repeat(64) },
+        reason: "previous_hash_mismatch",
+      },
+      {
+        entry: { ...disputeEntry, created_at: "2025-01-01T00:00:00.000000Z" },
+        reason: "created_at_mismatch",
+      },
+    ];
+    for (const mismatch of mismatches) {
+      expect(await verifyPublicLogEntry(mismatch.entry)).toEqual({
+        ok: false,
+        reason: mismatch.reason,
+      });
+    }
+
+    const parsedHashInput = JSON.parse(disputeEntry.hashInput) as Record<
+      string,
+      unknown
+    >;
+    const missingPayload = { ...parsedHashInput };
+    delete missingPayload.payload;
+    const extraField = { ...parsedHashInput, unrecognized: true };
+    expect(
+      await verifyPublicLogEntry({
+        ...disputeEntry,
+        hashInput: JSON.stringify(missingPayload),
+      })
+    ).toEqual({ ok: false, reason: "invalid_hash_input_fields" });
+    expect(
+      await verifyPublicLogEntry({
+        ...disputeEntry,
+        hashInput: JSON.stringify(extraField),
+      })
+    ).toEqual({ ok: false, reason: "invalid_hash_input_fields" });
+    expect(
+      await verifyPublicLogEntry({ ...disputeEntry, hashInput: "{" })
+    ).toEqual({ ok: false, reason: "invalid_hash_input" });
 
     const proposeEntry = log.find(
       (entry) => entry.event_type === "resolution_proposed"
     );
     expect(proposeEntry?.actor_id).toBe(RESOLVER_BOT_ID);
     expect(proposeEntry?.actor_role).toBe("resolver");
+    if (!proposeEntry) {
+      throw new Error("Missing resolution proposal log entry");
+    }
+    expect(await verifyPublicLogEntry(proposeEntry)).toEqual({
+      ok: true,
+      reason: null,
+    });
     expect((await verifyPublicLog(appPool, marketId)).ok).toBe(true);
+
+    const server = buildServer({ pool: appPool });
+    try {
+      const response = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${marketId}/log`,
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.body).not.toContain(yesUser!.userId);
+      expect(response.body).not.toContain(noUser!.userId);
+      expect(response.json().entries[0].hashInput).toBeTruthy();
+    } finally {
+      await server.close();
+    }
   });
 });
 

@@ -1207,10 +1207,16 @@ interface PublicLogRow {
   payload: Record<string, unknown>;
   previous_hash: string;
   entry_hash: string;
-  created_at: Date;
+  hash_input: string;
+  created_at: string;
 }
 
-function publicLogView(row: PublicLogRow): PublicLogEntry {
+export interface PublicLogReadEntry extends Omit<PublicLogEntry, "created_at"> {
+  hashInput: string;
+  created_at: string;
+}
+
+function publicLogView(row: PublicLogRow): PublicLogReadEntry {
   return {
     id: row.id,
     market_id: row.market_id,
@@ -1222,6 +1228,7 @@ function publicLogView(row: PublicLogRow): PublicLogEntry {
     payload: row.payload,
     previous_hash: row.previous_hash,
     entry_hash: row.entry_hash,
+    hashInput: row.hash_input,
     created_at: row.created_at,
   };
 }
@@ -1230,12 +1237,20 @@ export async function getPublicLog(
   db: Db,
   marketId: string,
   options: { afterSequence?: number } = {}
-): Promise<PublicLogEntry[]> {
+): Promise<PublicLogReadEntry[]> {
   const id = assertUuid(marketId, "marketId");
   const after = options.afterSequence ?? 0;
   const result = await db.query<PublicLogRow>(
     `SELECT id, market_id, sequence, event_type, actor_kind, actor_id,
-            actor_role, payload, previous_hash, entry_hash, created_at
+            actor_role, payload, previous_hash, entry_hash,
+            public_log_hash_input(
+              market_id, sequence, event_type, actor_kind, actor_id, actor_role,
+              payload, previous_hash, created_at
+            ) AS hash_input,
+            to_char(
+              created_at AT TIME ZONE 'UTC',
+              'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+            ) AS created_at
        FROM public_log_entries
       WHERE market_id = $1 AND sequence > $2
       ORDER BY sequence`,
@@ -1246,7 +1261,7 @@ export async function getPublicLog(
 
 export interface PublicLogPage {
   marketId: string;
-  entries: PublicLogEntry[];
+  entries: PublicLogReadEntry[];
   limit: number;
   nextSequence: string | null;
 }
@@ -1263,29 +1278,45 @@ export async function getPublicLogPage(
 ): Promise<PublicLogPage> {
   const id = assertUuid(marketId, "marketId");
   const limit = limitFrom(options.limit, 100, 500);
-  let after = 0;
+  let after = 0n;
   if (options.afterSequence !== undefined) {
     const raw = options.afterSequence;
-    const parsed =
-      typeof raw === "number"
-        ? raw
-        : typeof raw === "string" && /^\d+$/.test(raw)
-          ? Number(raw)
-          : Number.NaN;
-    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    if (
+      typeof raw === "number" &&
+      Number.isSafeInteger(raw) &&
+      raw >= 0
+    ) {
+      after = BigInt(raw);
+    } else if (
+      typeof raw === "string" &&
+      raw.length <= 19 &&
+      /^\d+$/.test(raw)
+    ) {
+      after = BigInt(raw);
+    } else {
       throw new ValidationError("afterSequence must be a non-negative integer");
     }
-    after = parsed;
+    if (after > 9_223_372_036_854_775_807n) {
+      throw new ValidationError("afterSequence must fit in a signed 64-bit integer");
+    }
   }
 
   const result = await db.query<PublicLogRow>(
     `SELECT id, market_id, sequence, event_type, actor_kind, actor_id,
-            actor_role, payload, previous_hash, entry_hash, created_at
+            actor_role, payload, previous_hash, entry_hash,
+            public_log_hash_input(
+              market_id, sequence, event_type, actor_kind, actor_id, actor_role,
+              payload, previous_hash, created_at
+            ) AS hash_input,
+            to_char(
+              created_at AT TIME ZONE 'UTC',
+              'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
+            ) AS created_at
        FROM public_log_entries
       WHERE market_id = $1 AND sequence > $2
       ORDER BY sequence
       LIMIT $3`,
-    [id, after, limit + 1]
+    [id, after.toString(), limit + 1]
   );
 
   const hasMore = result.rows.length > limit;

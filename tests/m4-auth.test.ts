@@ -1794,6 +1794,7 @@ describe("M4 KYC and jurisdiction permissions", () => {
         headers: bearerHeaders(token),
       });
       expect(hiddenLog.statusCode).toBe(403);
+      expect(hiddenLog.body).not.toContain("hashInput");
 
       const hiddenLogVerification = await server.inject({
         method: "GET",
@@ -1801,6 +1802,7 @@ describe("M4 KYC and jurisdiction permissions", () => {
         headers: bearerHeaders(token),
       });
       expect(hiddenLogVerification.statusCode).toBe(403);
+      expect(hiddenLogVerification.body).not.toContain("entriesChecked");
 
       const travelling = await server.inject({
         method: "GET",
