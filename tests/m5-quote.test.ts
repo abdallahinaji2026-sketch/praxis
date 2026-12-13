@@ -396,6 +396,79 @@ describe("M5 quote", () => {
     expect(executed.order.status).toBe("filled");
   });
 
+  it("quotes the maximum whole-share buy quantity within budget including the fee reserve", async () => {
+    const users = await createFundedUsers(ownerPool, appPool, 2, 1_000_000n);
+    const marketId = await makeMarket("budget", 250);
+    await place(users[0]!.userId, marketId, "buy", "NO", 30, 1n);
+
+    const quote = await quoteOrder(appPool, {
+      marketId,
+      actorId: users[1]!.userId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 75,
+      budgetCents: "152",
+    });
+    expect(quote).toMatchObject({
+      requestedBudgetCents: "152",
+      quantity: "2",
+    });
+    expect(quote.fills).toEqual([
+      { kind: "mint", priceCents: 70, quantity: "1", takerFeeCents: "1" },
+    ]);
+    expect(quote.totals).toMatchObject({
+      requiredAvailableCents: "152",
+      takerFeeCents: "1",
+      unfilledQuantity: "1",
+    });
+    expect(quote.resting).toMatchObject({
+      quantity: "1",
+      reservedCents: "76",
+    });
+
+    const roundedDown = await quoteOrder(appPool, {
+      marketId,
+      actorId: users[1]!.userId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 75,
+      budgetCents: "151",
+    });
+    expect(roundedDown.quantity).toBe("1");
+    expect(roundedDown.totals.requiredAvailableCents).toBe("76");
+
+    await expect(
+      quoteOrder(appPool, {
+        marketId,
+        actorId: users[1]!.userId,
+        side: "buy",
+        outcome: "YES",
+        priceCents: 75,
+        budgetCents: "75",
+      })
+    ).rejects.toMatchObject({ code: "validation_error" });
+    await expect(
+      quoteOrder(appPool, {
+        marketId,
+        actorId: users[1]!.userId,
+        side: "sell",
+        outcome: "YES",
+        priceCents: 75,
+        budgetCents: "152",
+      })
+    ).rejects.toMatchObject({ code: "validation_error" });
+    await expect(
+      quoteOrder(appPool, {
+        marketId,
+        actorId: users[1]!.userId,
+        side: "buy",
+        outcome: "YES",
+        priceCents: 75,
+        budgetCents: "9223372036854775808",
+      })
+    ).rejects.toMatchObject({ code: "validation_error" });
+  });
+
   it("rejects invalid input, unknown markets, and non-open markets", async () => {
     const users = await createFundedUsers(ownerPool, appPool, 1, 1_000_000n);
     const marketId = await makeMarket("errors");
@@ -527,6 +600,24 @@ describe("M5 quote", () => {
       ]);
       expect(JSON.stringify(quoted.json())).not.toContain(users[0]!.userId);
 
+      const budgetQuote = await app.inject({
+        method: "POST",
+        url: `/v1/markets/${marketId}/quote`,
+        headers: bearerHeaders(viewerToken),
+        payload: {
+          side: "buy",
+          outcome: "YES",
+          priceCents: 60,
+          budgetCents: "306",
+        },
+      });
+      expect(budgetQuote.statusCode).toBe(200);
+      expect(budgetQuote.json()).toMatchObject({
+        requestedBudgetCents: "306",
+        quantity: "5",
+        totals: { requiredAvailableCents: "305" },
+      });
+
       const invalidBody = await app.inject({
         method: "POST",
         url: `/v1/markets/${marketId}/quote`,
@@ -540,6 +631,33 @@ describe("M5 quote", () => {
       });
       expect(invalidBody.statusCode).toBe(400);
       expect(invalidBody.json().error).toBe("validation_error");
+
+      const unsafeNumericQuantity = await app.inject({
+        method: "POST",
+        url: `/v1/markets/${marketId}/quote`,
+        headers: bearerHeaders(viewerToken),
+        payload: {
+          side: "buy",
+          outcome: "YES",
+          priceCents: 60,
+          quantity: Number.MAX_SAFE_INTEGER + 1,
+        },
+      });
+      expect(unsafeNumericQuantity.statusCode).toBe(400);
+
+      const conflictingQuoteInputs = await app.inject({
+        method: "POST",
+        url: `/v1/markets/${marketId}/quote`,
+        headers: bearerHeaders(viewerToken),
+        payload: {
+          side: "buy",
+          outcome: "YES",
+          priceCents: 60,
+          quantity: "5",
+          budgetCents: "306",
+        },
+      });
+      expect(conflictingQuoteInputs.statusCode).toBe(400);
 
       const unauthenticated = await app.inject({
         method: "POST",

@@ -13,6 +13,7 @@ import { createOpenMarket } from "../src/lifecycle.js";
 import { evaluatePermissions } from "../src/permissions.js";
 import { buildServer } from "../src/server.js";
 import { postLedgerTransaction } from "../src/ledger.js";
+import { utcDayRange } from "../src/faucetPolicy.js";
 import {
   MARKET_CREATOR_BOT_ID,
 } from "./m3-helpers.js";
@@ -31,6 +32,11 @@ import {
 let ownerPool: Pool;
 let appPool: Pool;
 
+const BROWSER_ORIGIN = "http://localhost:3000";
+const SESSION_COOKIE = "__Host-praxis_session";
+const PRE_AUTH_COOKIE = "__Host-praxis_pre_auth";
+const CSRF_COOKIE = "__Host-praxis_csrf";
+
 beforeAll(async () => {
   await resetAndMigrate();
   const dbUrls = getTestDatabaseUrls();
@@ -46,6 +52,30 @@ afterAll(async () => {
 
 function key(): string {
   return randomUUID();
+}
+
+function setCookieValues(response: {
+  headers: { "set-cookie"?: string | string[] };
+}): string[] {
+  const value = response.headers["set-cookie"];
+  return value === undefined ? [] : Array.isArray(value) ? value : [value];
+}
+
+function cookiePair(
+  response: { headers: { "set-cookie"?: string | string[] } },
+  name: string
+): string {
+  const value = setCookieValues(response).find((cookie) =>
+    cookie.startsWith(`${name}=`)
+  );
+  if (!value) {
+    throw new Error(`Missing ${name} Set-Cookie header`);
+  }
+  return value.split(";", 1)[0]!;
+}
+
+function cookiePairValue(pair: string): string {
+  return pair.slice(pair.indexOf("=") + 1);
 }
 
 function makeServer(options: {
@@ -329,7 +359,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(verifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
       expect(faucet.statusCode).toBe(201);
 
@@ -343,7 +373,7 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "1000",
+        availableCents: "10000",
       });
 
       const unverifiedFaucet = await server.inject({
@@ -353,7 +383,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(unverifiedToken),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
       expect(unverifiedFaucet.statusCode).toBe(201);
 
@@ -367,7 +397,7 @@ describe("M4 authenticated identity", () => {
         can_view_wallet: true,
         can_deposit: true,
         can_withdraw: false,
-        availableCents: "1000",
+        availableCents: "10000",
       });
 
       const systemToken = await authToken(SYSTEM_USER_ID);
@@ -424,9 +454,7 @@ describe("M4 authenticated identity", () => {
   it("limits fixed grants per UTC day and serializes concurrent requests", async () => {
     const user = await createUser(appPool);
     const token = await authToken(user.userId);
-    const server = makeServer({
-      auth: { faucetGrantCents: 1_000, faucetDailyLimitCents: 1_000 },
-    });
+    const server = makeServer({ auth: { faucetDailyLimitCents: 20_000 } });
     const headers = bearerHeaders(token);
     const firstKey = key();
     const secondKey = key();
@@ -435,7 +463,7 @@ describe("M4 authenticated identity", () => {
         method: "POST",
         url: "/v1/ledger/faucet-grants",
         headers: { ...headers, "idempotency-key": idempotencyKey },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
 
     try {
@@ -462,7 +490,94 @@ describe("M4 authenticated identity", () => {
         url: "/v1/me/wallet",
         headers,
       });
-      expect(wallet.json()).toMatchObject({ availableCents: "1000" });
+      expect(wallet.json()).toMatchObject({ availableCents: "10000" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("uses UTC midnight as the faucet daily-limit boundary", () => {
+    expect(utcDayRange(new Date("2025-01-01T23:59:59.999Z"))).toEqual({
+      start: new Date("2025-01-01T00:00:00.000Z"),
+      end: new Date("2025-01-02T00:00:00.000Z"),
+    });
+    expect(utcDayRange(new Date("2025-01-02T00:00:00.000Z"))).toEqual({
+      start: new Date("2025-01-02T00:00:00.000Z"),
+      end: new Date("2025-01-03T00:00:00.000Z"),
+    });
+    expect(utcDayRange(new Date("2025-01-02T01:00:00.000+01:00"))).toEqual({
+      start: new Date("2025-01-02T00:00:00.000Z"),
+      end: new Date("2025-01-03T00:00:00.000Z"),
+    });
+  });
+
+  it("checks available plus reserved balance strictly below 50 PLAY before top-up", async () => {
+    const [below, at, above, reserved] = await Promise.all([
+      createUser(appPool),
+      createUser(appPool),
+      createUser(appPool),
+      createUser(appPool),
+    ]);
+    await fund(below, 4_999n);
+    await fund(at, 5_000n);
+    await fund(above, 5_001n);
+    await fund(reserved, 6_000n);
+
+    const marketId = await market();
+    await placeOrder(appPool, {
+      actorId: reserved.userId,
+      idempotencyKey: key(),
+      marketId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 49,
+      quantity: 20n,
+    });
+
+    const server = makeServer();
+    try {
+      const users = [below, at, above, reserved];
+      const tokens = await Promise.all(users.map((user) => authToken(user.userId)));
+      const responses = await Promise.all(
+        users.map((user, index) =>
+          server.inject({
+            method: "POST",
+            url: "/v1/ledger/faucet-grants",
+            headers: {
+              ...bearerHeaders(tokens[index]!),
+              "idempotency-key": key(),
+            },
+            payload: { amountCents: "10000" },
+          })
+        )
+      );
+      expect(responses.map((response) => response.statusCode)).toEqual([
+        201, 400, 400, 400,
+      ]);
+      expect(responses[1]!.json().message).toContain(
+        "available plus reserved balance below 5000 cents"
+      );
+      expect(responses[2]!.json().message).toContain(
+        "available plus reserved balance below 5000 cents"
+      );
+      const reservedWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(tokens[3]!),
+      });
+      expect(reservedWallet.json()).toMatchObject({
+        availableCents: "4980",
+        reservedCents: "1020",
+      });
+      expect(responses[3]!.json().message).toContain(
+        "available plus reserved balance below 5000 cents"
+      );
+      const belowWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: bearerHeaders(tokens[0]!),
+      });
+      expect(belowWallet.json()).toMatchObject({ availableCents: "14999" });
     } finally {
       await server.close();
     }
@@ -498,7 +613,7 @@ describe("M4 authenticated identity", () => {
           ...bearerHeaders(token),
           "idempotency-key": key(),
         },
-        payload: { amountCents: "1000" },
+        payload: { amountCents: "10000" },
       });
       expect(grant.statusCode).toBe(201);
 
@@ -507,7 +622,7 @@ describe("M4 authenticated identity", () => {
         url: "/v1/me/wallet",
         headers: bearerHeaders(token),
       });
-      expect(wallet.json()).toMatchObject({ availableCents: "2000" });
+      expect(wallet.json()).toMatchObject({ availableCents: "11000" });
     } finally {
       await server.close();
     }
@@ -736,7 +851,7 @@ describe("M4 first-party auth", () => {
       expect(body.token.length).toBeGreaterThan(32);
       expect(JSON.stringify(body)).not.toContain("$argon2");
       expect(body.playGrant).toMatchObject({
-        amountCents: "1000",
+        amountCents: "100000",
         currency: "PLAY",
         replayed: false,
       });
@@ -748,7 +863,7 @@ describe("M4 first-party auth", () => {
         headers: bearerHeaders(body.token),
       });
       expect(startingWallet.json()).toMatchObject({
-        availableCents: "1000",
+        availableCents: "100000",
         currency: "PLAY",
       });
 
@@ -878,11 +993,11 @@ describe("M4 first-party auth", () => {
         const replay = await grantSignupPlayMoney(client, {
           userId: body.userId,
           availableAccountId: account.rows[0]!.id,
-          amountCents: 1_000,
+          amountCents: 100_000,
         });
         await client.query("COMMIT");
         expect(replay).toMatchObject({
-          amountCents: "1000",
+          amountCents: "100000",
           transactionId: body.playGrant.transactionId,
           replayed: true,
         });
@@ -1679,6 +1794,7 @@ describe("M4 KYC and jurisdiction permissions", () => {
         headers: bearerHeaders(token),
       });
       expect(hiddenLog.statusCode).toBe(403);
+      expect(hiddenLog.body).not.toContain("hashInput");
 
       const hiddenLogVerification = await server.inject({
         method: "GET",
@@ -1686,6 +1802,7 @@ describe("M4 KYC and jurisdiction permissions", () => {
         headers: bearerHeaders(token),
       });
       expect(hiddenLogVerification.statusCode).toBe(403);
+      expect(hiddenLogVerification.body).not.toContain("entriesChecked");
 
       const travelling = await server.inject({
         method: "GET",
@@ -2033,6 +2150,339 @@ describe("M4 risk and lifecycle gates", () => {
           [user.userId, marketId, key()]
         )
       ).rejects.toMatchObject({ constraint: "orders_market_not_open" });
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe("cookie authentication CSRF and Origin checks", () => {
+  it("accepts only exact browser origins and requires HTTPS in production", () => {
+    const savedOrigin = process.env.AUTH_BROWSER_ORIGIN;
+    const savedNodeEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = "test";
+      process.env.AUTH_BROWSER_ORIGIN = "https://praxis.example/path";
+      expect(() => loadAuthConfig()).toThrow(
+        "AUTH_BROWSER_ORIGIN must be an exact HTTP(S) origin"
+      );
+
+      process.env.NODE_ENV = "production";
+      process.env.AUTH_BROWSER_ORIGIN = "http://praxis.example";
+      expect(() => loadAuthConfig()).toThrow(
+        "AUTH_BROWSER_ORIGIN must use HTTPS in production"
+      );
+    } finally {
+      if (savedOrigin === undefined) {
+        delete process.env.AUTH_BROWSER_ORIGIN;
+      } else {
+        process.env.AUTH_BROWSER_ORIGIN = savedOrigin;
+      }
+      if (savedNodeEnv === undefined) {
+        delete process.env.NODE_ENV;
+      } else {
+        process.env.NODE_ENV = savedNodeEnv;
+      }
+    }
+  });
+
+  it("never returns bearer tokens to browser-Origin auth requests without cookie mode", async () => {
+    const server = makeServer({
+      developmentIssuer: true,
+      auth: { browserOrigin: BROWSER_ORIGIN },
+    });
+    const password = "correct horse battery staple";
+
+    try {
+      const apiSignup = await server.inject({
+        method: "POST",
+        url: "/v1/auth/signup",
+        payload: { handle: "bearer_origin_user", password },
+      });
+      expect(apiSignup.statusCode).toBe(201);
+      const apiSignupBody = apiSignup.json() as {
+        token: string;
+        userId: string;
+      };
+      expect(apiSignupBody.token).toBeTruthy();
+
+      const browserSignup = await server.inject({
+        method: "POST",
+        url: "/v1/auth/signup",
+        headers: { origin: BROWSER_ORIGIN },
+        payload: { handle: "origin_without_cookie", password },
+      });
+      expect(browserSignup.statusCode).toBe(403);
+      expect(browserSignup.json()).not.toHaveProperty("token");
+
+      const browserLogin = await server.inject({
+        method: "POST",
+        url: "/v1/auth/login",
+        headers: { origin: BROWSER_ORIGIN },
+        payload: { handle: "bearer_origin_user", password },
+      });
+      expect(browserLogin.statusCode).toBe(403);
+      expect(browserLogin.json()).not.toHaveProperty("token");
+
+      const browserRotate = await server.inject({
+        method: "POST",
+        url: "/v1/auth/rotate",
+        headers: {
+          origin: BROWSER_ORIGIN,
+          ...bearerHeaders(apiSignupBody.token),
+        },
+      });
+      expect(browserRotate.statusCode).toBe(403);
+      expect(browserRotate.json()).not.toHaveProperty("token");
+
+      const apiRotate = await server.inject({
+        method: "POST",
+        url: "/v1/auth/rotate",
+        headers: bearerHeaders(apiSignupBody.token),
+      });
+      expect(apiRotate.statusCode).toBe(200);
+      expect((apiRotate.json() as { token: string }).token).toBeTruthy();
+
+      const browserDevSession = await server.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        headers: { origin: BROWSER_ORIGIN },
+        payload: { userId: apiSignupBody.userId },
+      });
+      expect(browserDevSession.statusCode).toBe(403);
+      expect(browserDevSession.json()).not.toHaveProperty("token");
+
+      const apiDevSession = await server.inject({
+        method: "POST",
+        url: "/v1/auth/dev-session",
+        payload: { userId: apiSignupBody.userId },
+      });
+      expect(apiDevSession.statusCode).toBe(201);
+      expect((apiDevSession.json() as { token: string }).token).toBeTruthy();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("checks Origin and CSRF for every cookie-context mutation method", async () => {
+    const server = makeServer({ auth: { browserOrigin: BROWSER_ORIGIN } });
+    server.route({
+      method: ["POST", "PUT", "PATCH", "DELETE"],
+      url: "/tests/cookie-mutation",
+      handler: async () => ({ ok: true }),
+    });
+
+    try {
+      const bootstrap = await server.inject({
+        method: "GET",
+        url: "/v1/auth/csrf",
+      });
+      expect(bootstrap.statusCode).toBe(200);
+      const csrfToken = (bootstrap.json() as { csrfToken: string }).csrfToken;
+      const csrfCookie = cookiePair(bootstrap, CSRF_COOKIE);
+      const preAuthCookie = cookiePair(bootstrap, PRE_AUTH_COOKIE);
+
+      for (const method of ["POST", "PUT", "PATCH", "DELETE"] as const) {
+        const valid = await server.inject({
+          method,
+          url: "/tests/cookie-mutation",
+          headers: {
+            origin: BROWSER_ORIGIN,
+            cookie: `${csrfCookie}; ${preAuthCookie}`,
+            "x-csrf-token": csrfToken,
+          },
+        });
+        expect(valid.statusCode, `${method} with valid Origin and CSRF`).toBe(200);
+
+        const missingOrigin = await server.inject({
+          method,
+          url: "/tests/cookie-mutation",
+          headers: {
+            cookie: `${csrfCookie}; ${preAuthCookie}`,
+            "x-csrf-token": csrfToken,
+          },
+        });
+        expect(missingOrigin.statusCode).toBe(403);
+        expect(missingOrigin.json()).toMatchObject({ error: "origin_not_allowed" });
+
+        const wrongOrigin = await server.inject({
+          method,
+          url: "/tests/cookie-mutation",
+          headers: {
+            origin: "https://attacker.example",
+            cookie: `${csrfCookie}; ${preAuthCookie}`,
+            "x-csrf-token": csrfToken,
+          },
+        });
+        expect(wrongOrigin.statusCode).toBe(403);
+        expect(wrongOrigin.json()).toMatchObject({ error: "origin_not_allowed" });
+
+        const missingCsrf = await server.inject({
+          method,
+          url: "/tests/cookie-mutation",
+          headers: {
+            origin: BROWSER_ORIGIN,
+            cookie: `${csrfCookie}; ${preAuthCookie}`,
+          },
+        });
+        expect(missingCsrf.statusCode).toBe(403);
+        expect(missingCsrf.json()).toMatchObject({
+          error: "csrf_validation_failed",
+        });
+
+        const wrongToken =
+          csrfToken.slice(0, -1) + (csrfToken.endsWith("A") ? "B" : "A");
+        const wrongCsrf = await server.inject({
+          method,
+          url: "/tests/cookie-mutation",
+          headers: {
+            origin: BROWSER_ORIGIN,
+            cookie: `${csrfCookie}; ${preAuthCookie}`,
+            "x-csrf-token": wrongToken,
+          },
+        });
+        expect(wrongCsrf.statusCode).toBe(403);
+        expect(wrongCsrf.json()).toMatchObject({
+          error: "csrf_validation_failed",
+        });
+      }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("keeps signup, login, rotation, and logout tokens out of browser response bodies", async () => {
+    const server = makeServer({ auth: { browserOrigin: BROWSER_ORIGIN } });
+    const password = "correct horse battery staple";
+
+    async function csrfBootstrap(): Promise<{
+      token: string;
+      cookie: string;
+    }> {
+      const response = await server.inject({
+        method: "GET",
+        url: "/v1/auth/csrf",
+      });
+      expect(response.statusCode).toBe(200);
+      const token = (response.json() as { csrfToken: string }).csrfToken;
+      const cookie = cookiePair(response, CSRF_COOKIE);
+      const preAuthCookie = cookiePair(response, PRE_AUTH_COOKIE);
+      expect(cookiePairValue(cookie)).toBe(token);
+      expect(setCookieValues(response).find((value) =>
+        value.startsWith(`${PRE_AUTH_COOKIE}=`)
+      )).toContain("HttpOnly");
+      expect(setCookieValues(response).find((value) =>
+        value.startsWith(`${CSRF_COOKIE}=`)
+      )).not.toContain("HttpOnly");
+      expect(setCookieValues(response).join(";")).toContain("Secure");
+      expect(setCookieValues(response).join(";")).toContain("SameSite=Strict");
+      return { token, cookie: `${cookie}; ${preAuthCookie}` };
+    }
+
+    try {
+      const initialCsrf = await csrfBootstrap();
+      const signup = await server.inject({
+        method: "POST",
+        url: "/v1/auth/signup",
+        headers: {
+          origin: BROWSER_ORIGIN,
+          cookie: initialCsrf.cookie,
+          "x-csrf-token": initialCsrf.token,
+          "x-auth-transport": "cookie",
+        },
+        payload: { handle: "cookie_user", password },
+      });
+      expect(signup.statusCode).toBe(201);
+      const signupBody = signup.json() as {
+        csrfToken: string;
+        userId: string;
+      };
+      expect(signupBody.userId).toBeTruthy();
+      expect(signupBody).not.toHaveProperty("token");
+      expect(signupBody).not.toHaveProperty("tokenType");
+
+      let sessionCookie = cookiePair(signup, SESSION_COOKIE);
+      let csrfCookie = cookiePair(signup, CSRF_COOKIE);
+      expect(cookiePairValue(csrfCookie)).toBe(signupBody.csrfToken);
+      const sessionHeader = `${sessionCookie}; ${csrfCookie}`;
+      const sessionFlags = setCookieValues(signup).find((cookie) =>
+        cookie.startsWith(`${SESSION_COOKIE}=`)
+      );
+      expect(sessionFlags).toContain("HttpOnly");
+      expect(sessionFlags).toContain("Secure");
+      expect(sessionFlags).toContain("SameSite=Lax");
+      expect(sessionFlags).toContain("Path=/");
+
+      const me = await server.inject({
+        method: "GET",
+        url: "/v1/me",
+        headers: { cookie: sessionHeader },
+      });
+      expect(me.statusCode).toBe(200);
+      expect(me.json()).toMatchObject({ user: { id: signupBody.userId } });
+
+      const rotateCsrf = (signup.json() as { csrfToken: string }).csrfToken;
+      const rotate = await server.inject({
+        method: "POST",
+        url: "/v1/auth/rotate",
+        headers: {
+          origin: BROWSER_ORIGIN,
+          cookie: sessionHeader,
+          "x-csrf-token": rotateCsrf,
+        },
+      });
+      expect(rotate.statusCode).toBe(200);
+      const rotateBody = rotate.json() as { csrfToken: string };
+      expect(rotateBody).not.toHaveProperty("token");
+      expect(rotateBody).not.toHaveProperty("tokenType");
+      const rotatedSessionCookie = cookiePair(rotate, SESSION_COOKIE);
+      expect(rotatedSessionCookie).not.toBe(sessionCookie);
+
+      const oldSession = await server.inject({
+        method: "GET",
+        url: "/v1/me",
+        headers: { cookie: sessionHeader },
+      });
+      expect(oldSession.statusCode).toBe(401);
+
+      sessionCookie = rotatedSessionCookie;
+      csrfCookie = cookiePair(rotate, CSRF_COOKIE);
+      const rotatedHeader = `${sessionCookie}; ${csrfCookie}`;
+      const logout = await server.inject({
+        method: "POST",
+        url: "/v1/auth/revoke",
+        headers: {
+          origin: BROWSER_ORIGIN,
+          cookie: rotatedHeader,
+          "x-csrf-token": rotateBody.csrfToken,
+        },
+      });
+      expect(logout.statusCode).toBe(200);
+      expect(setCookieValues(logout).join(";")).toContain(`${SESSION_COOKIE}=;`);
+      expect(setCookieValues(logout).join(";")).toContain("Max-Age=0");
+
+      const afterLogout = await server.inject({
+        method: "GET",
+        url: "/v1/me",
+        headers: { cookie: rotatedHeader },
+      });
+      expect(afterLogout.statusCode).toBe(401);
+
+      const loginCsrf = await csrfBootstrap();
+      const login = await server.inject({
+        method: "POST",
+        url: "/v1/auth/login",
+        headers: {
+          origin: BROWSER_ORIGIN,
+          cookie: loginCsrf.cookie,
+          "x-csrf-token": loginCsrf.token,
+          "x-auth-transport": "cookie",
+        },
+        payload: { handle: "cookie_user", password },
+      });
+      expect(login.statusCode).toBe(200);
+      expect(login.json()).not.toHaveProperty("token");
+      expect(login.json()).not.toHaveProperty("tokenType");
     } finally {
       await server.close();
     }

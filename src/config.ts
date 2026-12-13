@@ -1,6 +1,8 @@
 export interface AuthConfig {
   /** Lifetime of newly issued opaque bearer sessions. */
   sessionTtlSeconds: number;
+  /** Exact allowed Origin for first-party cookie-authenticated requests. */
+  browserOrigin: string | null;
   /** Only this trusted proxy header may supply actual country. */
   trustedCountryHeader: string | null;
   /** Only this trusted proxy header may supply actual state/region. */
@@ -89,13 +91,48 @@ function parseHeader(value: string | undefined, field: string): string | null {
   return header;
 }
 
+function parseOrigin(value: string | undefined, field: string): string | null {
+  if (value === undefined || value.trim() === "") {
+    return null;
+  }
+
+  const origin = value.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new Error(`${field} must be an exact HTTP(S) origin`);
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.origin !== origin ||
+    parsed.username !== "" ||
+    parsed.password !== ""
+  ) {
+    throw new Error(`${field} must be an exact HTTP(S) origin`);
+  }
+  return origin;
+}
+
 export function loadAuthConfig(): AuthConfig {
   const configuredIssuer = parseBoolean(
     process.env.AUTH_DEV_SESSION_ISSUER,
     "AUTH_DEV_SESSION_ISSUER"
   );
+  const browserOrigin = parseOrigin(
+    process.env.AUTH_BROWSER_ORIGIN,
+    "AUTH_BROWSER_ORIGIN"
+  );
+  if (
+    process.env.NODE_ENV === "production" &&
+    browserOrigin !== null &&
+    !browserOrigin.startsWith("https://")
+  ) {
+    throw new Error("AUTH_BROWSER_ORIGIN must use HTTPS in production");
+  }
 
   return {
+    browserOrigin,
     sessionTtlSeconds: parseInteger(
       process.env.AUTH_SESSION_TTL_SECONDS,
       "AUTH_SESSION_TTL_SECONDS",
@@ -123,21 +160,21 @@ export function loadAuthConfig(): AuthConfig {
     signupPlayGrantCents: parseInteger(
       process.env.AUTH_SIGNUP_PLAY_GRANT_CENTS,
       "AUTH_SIGNUP_PLAY_GRANT_CENTS",
-      1_000,
+      100_000,
       0,
       100_000_000
     ),
     faucetGrantCents: parseInteger(
       process.env.AUTH_FAUCET_GRANT_CENTS,
       "AUTH_FAUCET_GRANT_CENTS",
-      1_000,
+      10_000,
       1,
       100_000_000
     ),
     faucetDailyLimitCents: parseInteger(
       process.env.AUTH_FAUCET_DAILY_LIMIT_CENTS,
       "AUTH_FAUCET_DAILY_LIMIT_CENTS",
-      1_000,
+      10_000,
       1,
       100_000_000
     ),

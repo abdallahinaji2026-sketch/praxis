@@ -2,8 +2,10 @@ import { pathToFileURL } from "node:url";
 import path from "node:path";
 import Fastify, {
   type FastifyInstance,
+  type FastifyReply,
   type FastifyRequest,
 } from "fastify";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import {
   AccountNotFoundError,
@@ -22,6 +24,8 @@ import {
   closeMarket,
   getOrderBook,
   getPositions,
+  getUserOpenOrders,
+  getUserPositions,
   getTradesPage,
   placeOrder,
   type MarketSpecInput,
@@ -70,6 +74,7 @@ import {
   PermissionDeniedError,
   assertCanDeposit,
   evaluatePermissions,
+  listVisibleMarkets,
   type PermissionDecision,
 } from "./permissions.js";
 import {
@@ -81,6 +86,7 @@ import {
 } from "./readModel.js";
 import { getMarketHistory, type HistoryBucket } from "./history.js";
 import { quoteOrder } from "./quote.js";
+import { utcDayRange } from "./faucetPolicy.js";
 import { MarketNotFoundError } from "./marketErrors.js";
 import {
   listCategories,
@@ -103,6 +109,11 @@ import {
 
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
+const SESSION_COOKIE_NAME = "__Host-praxis_session";
+const PRE_AUTH_COOKIE_NAME = "__Host-praxis_pre_auth";
+const CSRF_COOKIE_NAME = "__Host-praxis_csrf";
+const CSRF_HEADER_NAME = "x-csrf-token";
+const AUTH_TRANSPORT_HEADER_NAME = "x-auth-transport";
 
 const transactionTypes = new Set<LedgerTransactionType>([
   "faucet_grant",
@@ -136,6 +147,146 @@ export interface ServerOptions {
   auth?: Partial<AuthConfig>;
   /** Tests may tighten the M5 read limiters. Defaults come from the env. */
   limits?: Partial<ReadLimitConfig>;
+}
+
+function cookieValue(request: FastifyRequest, name: string): string | undefined {
+  const header = request.headers.cookie;
+  if (typeof header !== "string") {
+    return undefined;
+  }
+
+  let value: string | undefined;
+  for (const part of header.split(";")) {
+    const separator = part.indexOf("=");
+    if (separator < 0 || part.slice(0, separator).trim() !== name) {
+      continue;
+    }
+    if (value !== undefined) {
+      return undefined;
+    }
+    value = part.slice(separator + 1).trim();
+  }
+  return value;
+}
+
+function isStateChangingMethod(method: string): boolean {
+  return method !== "GET" && method !== "HEAD" && method !== "OPTIONS";
+}
+
+function cookieAuthRequested(request: FastifyRequest): boolean {
+  const transport = request.headers[AUTH_TRANSPORT_HEADER_NAME];
+  return (
+    transport === "cookie" ||
+    cookieValue(request, SESSION_COOKIE_NAME) !== undefined ||
+    cookieValue(request, PRE_AUTH_COOKIE_NAME) !== undefined ||
+    cookieValue(request, CSRF_COOKIE_NAME) !== undefined
+  );
+}
+
+function authorizationFromRequest(request: FastifyRequest): string | undefined {
+  const cookieToken = cookieValue(request, SESSION_COOKIE_NAME);
+  if (request.headers.authorization && cookieToken) {
+    throw new LedgerError(
+      "Use either bearer authorization or a session cookie, not both",
+      "ambiguous_credentials",
+      400
+    );
+  }
+  return (
+    request.headers.authorization ??
+    (cookieToken === undefined ? undefined : `Bearer ${cookieToken}`)
+  );
+}
+
+function cookieAuthCredentialRoute(request: FastifyRequest): boolean {
+  const path = request.url.split("?", 1)[0];
+  return (
+    (path === "/v1/auth/signup" ||
+      path === "/v1/auth/login" ||
+      path === "/v1/auth/rotate") &&
+    request.headers.origin !== undefined
+  );
+}
+
+function assertCookieMutation(request: FastifyRequest, auth: AuthConfig): void {
+  if (!auth.browserOrigin || request.headers.origin !== auth.browserOrigin) {
+    throw new LedgerError(
+      "A trusted Origin is required for cookie-authenticated changes",
+      "origin_not_allowed",
+      403
+    );
+  }
+
+  const csrfCookie = cookieValue(request, CSRF_COOKIE_NAME);
+  const csrfHeader = request.headers[CSRF_HEADER_NAME];
+  const bindingToken =
+    cookieValue(request, SESSION_COOKIE_NAME) ??
+    cookieValue(request, PRE_AUTH_COOKIE_NAME);
+  const expectedCsrf = bindingToken
+    ? csrfTokenForSession(bindingToken)
+    : undefined;
+  if (
+    !csrfCookie ||
+    csrfCookie !== expectedCsrf ||
+    !/^[A-Za-z0-9_-]{43}$/.test(csrfCookie) ||
+    typeof csrfHeader !== "string" ||
+    !/^[A-Za-z0-9_-]{43}$/.test(csrfHeader)
+  ) {
+    throw new LedgerError(
+      "A valid CSRF token is required for cookie-authenticated changes",
+      "csrf_validation_failed",
+      403
+    );
+  }
+
+  const cookieBytes = Buffer.from(csrfCookie, "utf8");
+  const headerBytes = Buffer.from(csrfHeader, "utf8");
+  if (
+    cookieBytes.length !== headerBytes.length ||
+    !timingSafeEqual(cookieBytes, headerBytes)
+  ) {
+    throw new LedgerError(
+      "A valid CSRF token is required for cookie-authenticated changes",
+      "csrf_validation_failed",
+      403
+    );
+  }
+}
+
+function csrfTokenForSession(sessionToken: string): string {
+  return createHmac("sha256", sessionToken)
+    .update("praxis-cookie-csrf-v1", "utf8")
+    .digest("base64url");
+}
+
+function setSessionCookies(
+  reply: FastifyReply,
+  token: string,
+  expiresAt: Date
+): string {
+  const maxAge = Math.max(
+    1,
+    Math.floor((expiresAt.getTime() - Date.now()) / 1000)
+  );
+  const csrfToken = csrfTokenForSession(token);
+  reply
+    .header("cache-control", "no-store")
+    .header("set-cookie", [
+      `${SESSION_COOKIE_NAME}=${token}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`,
+      `${CSRF_COOKIE_NAME}=${csrfToken}; Path=/; Max-Age=${maxAge}; Secure; SameSite=Strict`,
+      `${PRE_AUTH_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`,
+    ]);
+  return csrfToken;
+}
+
+function clearSessionCookies(reply: FastifyReply): void {
+  reply
+    .header("cache-control", "no-store")
+    .header("set-cookie", [
+      `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+      `${CSRF_COOKIE_NAME}=; Path=/; Max-Age=0; Secure; SameSite=Strict`,
+      `${PRE_AUTH_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`,
+    ]);
 }
 
 function bodyObject(body: unknown): Record<string, unknown> {
@@ -312,6 +463,16 @@ function parsePositiveInteger(value: unknown, field: string): bigint {
   return BigInt(value);
 }
 
+function quoteQuantityFrom(value: unknown): string {
+  if (typeof value !== "number") {
+    return requiredString(value, "quantity");
+  }
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new ValidationError("quantity must be a positive safe integer");
+  }
+  return String(value);
+}
+
 function parsePriceCents(value: unknown): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 99) {
     throw new ValidationError("priceCents must be an integer in 1..99");
@@ -442,6 +603,14 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ...options.auth,
   };
   const app = Fastify({ logger: options.logger ?? false });
+  app.addHook("preHandler", async (request) => {
+    if (
+      isStateChangingMethod(request.method) &&
+      (cookieAuthRequested(request) || cookieAuthCredentialRoute(request))
+    ) {
+      assertCookieMutation(request, auth);
+    }
+  });
   const loginIpLimiter = new FixedWindowRateLimiter(
     auth.loginRateLimitPerMinute,
     60_000
@@ -497,7 +666,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   async function requireActor(
     request: FastifyRequest
   ): Promise<AuthSession> {
-    return authenticateRequest(pool, request.headers.authorization);
+    return authenticateRequest(pool, authorizationFromRequest(request));
   }
 
   /**
@@ -548,6 +717,19 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return decision;
   }
 
+  async function visibleMarketIdsFor(
+    actor: AuthSession,
+    request: FastifyRequest
+  ): Promise<string[]> {
+    const location = locationFor(request);
+    const visible = await listVisibleMarkets(pool, {
+      userId: actor.userId,
+      locationCountry: location.country,
+      locationRegion: location.region,
+    });
+    return visible.markets.map((market) => market.marketId);
+  }
+
   async function requirePublicMarketView(
     request: FastifyRequest,
     marketId: string
@@ -572,9 +754,30 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // Authentication and self-service identity
   // -------------------------------------------------------------------------
 
+  app.get("/v1/auth/csrf", async (_request, reply) => {
+    if (!auth.browserOrigin) {
+      throw new LedgerError(
+        "Cookie authentication is not configured",
+        "browser_auth_unavailable",
+        503
+      );
+    }
+    const preAuthToken = randomBytes(32).toString("base64url");
+    const csrfToken = csrfTokenForSession(preAuthToken);
+    const maxAge = auth.sessionTtlSeconds;
+    reply
+      .header("cache-control", "no-store")
+      .header("set-cookie", [
+        `${PRE_AUTH_COOKIE_NAME}=${preAuthToken}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Strict`,
+        `${CSRF_COOKIE_NAME}=${csrfToken}; Path=/; Max-Age=${maxAge}; Secure; SameSite=Strict`,
+      ]);
+    return { csrfToken };
+  });
+
   /**
    * First-party signup. New accounts are unverified by default: a session is
-   * not trading permission. The caller receives an opaque bearer token once.
+   * not trading permission. API clients receive a bearer token; browser
+   * cookie-auth requests receive an HttpOnly session cookie instead.
    */
   app.post("/v1/auth/signup", async (request, reply) => {
     if (!signupIpLimiter.consume(request.ip)) {
@@ -607,6 +810,29 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       ip: request.ip,
     });
 
+    if (cookieAuthRequested(request)) {
+      const csrfToken = setSessionCookies(
+        reply,
+        result.session.token,
+        result.session.expiresAt
+      );
+      return reply.status(201).send({
+        csrfToken,
+        sessionId: result.session.sessionId,
+        userId: result.user.id,
+        handle: result.user.handle,
+        issuedAt: result.session.issuedAt.toISOString(),
+        expiresAt: result.session.expiresAt.toISOString(),
+        profile: result.profile,
+        playGrant: {
+          amountCents: result.playGrant.amountCents,
+          currency: "PLAY",
+          transactionId: result.playGrant.transactionId,
+          replayed: result.playGrant.replayed,
+        },
+      });
+    }
+
     return reply.status(201).send({
       token: result.session.token,
       tokenType: "Bearer",
@@ -630,7 +856,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
    * same 401 invalid_credentials response. Only the rate limiter (429) is
    * distinguishable before the account lookup.
    */
-  app.post("/v1/auth/login", async (request) => {
+  app.post("/v1/auth/login", async (request, reply) => {
     if (!loginIpLimiter.consume(request.ip)) {
       throw new RateLimitError();
     }
@@ -651,6 +877,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       ip: request.ip,
     });
 
+    if (cookieAuthRequested(request)) {
+      const csrfToken = setSessionCookies(
+        reply,
+        result.session.token,
+        result.session.expiresAt
+      );
+      return {
+        csrfToken,
+        sessionId: result.session.sessionId,
+        userId: result.user.id,
+        handle: result.user.handle,
+        issuedAt: result.session.issuedAt.toISOString(),
+        expiresAt: result.session.expiresAt.toISOString(),
+        profile: result.profile,
+      };
+    }
+
     return {
       token: result.session.token,
       tokenType: "Bearer",
@@ -667,13 +910,25 @@ export function buildServer(options: ServerOptions): FastifyInstance {
    * Rotate the presented session: the old token is revoked and a new one is
    * issued in one transaction. The old token stops working after commit.
    */
-  app.post("/v1/auth/rotate", async (request) => {
+  app.post("/v1/auth/rotate", async (request, reply) => {
+    const cookieToken = cookieValue(request, SESSION_COOKIE_NAME);
     const issued = await rotateSession(pool, {
-      authorization: request.headers.authorization,
+      authorization: authorizationFromRequest(request),
       ttlSeconds: auth.sessionTtlSeconds,
       userAgent: request.headers["user-agent"] ?? null,
       ip: request.ip,
     });
+    if (cookieAuthRequested(request)) {
+      const csrfToken = setSessionCookies(reply, issued.token, issued.expiresAt);
+      return {
+        csrfToken,
+        sessionId: issued.sessionId,
+        userId: issued.userId,
+        rotatedFrom: issued.rotatedFrom,
+        issuedAt: issued.issuedAt.toISOString(),
+        expiresAt: issued.expiresAt.toISOString(),
+      };
+    }
     return {
       token: issued.token,
       tokenType: "Bearer",
@@ -686,6 +941,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   });
 
   app.post("/v1/auth/dev-session", async (request, reply) => {
+    if (
+      request.headers.origin !== undefined ||
+      cookieAuthRequested(request)
+    ) {
+      throw new LedgerError(
+        "The development session issuer is available only to non-browser API clients",
+        "dev_session_browser_forbidden",
+        403
+      );
+    }
     if (!auth.developmentIssuer) {
       throw new LedgerError(
         "The development session issuer is disabled",
@@ -713,15 +978,21 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     });
   });
 
-  app.post("/v1/auth/revoke", async (request) => {
+  app.post("/v1/auth/revoke", async (request, reply) => {
     const actor = await requireActor(request);
     await revokeSession(pool, actor.sessionId);
+    if (cookieValue(request, SESSION_COOKIE_NAME) !== undefined) {
+      clearSessionCookies(reply);
+    }
     return { revoked: true };
   });
 
-  app.post("/v1/auth/revoke-all", async (request) => {
+  app.post("/v1/auth/revoke-all", async (request, reply) => {
     const actor = await requireActor(request);
     const revoked = await revokeAllSessions(pool, actor.userId);
+    if (cookieValue(request, SESSION_COOKIE_NAME) !== undefined) {
+      clearSessionCookies(reply);
+    }
     return { revoked };
   });
 
@@ -764,6 +1035,48 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/v1/me/profile", async (request) => {
     const actor = await requireActor(request);
     return getProfile(pool, actor.userId);
+  });
+
+  app.get("/v1/me/positions", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Positions are scoped to the authenticated user");
+    }
+    return getUserPositions(
+      pool,
+      actor.userId,
+      await visibleMarketIdsFor(actor, request),
+      {
+        limit:
+          queryString(query.limit, "limit") === undefined
+            ? undefined
+            : Number(queryString(query.limit, "limit")),
+        cursor: cursorFrom(query.cursor) ?? null,
+      }
+    );
+  });
+
+  app.get("/v1/me/open-orders", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Open orders are scoped to the authenticated user");
+    }
+    return getUserOpenOrders(
+      pool,
+      actor.userId,
+      await visibleMarketIdsFor(actor, request),
+      {
+        limit:
+          queryString(query.limit, "limit") === undefined
+            ? undefined
+            : Number(queryString(query.limit, "limit")),
+        cursor: cursorFrom(query.cursor) ?? null,
+      }
+    );
   });
 
   app.patch("/v1/me/profile", async (request) => {
@@ -1069,16 +1382,29 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     ) {
       throw new ValidationError("priceCents must be an integer");
     }
-    return quoteOrder(pool, {
+    const hasQuantity = body.quantity !== undefined;
+    const hasBudget = body.budgetCents !== undefined;
+    if (hasQuantity === hasBudget) {
+      throw new ValidationError(
+        "Provide either quantity or budgetCents, but not both"
+      );
+    }
+    const quoteInput = {
       marketId,
       actorId: actor.userId,
       side: side as Side,
       outcome: outcome as Outcome,
       priceCents: body.priceCents,
-      quantity:
-        typeof body.quantity === "number"
-          ? String(body.quantity)
-          : requiredString(body.quantity, "quantity"),
+    };
+    if (hasBudget) {
+      return quoteOrder(pool, {
+        ...quoteInput,
+        budgetCents: requiredString(body.budgetCents, "budgetCents"),
+      });
+    }
+    return quoteOrder(pool, {
+      ...quoteInput,
+      quantity: quoteQuantityFrom(body.quantity),
     });
   });
 
@@ -1194,10 +1520,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         );
       }
       userId = actor.userId;
-      if (
-        !faucetActorLimiter.consume(actor.userId) ||
-        !faucetIpLimiter.consume(request.ip)
-      ) {
+      const withinUserLimit = faucetActorLimiter.consume(actor.userId);
+      const withinIpLimit = faucetIpLimiter.consume(request.ip);
+      if (!withinUserLimit || !withinIpLimit) {
         throw new RateLimitError();
       }
     }
@@ -1249,39 +1574,35 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           );
           await assertCanDeposit(client, userId);
 
+          const databaseClock = await client.query<{ db_now: Date }>(
+            "SELECT transaction_timestamp() AS db_now"
+          );
+          const dbNow = databaseClock.rows[0]?.db_now;
+          if (!(dbNow instanceof Date) || Number.isNaN(dbNow.getTime())) {
+            throw new LedgerError(
+              "Unable to read the database clock for the daily faucet limit",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+          const { start, end } = utcDayRange(dbNow);
           const dailyUsage = await client.query<{
             granted_cents: string;
-            retry_after_seconds: number;
           }>(
-            `WITH bounds AS (
-               SELECT db_now,
-                      date_trunc('day', db_now AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
-                        AS day_start
-                 FROM (SELECT transaction_timestamp() AS db_now) clock
-             )
-             SELECT COALESCE((
-                      SELECT SUM(entry.amount_cents)
-                        FROM ledger_transactions ledger_tx
-                        JOIN ledger_entries entry
-                          ON entry.transaction_id = ledger_tx.id
-                        JOIN accounts acct
-                          ON acct.id = entry.account_id
-                       WHERE ledger_tx.actor_id = $1
-                         AND ledger_tx.tx_type = 'faucet_grant'
-                         AND ledger_tx.created_at >= bounds.day_start
-                         AND ledger_tx.created_at < bounds.day_start + interval '1 day'
-                         AND acct.user_id = $1
-                         AND acct.account_type = 'user_cash_available'
-                         AND entry.amount_cents > 0
-                    ), 0)::text AS granted_cents,
-                    GREATEST(
-                      1,
-                      CEIL(EXTRACT(EPOCH FROM (
-                        bounds.day_start + interval '1 day' - bounds.db_now
-                      )))
-                    )::integer AS retry_after_seconds
-               FROM bounds`,
-            [userId]
+            `SELECT COALESCE(SUM(entry.amount_cents), 0)::text AS granted_cents
+               FROM ledger_transactions ledger_tx
+               JOIN ledger_entries entry
+                 ON entry.transaction_id = ledger_tx.id
+               JOIN accounts acct
+                 ON acct.id = entry.account_id
+              WHERE ledger_tx.actor_id = $1
+                AND ledger_tx.tx_type = 'faucet_grant'
+                AND ledger_tx.created_at >= $2
+                AND ledger_tx.created_at < $3
+                AND acct.user_id = $1
+                AND acct.account_type = 'user_cash_available'
+                AND entry.amount_cents > 0`,
+            [userId, start, end]
           );
           const usage = dailyUsage.rows[0];
           if (!usage) {
@@ -1292,10 +1613,60 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             );
           }
           if (
+            BigInt(usage.granted_cents) > 0n ||
             BigInt(usage.granted_cents) + amountCents >
-            BigInt(auth.faucetDailyLimitCents)
+              BigInt(auth.faucetDailyLimitCents)
           ) {
-            throw new RateLimitError(usage.retry_after_seconds);
+            throw new RateLimitError(
+              Math.max(
+                1,
+                Math.ceil((end.getTime() - dbNow.getTime()) / 1000)
+              )
+            );
+          }
+
+          // Freeze cash balances through the grant commit using ledger lock order.
+          const cashAccounts = await client.query<{ id: string }>(
+            `SELECT id
+               FROM accounts
+              WHERE (user_id = $1
+                     AND account_type IN ('user_cash_available', 'user_cash_reserved'))
+                 OR id = $2
+              ORDER BY id`,
+            [userId, SYSTEM_FAUCET_ACCOUNT_ID]
+          );
+          const accountIds = cashAccounts.rows.map((row) => row.id);
+          const lockedAccounts = await client.query<{ id: string }>(
+            "SELECT id FROM lock_accounts($1::uuid[])",
+            [accountIds]
+          );
+          if (accountIds.length !== 3 || lockedAccounts.rowCount !== 3) {
+            throw new LedgerError(
+              "Unable to lock the faucet and user cash accounts",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+
+          const walletBalance = await client.query<{ total_cents: string }>(
+            `SELECT COALESCE(SUM(balance_cents), 0)::text AS total_cents
+               FROM accounts
+              WHERE user_id = $1
+                AND account_type IN ('user_cash_available', 'user_cash_reserved')`,
+            [userId]
+          );
+          const totalCents = walletBalance.rows[0]?.total_cents;
+          if (totalCents === undefined) {
+            throw new LedgerError(
+              "Unable to check the available and reserved PLAY balance",
+              "ledger_invariant_violation",
+              500
+            );
+          }
+          if (BigInt(totalCents) >= 5_000n) {
+            throw new ValidationError(
+              "Self-service top-ups require available plus reserved balance below 5000 cents"
+            );
           }
         };
     const result = await postLedgerTransaction(pool, grantInput, grantGuard);

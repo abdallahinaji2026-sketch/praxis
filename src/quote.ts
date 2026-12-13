@@ -18,7 +18,8 @@ export interface QuoteInput {
   side: Side;
   outcome: Outcome;
   priceCents: number;
-  quantity: string;
+  quantity?: string;
+  budgetCents?: string;
 }
 
 export interface QuoteFill {
@@ -40,6 +41,7 @@ export interface QuoteResult {
   outcome: Outcome;
   limitPriceCents: number;
   quantity: string;
+  requestedBudgetCents?: string;
   asOf: string;
   bookVersion: string;
   fills: QuoteFill[];
@@ -165,8 +167,11 @@ interface QuoteMarketRow {
   as_of: Date;
 }
 
+const MAX_INT64 = 9_223_372_036_854_775_807n;
+
 function assertQuoteInput(input: QuoteInput): {
-  quantity: bigint;
+  quantity: bigint | undefined;
+  budgetCents: bigint | undefined;
   priceCents: number;
 } {
   if (!isUuid(input.marketId)) {
@@ -188,10 +193,41 @@ function assertQuoteInput(input: QuoteInput): {
   ) {
     throw new ValidationError("priceCents must be an integer in 1..99");
   }
-  if (typeof input.quantity !== "string" || !/^[1-9]\d*$/.test(input.quantity)) {
-    throw new ValidationError("quantity must be a positive integer encoded as a string");
+  if ((input.quantity === undefined) === (input.budgetCents === undefined)) {
+    throw new ValidationError("Provide either quantity or budgetCents, but not both");
   }
-  return { quantity: BigInt(input.quantity), priceCents: input.priceCents };
+  let quantity: bigint | undefined;
+  if (input.quantity !== undefined) {
+    if (
+      typeof input.quantity !== "string" ||
+      input.quantity.length > 19 ||
+      !/^[1-9]\d*$/.test(input.quantity)
+    ) {
+      throw new ValidationError("quantity must be a positive integer encoded as a string");
+    }
+    quantity = BigInt(input.quantity);
+    if (quantity > MAX_INT64) {
+      throw new ValidationError("quantity is outside the signed 64-bit range");
+    }
+  }
+  let budgetCents: bigint | undefined;
+  if (input.budgetCents !== undefined) {
+    if (
+      input.side !== "buy" ||
+      typeof input.budgetCents !== "string" ||
+      input.budgetCents.length > 19 ||
+      !/^[1-9]\d*$/.test(input.budgetCents)
+    ) {
+      throw new ValidationError(
+        "budgetCents must be a positive integer amount in cents for buy quotes"
+      );
+    }
+    budgetCents = BigInt(input.budgetCents);
+    if (budgetCents > MAX_INT64) {
+      throw new ValidationError("budgetCents is outside the signed 64-bit range");
+    }
+  }
+  return { quantity, budgetCents, priceCents: input.priceCents };
 }
 
 /**
@@ -203,7 +239,8 @@ export async function quoteOrder(
   pool: Pool,
   input: QuoteInput
 ): Promise<QuoteResult> {
-  const { quantity, priceCents } = assertQuoteInput(input);
+  const { quantity: requestedQuantity, budgetCents, priceCents } =
+    assertQuoteInput(input);
   const client = await pool.connect();
   try {
     await client.query(
@@ -224,6 +261,28 @@ export async function quoteOrder(
     }
     if (marketRow.status !== "open") {
       throw new MarketNotOpenError(marketRow.status);
+    }
+
+    const buffer = feeBufferCents(marketRow.taker_fee_bps);
+    const reservationPerShare = BigInt(priceCents + buffer);
+    const quantity =
+      requestedQuantity ??
+      (budgetCents === undefined ? 0n : budgetCents / reservationPerShare);
+    if (quantity === 0n) {
+      throw new ValidationError(
+        "budgetCents must cover at least one whole share including its fee reserve"
+      );
+    }
+    if (quantity > MAX_INT64) {
+      throw new ValidationError("quantity is outside the signed 64-bit range");
+    }
+    if (
+      input.side === "buy" &&
+      quantity * reservationPerShare > MAX_INT64
+    ) {
+      throw new ValidationError(
+        "required available balance is outside the signed 64-bit range"
+      );
     }
 
     const orders = await client.query<QuoteOrderRow>(
@@ -248,8 +307,6 @@ export async function quoteOrder(
 
     await client.query("COMMIT");
 
-    const buffer = feeBufferCents(marketRow.taker_fee_bps);
-    const reservationPerShare = BigInt(priceCents + buffer);
     const requiredAvailableCents =
       input.side === "buy" ? quantity * reservationPerShare : 0n;
     const requiredFreeShares = input.side === "sell" ? quantity : 0n;
@@ -265,6 +322,9 @@ export async function quoteOrder(
       outcome: input.outcome,
       limitPriceCents: priceCents,
       quantity: quantity.toString(),
+      ...(budgetCents === undefined
+        ? {}
+        : { requestedBudgetCents: budgetCents.toString() }),
       asOf: marketRow.as_of.toISOString(),
       bookVersion: marketRow.book_version,
       fills: simulation.fills,
