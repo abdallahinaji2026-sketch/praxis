@@ -1564,10 +1564,7 @@ function adminSafeError(error) {
 function adminRequestOptions(body, key) {
   return {
     method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "idempotency-key": key,
-    },
+    headers: cookieMutationHeaders(key),
     body: JSON.stringify(body),
   };
 }
@@ -2007,14 +2004,18 @@ async function submitAdminDecision(marketId) {
   }
 }
 
+function emergencyVoidMarkets(markets) {
+  return markets.filter((market) =>
+    ["open", "closed"].includes(market.status)
+  );
+}
+
 function renderAdminEmergencyVoid(container) {
   const section = adminSection(
     "Emergency VOID",
-    "This immediately voids and settles the selected market. Settlement value is derived by the server from the market’s configured cancellation policy."
+    "This immediately voids and settles an open or closed market. Settlement value is derived by the server from the market’s configured cancellation policy."
   );
-  const activeMarkets = adminState.markets.filter((market) =>
-    ["open", "closed", "proposed"].includes(market.status)
-  );
+  const activeMarkets = emergencyVoidMarkets(adminState.markets);
   const attempt = adminState.voidAttempt;
   const form = adminNode("form", "admin-form");
   const selectedMarket = adminSelect(

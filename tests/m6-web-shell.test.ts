@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Pool } from "pg";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import vm from "node:vm";
 import ts from "typescript";
 import { buildServer } from "../src/server.js";
 import {
@@ -214,5 +215,95 @@ describe("M6 protected web shell", () => {
     } finally {
       await server.close();
     }
+  });
+
+  it("uses cookie CSRF and idempotency headers for admin lifecycle writes", async () => {
+    const appSource = await readFile(
+      path.join(process.cwd(), "web", "app.js"),
+      "utf8"
+    );
+    const sourceFile = ts.createSourceFile(
+      "app.js",
+      appSource,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.JS
+    );
+    const functions = new Map<string, string>();
+    for (const statement of sourceFile.statements) {
+      if (ts.isFunctionDeclaration(statement) && statement.name) {
+        functions.set(statement.name.text, statement.getText(sourceFile));
+      }
+    }
+
+    const helperSource = [
+      functions.get("readCookie"),
+      functions.get("cookieMutationHeaders"),
+      functions.get("adminRequestOptions"),
+    ];
+    expect(helperSource.every(Boolean)).toBe(true);
+
+    const program = `
+      const csrfCookieName = "__Host-praxis_csrf";
+      ${helperSource.join("\n")}
+      JSON.stringify(adminRequestOptions({ reason: "reviewed" }, "retry-key"))
+    `;
+    const options = vm.runInNewContext(program, {
+      document: { cookie: "__Host-praxis_csrf=synthetic-csrf-value" },
+    });
+
+    expect(JSON.parse(options)).toEqual({
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-auth-transport": "cookie",
+        "x-csrf-token": "synthetic-csrf-value",
+        "idempotency-key": "retry-key",
+      },
+      body: JSON.stringify({ reason: "reviewed" }),
+    });
+    expect(() =>
+      vm.runInNewContext(program, { document: { cookie: "" } })
+    ).toThrow("The security check is missing");
+  });
+
+  it("offers emergency VOID only for market states accepted by the lifecycle", async () => {
+    const appSource = await readFile(
+      path.join(process.cwd(), "web", "app.js"),
+      "utf8"
+    );
+    const sourceFile = ts.createSourceFile(
+      "app.js",
+      appSource,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.JS
+    );
+    const functions = new Map<string, string>();
+    for (const statement of sourceFile.statements) {
+      if (ts.isFunctionDeclaration(statement) && statement.name) {
+        functions.set(statement.name.text, statement.getText(sourceFile));
+      }
+    }
+
+    const eligibleMarkets = functions.get("emergencyVoidMarkets") ?? "";
+    const emergencyVoidRenderer = functions.get("renderAdminEmergencyVoid") ?? "";
+    expect(eligibleMarkets).not.toBe("");
+    expect(emergencyVoidRenderer).toContain(
+      "emergencyVoidMarkets(adminState.markets)"
+    );
+
+    const markets = [
+      { symbol: "open", status: "open" },
+      { symbol: "closed", status: "closed" },
+      { symbol: "proposed", status: "proposed" },
+      { symbol: "resolved", status: "resolved" },
+      { symbol: "voided", status: "voided" },
+    ];
+    const result = vm.runInNewContext(
+      `${eligibleMarkets}\nJSON.stringify(emergencyVoidMarkets(${JSON.stringify(markets)}))`
+    );
+    expect(JSON.parse(result).map((market: { status: string }) => market.status))
+      .toEqual(["open", "closed"]);
   });
 });
