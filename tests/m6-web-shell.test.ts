@@ -95,10 +95,11 @@ describe("M6 protected web shell", () => {
   it("serves public auth screens and same-origin assets without private data", async () => {
     const server = makeServer();
     try {
-      const [login, signup, script, style, icon] = await Promise.all([
+      const [login, signup, script, ticketModule, style, icon] = await Promise.all([
         server.inject({ method: "GET", url: "/login" }),
         server.inject({ method: "GET", url: "/signup" }),
         server.inject({ method: "GET", url: "/assets/app.js" }),
+        server.inject({ method: "GET", url: "/assets/order-ticket.js" }),
         server.inject({ method: "GET", url: "/assets/app.css" }),
         server.inject({ method: "GET", url: "/assets/favicon.svg" }),
       ]);
@@ -106,9 +107,12 @@ describe("M6 protected web shell", () => {
       expect(login.statusCode).toBe(200);
       expect(signup.statusCode).toBe(200);
       expect(script.statusCode).toBe(200);
+      expect(ticketModule.statusCode).toBe(200);
       expect(style.statusCode).toBe(200);
       expect(icon.statusCode).toBe(200);
       expect(script.headers["content-type"]).toContain("text/javascript");
+      expect(ticketModule.headers["content-type"]).toContain("text/javascript");
+      expect(ticketModule.body).toContain("parsePlayAmountCents");
       expect(style.headers["content-type"]).toContain("text/css");
       expect(login.body).toContain("PLAY MONEY — no cash value");
       expect(script.body).not.toContain("localStorage");

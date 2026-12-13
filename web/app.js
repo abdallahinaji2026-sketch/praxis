@@ -1,3 +1,9 @@
+import {
+  formatAveragePriceCents,
+  parsePlayAmountCents,
+  parseWholeShares,
+} from "./order-ticket.js";
+
 const app = document.querySelector("#app");
 const csrfCookieName = "__Host-praxis_csrf";
 let loginCsrfToken = "";
@@ -30,6 +36,25 @@ const marketDetailState = {
     trades: { data: null, error: null, updatedAt: null },
     history: { data: null, error: null, updatedAt: null },
     wallet: { data: null, error: null, updatedAt: null },
+    openOrders: { data: null, error: null, updatedAt: null },
+  },
+  ticket: {
+    side: "buy",
+    outcome: "YES",
+    priceCents: "",
+    budgetPlay: "",
+    quantity: "",
+    quote: null,
+    quoteInput: null,
+    quoteError: "",
+    quoteNotice: "",
+    quoteLoading: false,
+    submitError: "",
+    submission: null,
+    submitLoading: false,
+    cancelAttempts: new Map(),
+    cancelingOrderId: null,
+    quoteRequestId: 0,
   },
   inFlight: false,
   refreshAgain: false,
@@ -851,6 +876,64 @@ function renderDetailFrame(user) {
               </section>
             </div>
             <aside class="detail-side-column">
+              <section class="detail-panel order-ticket-panel" aria-labelledby="detail-ticket-title">
+                <h2 id="detail-ticket-title">Place a limit order</h2>
+                <p class="order-ticket-intro">Review the quote before placing. Buys use a PLAY budget; sells use whole shares.</p>
+                <div class="order-ticket-controls">
+                  <div id="detail-ticket-side" class="order-ticket-toggle" role="group" aria-label="Order side">
+                    <button type="button" data-side="buy" aria-pressed="true">Buy</button>
+                    <button type="button" data-side="sell" aria-pressed="false">Sell</button>
+                  </div>
+                  <div id="detail-ticket-outcome" class="order-ticket-toggle" role="group" aria-label="Outcome">
+                    <button type="button" data-outcome="YES" aria-pressed="true">YES</button>
+                    <button type="button" data-outcome="NO" aria-pressed="false">NO</button>
+                  </div>
+                </div>
+                <label class="order-ticket-field" for="detail-ticket-price">
+                  <span>Limit price per share</span>
+                  <span class="order-ticket-input-wrap">
+                    <input id="detail-ticket-price" type="number" min="1" max="99" step="1" inputmode="numeric" placeholder="1–99" autocomplete="off">
+                    <span>¢</span>
+                  </span>
+                </label>
+                <div id="detail-ticket-buy-fields">
+                  <label class="order-ticket-field" for="detail-ticket-budget">
+                    <span>PLAY budget</span>
+                    <span class="order-ticket-input-wrap">
+                      <input id="detail-ticket-budget" type="text" inputmode="decimal" placeholder="For example 10.00" autocomplete="off">
+                      <span>PLAY</span>
+                    </span>
+                  </label>
+                  <div class="order-ticket-chips" aria-label="Quick PLAY budgets">
+                    <button type="button" data-budget="10.00">10 PLAY</button>
+                    <button type="button" data-budget="50.00">50 PLAY</button>
+                    <button type="button" data-budget="100.00">100 PLAY</button>
+                    <button type="button" data-budget="500.00">500 PLAY</button>
+                  </div>
+                  <p class="order-ticket-hint">The budget caps the cash reserved, including the fee buffer at your limit.</p>
+                </div>
+                <div id="detail-ticket-sell-fields" hidden>
+                  <label class="order-ticket-field" for="detail-ticket-quantity">
+                    <span>Whole shares</span>
+                    <input id="detail-ticket-quantity" type="text" inputmode="numeric" placeholder="Share quantity" autocomplete="off">
+                  </label>
+                  <p class="order-ticket-hint">Shares are reserved when the order is placed. Your available shares are checked by the server.</p>
+                </div>
+                <button id="detail-get-quote" class="primary-button order-ticket-quote-button" type="button">Get quote</button>
+                <p id="detail-ticket-status" class="order-ticket-status" role="status" aria-live="polite"></p>
+                <section id="detail-quote-preview" class="order-ticket-preview" aria-labelledby="detail-quote-title" hidden>
+                  <h3 id="detail-quote-title">Quote review</h3>
+                  <dl id="detail-quote-details" class="order-ticket-summary"></dl>
+                  <p id="detail-quote-stale" class="detail-stale-warning" hidden>The order book changed. Refresh and review a new quote before placing.</p>
+                  <button id="detail-place-order" class="primary-button order-ticket-submit" type="button">Place limit order</button>
+                </section>
+              </section>
+              <section class="detail-panel" aria-labelledby="detail-open-orders-title">
+                <div class="detail-panel-heading">
+                  <h2 id="detail-open-orders-title">Your open orders</h2>
+                </div>
+                <div id="detail-open-orders-content"></div>
+              </section>
               <section class="detail-panel" aria-labelledby="detail-rules-title">
                 <h2 id="detail-rules-title">Rules and sources</h2>
                 <div id="detail-rules-content"></div>
@@ -869,6 +952,33 @@ function renderDetailFrame(user) {
   document
     .querySelector("#detail-logout")
     .addEventListener("click", () => void logout());
+  document
+    .querySelector("#detail-ticket-side")
+    .addEventListener("click", handleTicketSideClick);
+  document
+    .querySelector("#detail-ticket-outcome")
+    .addEventListener("click", handleTicketOutcomeClick);
+  document
+    .querySelector("#detail-ticket-price")
+    .addEventListener("input", invalidateTicketQuote);
+  document
+    .querySelector("#detail-ticket-budget")
+    .addEventListener("input", invalidateTicketQuote);
+  document
+    .querySelector("#detail-ticket-quantity")
+    .addEventListener("input", invalidateTicketQuote);
+  document
+    .querySelector(".order-ticket-chips")
+    .addEventListener("click", handleTicketBudgetClick);
+  document
+    .querySelector("#detail-get-quote")
+    .addEventListener("click", () => void getDetailOrderQuote());
+  document
+    .querySelector("#detail-place-order")
+    .addEventListener("click", () => void confirmDetailOrder());
+  document
+    .querySelector("#detail-open-orders-content")
+    .addEventListener("click", handleOpenOrderAction);
   document
     .querySelector("#detail-history-ranges")
     .addEventListener("click", (event) => {
@@ -938,7 +1048,609 @@ function marketDetailRequestUrls() {
     trades: `/v1/markets/${marketId}/trades?limit=100`,
     history: `/v1/markets/${marketId}/history?${historyQuery.toString()}`,
     wallet: "/v1/me/wallet",
+    openOrders: "/v1/me/open-orders?limit=500",
   };
+}
+
+function ticketInputSnapshot() {
+  const ticket = marketDetailState.ticket;
+  const priceValue = document.querySelector("#detail-ticket-price").value.trim();
+  if (!/^[1-9]\d?$/.test(priceValue) || Number(priceValue) > 99) {
+    throw new Error("Enter a whole-cent limit price from 1¢ to 99¢.");
+  }
+  const snapshot = {
+    side: ticket.side,
+    outcome: ticket.outcome,
+    priceCents: Number(priceValue),
+  };
+  if (ticket.side === "buy") {
+    const budgetCents = parsePlayAmountCents(
+      document.querySelector("#detail-ticket-budget").value
+    );
+    if (budgetCents === null) {
+      throw new Error("Enter a positive PLAY budget with no more than two decimal places.");
+    }
+    return { ...snapshot, budgetCents };
+  }
+  const quantity = parseWholeShares(
+    document.querySelector("#detail-ticket-quantity").value
+  );
+  if (quantity === null) {
+    throw new Error("Enter a positive whole-share quantity.");
+  }
+  return { ...snapshot, quantity };
+}
+
+function cookieMutationHeaders(idempotencyKey, hasJsonBody = true) {
+  const csrfToken = readCookie(csrfCookieName);
+  if (!csrfToken) {
+    throw new Error("The security check is missing. Refresh the page and try again.");
+  }
+  return {
+    ...(hasJsonBody ? { "content-type": "application/json" } : {}),
+    "x-auth-transport": "cookie",
+    "x-csrf-token": csrfToken,
+    ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
+  };
+}
+
+async function fetchDetailOrderQuote(snapshot) {
+  return requestJson(
+    `/v1/markets/${encodeURIComponent(marketDetailState.marketId)}/quote`,
+    {
+      method: "POST",
+      headers: cookieMutationHeaders(),
+      body: JSON.stringify(snapshot),
+    }
+  );
+}
+
+function ticketErrorMessage(error) {
+  const message =
+    error instanceof Error ? error.message : "The request could not be completed.";
+  if (error?.retryAfterMs > 0) {
+    return `${message} Try again in about ${Math.ceil(error.retryAfterMs / 1_000)} seconds.`;
+  }
+  return message;
+}
+
+function formatSignedPlayCents(value) {
+  const cents = BigInt(value);
+  const sign = cents < 0n ? "−" : "";
+  const absolute = cents < 0n ? -cents : cents;
+  return `${sign}${formatPlayCents(absolute.toString())}`;
+}
+
+function invalidateTicketQuote() {
+  const ticket = marketDetailState.ticket;
+  if (ticket.submission) {
+    return;
+  }
+  ticket.priceCents = document.querySelector("#detail-ticket-price").value;
+  ticket.budgetPlay = document.querySelector("#detail-ticket-budget").value;
+  ticket.quantity = document.querySelector("#detail-ticket-quantity").value;
+  ticket.quote = null;
+  ticket.quoteInput = null;
+  ticket.quoteError = "";
+  ticket.quoteNotice = "";
+  renderDetailOrderTicket();
+}
+
+function handleTicketSideClick(event) {
+  const button = event.target.closest("button[data-side]");
+  if (!button || marketDetailState.ticket.submission) {
+    return;
+  }
+  marketDetailState.ticket.side = button.dataset.side;
+  invalidateTicketQuote();
+  renderDetailOrderTicket();
+}
+
+function handleTicketOutcomeClick(event) {
+  const button = event.target.closest("button[data-outcome]");
+  if (!button || marketDetailState.ticket.submission) {
+    return;
+  }
+  marketDetailState.ticket.outcome = button.dataset.outcome;
+  invalidateTicketQuote();
+  renderDetailOrderTicket();
+}
+
+function handleTicketBudgetClick(event) {
+  const button = event.target.closest("button[data-budget]");
+  if (!button || marketDetailState.ticket.submission) {
+    return;
+  }
+  const budget = document.querySelector("#detail-ticket-budget");
+  budget.value = button.dataset.budget;
+  marketDetailState.ticket.budgetPlay = budget.value;
+  invalidateTicketQuote();
+}
+
+function appendTicketSummary(container, label, value) {
+  const row = document.createElement("div");
+  row.className = "order-ticket-summary-row";
+  row.append(
+    createTextElement("dt", "", label),
+    createTextElement("dd", "", value)
+  );
+  container.append(row);
+}
+
+function renderDetailOrderTicket() {
+  const ticket = marketDetailState.ticket;
+  const detail = marketDetailState.resources.detail.data;
+  const open = detail?.status === "open";
+  const editingLocked =
+    ticket.quoteLoading || ticket.submitLoading || ticket.submission !== null;
+  const price = document.querySelector("#detail-ticket-price");
+  const budget = document.querySelector("#detail-ticket-budget");
+  const quantity = document.querySelector("#detail-ticket-quantity");
+  if (document.activeElement !== price) {
+    price.value = ticket.priceCents;
+  }
+  if (document.activeElement !== budget) {
+    budget.value = ticket.budgetPlay;
+  }
+  if (document.activeElement !== quantity) {
+    quantity.value = ticket.quantity;
+  }
+
+  for (const button of document.querySelectorAll(
+    "#detail-ticket-side button[data-side]"
+  )) {
+    button.setAttribute("aria-pressed", String(button.dataset.side === ticket.side));
+    button.disabled = !open || editingLocked;
+  }
+  for (const button of document.querySelectorAll(
+    "#detail-ticket-outcome button[data-outcome]"
+  )) {
+    button.setAttribute(
+      "aria-pressed",
+      String(button.dataset.outcome === ticket.outcome)
+    );
+    button.disabled = !open || editingLocked;
+  }
+  price.disabled = !open || editingLocked;
+  budget.disabled = !open || editingLocked || ticket.side !== "buy";
+  quantity.disabled = !open || editingLocked || ticket.side !== "sell";
+  document.querySelector("#detail-ticket-buy-fields").hidden =
+    ticket.side !== "buy";
+  document.querySelector("#detail-ticket-sell-fields").hidden =
+    ticket.side !== "sell";
+  for (const button of document.querySelectorAll(
+    ".order-ticket-chips button[data-budget]"
+  )) {
+    button.disabled = !open || editingLocked || ticket.side !== "buy";
+  }
+
+  const quoteButton = document.querySelector("#detail-get-quote");
+  quoteButton.disabled =
+    !open || editingLocked || ticket.submission !== null;
+  quoteButton.textContent = ticket.quoteLoading
+    ? "Getting quote…"
+    : ticket.quote
+      ? "Refresh quote"
+      : "Get quote";
+
+  const status = document.querySelector("#detail-ticket-status");
+  status.textContent =
+    ticket.quoteError || ticket.submitError || ticket.quoteNotice ||
+    (open ? "" : "New orders are available only while this market is open.");
+  status.classList.toggle(
+    "is-error",
+    Boolean(ticket.quoteError || ticket.submitError)
+  );
+
+  const preview = document.querySelector("#detail-quote-preview");
+  const submit = document.querySelector("#detail-place-order");
+  preview.hidden = ticket.quote === null;
+  if (ticket.quote === null) {
+    return;
+  }
+  const quote = ticket.quote;
+  const stale =
+    detail?.pricing?.bookVersion !== undefined &&
+    quote.bookVersion !== detail.pricing.bookVersion;
+  document.querySelector("#detail-quote-stale").hidden =
+    !stale || ticket.submission !== null;
+  const rows = document.querySelector("#detail-quote-details");
+  rows.replaceChildren();
+
+  const filled = BigInt(quote.totals.filledQuantity);
+  const unfilled = BigInt(quote.totals.unfilledQuantity);
+  const principal = BigInt(quote.totals.takerPrincipalCents);
+  const netCash = BigInt(quote.totals.netCashCents);
+  appendTicketSummary(rows, "Requested shares", formatInteger(quote.quantity));
+  appendTicketSummary(
+    rows,
+    "Expected immediate fill",
+    `${formatInteger(quote.totals.filledQuantity)} shares`
+  );
+  appendTicketSummary(
+    rows,
+    "Expected to rest",
+    `${formatInteger(quote.totals.unfilledQuantity)} shares`
+  );
+  appendTicketSummary(
+    rows,
+    "Average fill price",
+    filled > 0n
+      ? formatAveragePriceCents(
+          principal.toString(),
+          quote.totals.filledQuantity
+        )
+      : "No immediate fills"
+  );
+  appendTicketSummary(
+    rows,
+    "Fill breakdown",
+    quote.fills.length > 0
+      ? quote.fills
+          .map(
+            (fill) =>
+              `${formatInteger(fill.quantity)} at ${formatCents(fill.priceCents)}`
+          )
+          .join(" · ")
+      : "No immediate trades"
+  );
+  appendTicketSummary(
+    rows,
+    "Fees on immediate fills",
+    formatPlayCents(quote.totals.takerFeeCents)
+  );
+  appendTicketSummary(
+    rows,
+    quote.side === "buy" ? "Estimated immediate cost" : "Estimated immediate proceeds",
+    quote.side === "buy"
+      ? formatPlayCents((-netCash).toString())
+      : formatSignedPlayCents(netCash.toString())
+  );
+  if (quote.side === "buy") {
+    appendTicketSummary(
+      rows,
+      "Cash reserved at your limit, including fee buffer",
+      formatPlayCents(quote.totals.requiredAvailableCents)
+    );
+    appendTicketSummary(
+      rows,
+      "Gross payout if all shares win",
+      formatPlayCents((BigInt(quote.quantity) * 100n).toString())
+    );
+    appendTicketSummary(
+      rows,
+      "Cash reserved for resting shares",
+      formatPlayCents(quote.resting.reservedCents)
+    );
+  } else {
+    appendTicketSummary(
+      rows,
+      "Shares reserved",
+      formatInteger(quote.totals.requiredFreeShares)
+    );
+  }
+  appendTicketSummary(
+    rows,
+    "Quote time",
+    formatCloseTime(quote.asOf)
+  );
+  if (quote.selfTradeCancellations.length > 0) {
+    appendTicketSummary(
+      rows,
+      "Self-trade prevention",
+      `${quote.selfTradeCancellations.length} of your crossing orders would be cancelled.`
+    );
+  }
+
+  submit.disabled =
+    ticket.quoteLoading ||
+    ticket.submitLoading ||
+    (!ticket.submission && (!open || stale));
+  submit.textContent = ticket.submitLoading
+    ? "Placing order…"
+    : ticket.submission
+      ? "Retry same order safely"
+      : "Place limit order";
+}
+
+function renderDetailOpenOrders() {
+  const container = document.querySelector("#detail-open-orders-content");
+  container.replaceChildren();
+  if (!detailResourceMessage(container, "openOrders")) {
+    return;
+  }
+  renderResourceErrorNotice(container, "openOrders");
+  const page = marketDetailState.resources.openOrders.data;
+  const orders = page.orders.filter(
+    (order) => order.marketId === marketDetailState.marketId
+  );
+  if (orders.length === 0) {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-empty-state",
+        "You have no open orders in this market."
+      )
+    );
+  } else {
+    const list = document.createElement("ul");
+    list.className = "detail-user-order-list";
+    for (const order of orders) {
+      const item = document.createElement("li");
+      item.className = "detail-user-order";
+      const copy = document.createElement("div");
+      copy.className = "detail-user-order-copy";
+      copy.append(
+        createTextElement(
+          "strong",
+          "",
+          `${order.side === "buy" ? "Buy" : "Sell"} ${order.outcome} · ${formatCents(order.priceCents)}`
+        ),
+        createTextElement(
+          "span",
+          "",
+          `${formatInteger(order.remainingQuantity)} shares remaining · ${formatInteger(order.filledQuantity)} filled`
+        ),
+        createTextElement(
+          "span",
+          "detail-mono",
+          order.side === "buy"
+            ? `Reserved ${formatPlayCents(order.reservedCents)}`
+            : `Reserved ${formatInteger(order.reservedShares)} shares`
+        )
+      );
+      const attempt = marketDetailState.ticket.cancelAttempts.get(order.id);
+      const cancel = createTextElement(
+        "button",
+        "secondary-button detail-cancel-order",
+        marketDetailState.ticket.cancelingOrderId === order.id
+          ? "Cancelling…"
+          : attempt
+            ? "Retry cancel safely"
+            : "Cancel order"
+      );
+      cancel.type = "button";
+      cancel.dataset.cancelOrder = order.id;
+      cancel.disabled =
+        marketDetailState.ticket.cancelingOrderId !== null ||
+        marketDetailState.ticket.submitLoading;
+      item.append(copy, cancel);
+      if (attempt?.error) {
+        item.append(
+          createTextElement("p", "order-ticket-status is-error", attempt.error)
+        );
+      }
+      list.append(item);
+    }
+    container.append(list);
+  }
+  if (page.nextCursor) {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-empty-state",
+        "Only the 500 newest open orders are shown."
+      )
+    );
+  }
+}
+
+function handleOpenOrderAction(event) {
+  const button = event.target.closest("button[data-cancel-order]");
+  if (button) {
+    void cancelDetailOrder(button.dataset.cancelOrder);
+  }
+}
+
+async function getDetailOrderQuote(snapshot = null) {
+  const ticket = marketDetailState.ticket;
+  if (ticket.quoteLoading || ticket.submitLoading || ticket.submission) {
+    return;
+  }
+  try {
+    snapshot = snapshot ?? ticketInputSnapshot();
+  } catch (error) {
+    ticket.quoteError = ticketErrorMessage(error);
+    ticket.quoteNotice = "";
+    renderDetailOrderTicket();
+    return;
+  }
+  ticket.quoteLoading = true;
+  ticket.quoteError = "";
+  ticket.quoteNotice = "";
+  renderDetailOrderTicket();
+  try {
+    const quote = await fetchDetailOrderQuote(snapshot);
+    ticket.quote = quote;
+    ticket.quoteInput = snapshot;
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    ticket.quoteError = ticketErrorMessage(error);
+    ticket.quote = null;
+    ticket.quoteInput = null;
+  } finally {
+    ticket.quoteLoading = false;
+    renderDetailOrderTicket();
+  }
+}
+
+function sameOrderQuote(left, right) {
+  return JSON.stringify({ ...left, asOf: undefined }) ===
+    JSON.stringify({ ...right, asOf: undefined });
+}
+
+async function confirmDetailOrder() {
+  const ticket = marketDetailState.ticket;
+  if (ticket.submission) {
+    await sendDetailOrder();
+    return;
+  }
+  if (
+    !ticket.quote ||
+    !ticket.quoteInput ||
+    ticket.quoteLoading ||
+    ticket.submitLoading
+  ) {
+    return;
+  }
+  const displayedQuote = ticket.quote;
+  const snapshot = ticket.quoteInput;
+  ticket.quoteLoading = true;
+  ticket.quoteError = "";
+  ticket.quoteNotice = "Checking the latest order book…";
+  renderDetailOrderTicket();
+  try {
+    const freshQuote = await fetchDetailOrderQuote(snapshot);
+    if (!sameOrderQuote(displayedQuote, freshQuote)) {
+      ticket.quote = freshQuote;
+      ticket.quoteInput = snapshot;
+      ticket.quoteNotice =
+        "The order book changed. Review the updated quote before placing.";
+      return;
+    }
+    ticket.quote = freshQuote;
+    ticket.submission = {
+      idempotencyKey: crypto.randomUUID(),
+      payload: {
+        marketId: marketDetailState.marketId,
+        side: snapshot.side,
+        outcome: snapshot.outcome,
+        priceCents: snapshot.priceCents,
+        quantity: freshQuote.quantity,
+        expectedBookVersion: freshQuote.bookVersion,
+      },
+    };
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    ticket.quoteError = ticketErrorMessage(error);
+    ticket.quoteNotice = "";
+  } finally {
+    ticket.quoteLoading = false;
+    renderDetailOrderTicket();
+  }
+  if (ticket.submission) {
+    await sendDetailOrder();
+  }
+}
+
+async function sendDetailOrder() {
+  const ticket = marketDetailState.ticket;
+  if (!ticket.submission || ticket.submitLoading) {
+    return;
+  }
+  const submission = ticket.submission;
+  ticket.submitLoading = true;
+  ticket.submitError = "";
+  renderDetailOrderTicket();
+  try {
+    const result = await requestJson("/v1/orders", {
+      method: "POST",
+      headers: cookieMutationHeaders(submission.idempotencyKey),
+      body: JSON.stringify(submission.payload),
+    });
+    const filled = BigInt(result.order.filledQuantity);
+    const remaining = BigInt(result.order.remainingQuantity);
+    ticket.submission = null;
+    ticket.quote = null;
+    ticket.quoteInput = null;
+    ticket.quoteNotice =
+      `Order accepted: ${formatInteger(filled.toString())} shares filled and ${formatInteger(remaining.toString())} resting.`;
+    if (result.selfTradeCancellations.length > 0) {
+      ticket.quoteNotice +=
+        " Your crossing orders were cancelled to prevent self-trading.";
+    }
+    await refreshMarketDetail();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    ticket.submitError = ticketErrorMessage(error);
+    ticket.quoteNotice = "";
+    if (error?.code === "quote_stale") {
+      ticket.submission = null;
+      ticket.quote = null;
+      ticket.quoteInput = null;
+      ticket.quoteError = ticketErrorMessage(error);
+      ticket.submitError = "";
+      void refreshMarketDetail();
+    } else if (
+      Number.isInteger(error?.status) &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.code !== "rate_limited" &&
+      error.code !== "transaction_retry" &&
+      error.code !== "idempotency_in_progress"
+    ) {
+      ticket.submission = null;
+    }
+  } finally {
+    ticket.submitLoading = false;
+    renderDetailOrderTicket();
+    renderDetailOpenOrders();
+  }
+}
+
+async function cancelDetailOrder(orderId) {
+  const ticket = marketDetailState.ticket;
+  if (ticket.cancelingOrderId !== null) {
+    return;
+  }
+  const attempt =
+    ticket.cancelAttempts.get(orderId) ??
+    { idempotencyKey: crypto.randomUUID(), error: "" };
+  ticket.cancelAttempts.set(orderId, attempt);
+  ticket.cancelingOrderId = orderId;
+  renderDetailOpenOrders();
+  try {
+    const result = await requestJson(
+      `/v1/orders/${encodeURIComponent(orderId)}/cancel`,
+      {
+        method: "POST",
+        headers: cookieMutationHeaders(attempt.idempotencyKey, false),
+      }
+    );
+    ticket.cancelAttempts.delete(orderId);
+    ticket.quoteNotice = result.cancelled
+      ? "Order cancelled. Reserved funds or shares are being refreshed."
+      : "This order was already cancelled.";
+    await refreshMarketDetail();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    attempt.error = ticketErrorMessage(error);
+    if (
+      Number.isInteger(error?.status) &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.code !== "rate_limited" &&
+      error.code !== "transaction_retry" &&
+      error.code !== "idempotency_in_progress"
+    ) {
+      ticket.cancelAttempts.delete(orderId);
+    }
+    ticket.quoteError = attempt.error;
+  } finally {
+    ticket.cancelingOrderId = null;
+    renderDetailOpenOrders();
+    renderDetailOrderTicket();
+  }
 }
 
 function renderDetailPageError(message) {
@@ -1616,6 +2328,8 @@ function renderMarketDetail() {
   renderDetailHistory();
   renderDetailBook();
   renderDetailTrades();
+  renderDetailOrderTicket();
+  renderDetailOpenOrders();
   renderDetailRules();
   renderDetailLifecycle();
   renderDetailHeaderWallet();
@@ -1726,6 +2440,25 @@ function startMarketDetail(user, marketId) {
     trades: { data: null, error: null, updatedAt: null },
     history: { data: null, error: null, updatedAt: null },
     wallet: { data: null, error: null, updatedAt: null },
+    openOrders: { data: null, error: null, updatedAt: null },
+  };
+  marketDetailState.ticket = {
+    side: "buy",
+    outcome: "YES",
+    priceCents: "",
+    budgetPlay: "",
+    quantity: "",
+    quote: null,
+    quoteInput: null,
+    quoteError: "",
+    quoteNotice: "",
+    quoteLoading: false,
+    submitError: "",
+    submission: null,
+    submitLoading: false,
+    cancelAttempts: new Map(),
+    cancelingOrderId: null,
+    quoteRequestId: 0,
   };
   marketDetailState.inFlight = false;
   marketDetailState.refreshAgain = false;

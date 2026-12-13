@@ -24,6 +24,16 @@ export class OrderNotCancellableError extends LedgerError {
   }
 }
 
+export class StaleOrderQuoteError extends LedgerError {
+  constructor() {
+    super(
+      "The order book changed after the quote. Refresh the quote before placing the order",
+      "quote_stale",
+      409
+    );
+  }
+}
+
 export class MarketAlreadyResolvedError extends LedgerError {
   constructor() {
     super("Market has already been resolved with a different outcome", "market_already_resolved", 409);

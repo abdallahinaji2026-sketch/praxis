@@ -686,7 +686,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   async function sendWebAsset(
     reply: FastifyReply,
-    fileName: "app.css" | "app.js" | "favicon.svg",
+    fileName: "app.css" | "app.js" | "order-ticket.js" | "favicon.svg",
     contentType: string
   ): Promise<FastifyReply> {
     const contents = await readFile(new URL(`../web/${fileName}`, import.meta.url), "utf8");
@@ -808,6 +808,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   );
   app.get("/assets/app.js", async (_request, reply) =>
     sendWebAsset(reply, "app.js", "text/javascript; charset=utf-8")
+  );
+  app.get("/assets/order-ticket.js", async (_request, reply) =>
+    sendWebAsset(reply, "order-ticket.js", "text/javascript; charset=utf-8")
   );
   app.get("/assets/favicon.svg", async (_request, reply) =>
     sendWebAsset(reply, "favicon.svg", "image/svg+xml")
@@ -1932,6 +1935,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       outcome: outcomeFrom(body.outcome),
       priceCents: parsePriceCents(body.priceCents),
       quantity: parsePositiveInteger(body.quantity, "quantity"),
+      expectedBookVersion:
+        body.expectedBookVersion === undefined
+          ? undefined
+          : requiredString(body.expectedBookVersion, "expectedBookVersion"),
       locationCountry: location.country,
       locationRegion: location.region,
     });
