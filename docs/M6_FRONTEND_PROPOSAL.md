@@ -90,6 +90,7 @@ Use the same dark theme as the supplied mockups, but make authentication the fir
 ### Market list (`/`)
 
 - Use the supplied market-list design as a visual reference: clear market questions, prominent probability, YES/NO prices, close time, category filters, search, and sort.
+- Search uses the existing `GET /v1/markets` route, matching the question or symbol after the server's visibility filter; cursor state is bound to the search text.
 - Remove the market images, hot-topic/activity ticker, and one-click order placement from cards. Market cards navigate to market detail; placing an order requires the full quote and confirmation.
 - Show an empty state when no visible markets match, loading placeholders while fetching, and a recoverable error with retry. Do not reveal hidden-market names or IDs in counts, error text, search suggestions, or filters.
 

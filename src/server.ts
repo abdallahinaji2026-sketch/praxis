@@ -1380,6 +1380,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         query.category === undefined
           ? null
           : normalizeSlug(query.category, "category"),
+      search: queryString(query.search, "search"),
       tags: parseListCsv(query.tags, "tags"),
       tagMode: tagModeFrom(query.tagMode),
       productType: productTypeFilterFrom(query.productType),
