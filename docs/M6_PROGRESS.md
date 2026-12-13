@@ -58,4 +58,4 @@
 
 **Not tested:** The entire signup-to-settlement journey in one live browser session; the admin browser actions used intercepted fixtures. Physical phones or other browser engines.
 
-**Local demo access:** Run `npm run demo:m6:seed` only against an explicitly allowed loopback demo/test database (`M6_DEMO_SEED_ALLOW_LOCAL=1`). The fixture handles are `m6demo_resolver` and `m6demo_reviewer`; generated credentials are kept in the ignored `.m6-demo-credentials.json` file and must not be committed.
+**Local demo access:** For this work, run `npm run demo:m6:seed` only against an explicitly allowed loopback disposable `praxis_test_*` database (`M6_DEMO_SEED_ALLOW_LOCAL=1`); never point it at `praxis` or `praxis_old`. The fixture handles are `m6demo_resolver` and `m6demo_reviewer`; generated credentials are kept in the ignored `.m6-demo-credentials.json` file and must not be committed.
