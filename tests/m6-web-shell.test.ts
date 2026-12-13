@@ -110,6 +110,10 @@ describe("M6 protected web shell", () => {
       expect(ticketModule.statusCode).toBe(200);
       expect(style.statusCode).toBe(200);
       expect(icon.statusCode).toBe(200);
+      expect(login.headers["cache-control"]).toBe("no-store");
+      expect(script.headers["cache-control"]).toBe("no-store");
+      expect(ticketModule.headers["cache-control"]).toBe("no-store");
+      expect(style.headers["cache-control"]).toBe("no-store");
       expect(script.headers["content-type"]).toContain("text/javascript");
       expect(ticketModule.headers["content-type"]).toContain("text/javascript");
       expect(ticketModule.body).toContain("parsePlayAmountCents");

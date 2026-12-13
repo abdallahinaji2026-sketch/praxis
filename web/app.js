@@ -2218,11 +2218,13 @@ function renderDetailLifecycle() {
     lifecycle.dispute?.decisionDeadlineAt
   );
   appendTimelineItem(timeline, "Dispute decided", lifecycle.dispute?.decidedAt);
-  appendTimelineItem(
-    timeline,
-    "Resolved",
-    lifecycle.resolvedAt ?? detail.resolvedAt
-  );
+  if (detail.status === "resolved") {
+    appendTimelineItem(
+      timeline,
+      "Resolved",
+      lifecycle.resolvedAt ?? detail.resolvedAt
+    );
+  }
   appendTimelineItem(
     timeline,
     "VOID recorded",
