@@ -87,6 +87,7 @@ import {
 } from "./readModel.js";
 import { getMarketHistory, type HistoryBucket } from "./history.js";
 import { quoteOrder } from "./quote.js";
+import { getUserPortfolioPositions } from "./portfolio.js";
 import { utcDayRange } from "./faucetPolicy.js";
 import { MarketNotFoundError } from "./marketErrors.js";
 import {
@@ -689,7 +690,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   async function sendWebAsset(
     reply: FastifyReply,
-    fileName: "app.css" | "app.js" | "order-ticket.js" | "favicon.svg",
+    fileName:
+      | "app.css"
+      | "app.js"
+      | "order-ticket.js"
+      | "public-log-verifier.js"
+      | "favicon.svg",
     contentType: string
   ): Promise<FastifyReply> {
     const contents = await readFile(new URL(`../web/${fileName}`, import.meta.url), "utf8");
@@ -815,11 +821,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/assets/order-ticket.js", async (_request, reply) =>
     sendWebAsset(reply, "order-ticket.js", "text/javascript; charset=utf-8")
   );
+  app.get("/assets/public-log-verifier.js", async (_request, reply) =>
+    sendWebAsset(reply, "public-log-verifier.js", "text/javascript; charset=utf-8")
+  );
   app.get("/assets/favicon.svg", async (_request, reply) =>
     sendWebAsset(reply, "favicon.svg", "image/svg+xml")
   );
   app.get("/", serveProtectedWebPage);
   app.get("/markets/:marketId", serveProtectedWebPage);
+  app.get("/markets/:marketId/log", serveProtectedWebPage);
   app.get("/portfolio", serveProtectedWebPage);
   app.get("/log", serveProtectedWebPage);
   app.get("/admin", serveProtectedWebPage);
@@ -1129,6 +1139,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             : Number(queryString(query.limit, "limit")),
         cursor: cursorFrom(query.cursor) ?? null,
       }
+    );
+  });
+
+  app.get("/v1/me/portfolio", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Portfolio data is scoped to the authenticated user");
+    }
+    return getUserPortfolioPositions(
+      pool,
+      actor.userId,
+      await visibleMarketIdsFor(actor, request)
     );
   });
 

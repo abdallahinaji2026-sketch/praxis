@@ -32,4 +32,14 @@
 
 **Not tested:** Physical phones or other browser engines.
 
-**Next:** Build the portfolio/log verifier and admin journey in order.
+## Step 5 portfolio and public-log verifier
+
+**Done:** Added a self-scoped `/v1/me/portfolio` read model over existing trade legs, share balances, settlements, and M5 marks; no migration or money/permission rule changed. It calculates fee-inclusive weighted-average basis, realized sale and settlement/VOID PnL, complementary YES/NO marks, and estimated exit fees with exact rational cents. Added the responsive portfolio page with PLAY balances, positions, open sell reservations, open-order pagination and cancellation. Added `/markets/:marketId/log`, displaying the public entries and the canonical hash input, plus a browser verifier compiled from the existing canonical TypeScript verifier. The page explicitly says chain consistency is not external anchoring.
+
+**Tested:** API tests cover multiple fills at different prices, a partial sell, actual fees, settlement, VOID proceeds, a missing mark, self-scoping, and attempts to select another user. At 1366×900 and 390×844, the portfolio and log pages had no horizontal overflow. The browser loaded a real redacted-participant log chain, verified all four entries, then rejected a tampered displayed event field (`event_mismatch`). The portfolio browser layout used a disposable fixture response for its new endpoint; the API integration test exercised the real endpoint. Typecheck passed; `npm test` and fuzz passed (17 files, 182 tests); scale passed (1 test).
+
+**Not tested:** Physical phones or other browser engines; portfolio rendering against the live endpoint in the older demo server process.
+
+**Recorded backend constraint for the admin step:** The existing resolution proposal API does not accept a user-selected VOID price; it derives the settlement price from the market's recorded cancellation policy. The UI must explain and use that server-determined price rather than introduce a settlement-rule change.
+
+**Next:** Build role-gated admin lifecycle screens and validate the signup-to-settlement journey.

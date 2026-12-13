@@ -4,6 +4,7 @@ import {
   parseWholeShares,
   ticketErrorMessage,
 } from "./order-ticket.js";
+import { verifyPublicLogChain } from "./public-log-verifier.js";
 
 const app = document.querySelector("#app");
 const csrfCookieName = "__Host-praxis_csrf";
@@ -73,6 +74,29 @@ const marketDetailState = {
   },
   disputeDeadlineTimer: null,
 };
+const portfolioState = {
+  user: null,
+  wallet: null,
+  walletError: "",
+  positions: null,
+  positionsError: "",
+  orders: null,
+  ordersError: "",
+  notice: "",
+  loading: true,
+  cancelingOrderId: null,
+  loadingMoreOrders: false,
+  cancelAttempts: new Map(),
+};
+const publicLogState = {
+  user: null,
+  marketId: "",
+  detail: null,
+  entries: [],
+  nextSequence: null,
+  loading: true,
+  verifying: false,
+};
 
 class ApiError extends Error {
   constructor(status, code, message, retryAfterMs = null) {
@@ -132,7 +156,16 @@ function safeNextPath() {
     ) {
       return "/";
     }
-    if (target.pathname === "/" || /^\/markets\/[A-Za-z0-9_-]+$/.test(target.pathname)) {
+    if (
+      target.pathname === "/" ||
+      target.pathname === "/portfolio" ||
+      target.pathname === "/log" ||
+      target.pathname === "/admin" ||
+      /^\/markets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/log$/i.test(
+        target.pathname
+      ) ||
+      /^\/markets\/[A-Za-z0-9_-]+$/.test(target.pathname)
+    ) {
       return target.pathname;
     }
   } catch {
@@ -308,6 +341,7 @@ function renderPlaceholderShell(user, path) {
           </a>
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
+            <a href="/portfolio">Portfolio</a>
           </nav>
           <p class="play-label">PLAY MONEY — no cash value</p>
         </div>
@@ -683,6 +717,7 @@ function renderMarketList(user) {
           </form>
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/" aria-current="page">Markets</a>
+            <a href="/portfolio">Portfolio</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -769,6 +804,673 @@ function formatCents(value) {
   return Number.isInteger(value) ? `${value}¢` : "—";
 }
 
+function formatExactPlayCents(value) {
+  const numerator = BigInt(value.numerator);
+  const denominator = BigInt(value.denominator);
+  if (denominator <= 0n) {
+    return "Unavailable";
+  }
+  const sign = numerator < 0n ? "-" : "";
+  const magnitude = numerator < 0n ? -numerator : numerator;
+  const rounded = (magnitude * 2n + denominator) / (denominator * 2n);
+  const whole = (rounded / 100n)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const fraction = (rounded % 100n).toString().padStart(2, "0");
+  return `${sign}${whole}.${fraction} PLAY`;
+}
+
+function portfolioMetric(list, label, value) {
+  const item = document.createElement("div");
+  item.className = "portfolio-metric";
+  item.append(
+    createTextElement("dt", "", label),
+    createTextElement("dd", "detail-mono", value)
+  );
+  list.append(item);
+}
+
+function renderPortfolioPage(user) {
+  portfolioState.user = user;
+  portfolioState.wallet = null;
+  portfolioState.walletError = "";
+  portfolioState.positions = null;
+  portfolioState.positionsError = "";
+  portfolioState.orders = null;
+  portfolioState.ordersError = "";
+  portfolioState.notice = "";
+  portfolioState.loading = true;
+  portfolioState.cancelingOrderId = null;
+  portfolioState.loadingMoreOrders = false;
+  portfolioState.cancelAttempts = new Map();
+
+  app.innerHTML = `
+    <div class="market-page portfolio-page">
+      <header class="market-header detail-header">
+        <div class="detail-header-main">
+          <a class="wordmark" href="/" aria-label="PRAXIS markets">
+            <span class="brand-mark" aria-hidden="true">P</span>
+            <span>PRAXIS</span>
+          </a>
+          <nav class="app-nav" aria-label="Main navigation">
+            <a href="/">Markets</a>
+            <a href="/portfolio" aria-current="page">Portfolio</a>
+          </nav>
+        </div>
+        <div class="market-header-actions">
+          <p class="play-label">PLAY MONEY — no cash value</p>
+          <span id="portfolio-account-handle" class="account-handle"></span>
+          <button id="portfolio-logout" class="secondary-button" type="button">Log out</button>
+        </div>
+      </header>
+      <main class="market-main portfolio-main">
+        <div class="market-heading-row">
+          <div>
+            <p class="eyebrow">Practice account</p>
+            <h1>Portfolio</h1>
+            <p class="market-intro-copy">Positions and PnL are calculated from your own fills. PnL is shown in PLAY and has no cash value.</p>
+          </div>
+          <button id="portfolio-refresh" class="secondary-button" type="button">Refresh</button>
+        </div>
+        <p id="portfolio-notice" class="portfolio-notice" role="status" aria-live="polite"></p>
+        <section class="portfolio-summary-grid" id="portfolio-summary" aria-label="PLAY balance"></section>
+        <section class="portfolio-section" aria-labelledby="portfolio-positions-title">
+          <h2 id="portfolio-positions-title">Positions and PnL</h2>
+          <div id="portfolio-positions" class="portfolio-card-grid" aria-live="polite" aria-busy="true"></div>
+        </section>
+        <section class="portfolio-section" aria-labelledby="portfolio-orders-title">
+          <h2 id="portfolio-orders-title">Open limit orders</h2>
+          <div id="portfolio-orders" class="portfolio-card-grid" aria-live="polite" aria-busy="true"></div>
+        </section>
+      </main>
+    </div>`;
+  document.querySelector("#portfolio-account-handle").textContent = user.handle;
+  document
+    .querySelector("#portfolio-logout")
+    .addEventListener("click", () => void logout());
+  document
+    .querySelector("#portfolio-refresh")
+    .addEventListener("click", () => {
+      portfolioState.notice = "";
+      void loadPortfolio();
+    });
+  void loadPortfolio();
+}
+
+function renderPortfolioSummary() {
+  const container = document.querySelector("#portfolio-summary");
+  container.replaceChildren();
+  const wallet = portfolioState.wallet;
+  const balances = [
+    ["Available PLAY", wallet ? formatPlayCents(wallet.availableCents) : "Unavailable"],
+    ["Reserved PLAY", wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable"],
+  ];
+  for (const [label, value] of balances) {
+    const card = document.createElement("article");
+    card.className = "portfolio-summary-card";
+    card.append(
+      createTextElement("p", "eyebrow", label),
+      createTextElement("strong", "detail-mono", value)
+    );
+    container.append(card);
+  }
+  if (portfolioState.walletError) {
+    const error = createTextElement(
+      "p",
+      "portfolio-inline-error",
+      portfolioState.walletError
+    );
+    error.setAttribute("role", "status");
+    container.append(error);
+  }
+}
+
+function renderPortfolioPositions() {
+  const container = document.querySelector("#portfolio-positions");
+  container.replaceChildren();
+  container.setAttribute("aria-busy", String(portfolioState.loading));
+  if (portfolioState.loading) {
+    container.append(createTextElement("p", "detail-page-status", "Loading positions…"));
+    return;
+  }
+  if (portfolioState.positionsError) {
+    const message = createTextElement(
+      "p",
+      "detail-resource-error",
+      portfolioState.positionsError
+    );
+    message.setAttribute("role", "alert");
+    container.append(message);
+    return;
+  }
+  if (portfolioState.positions?.length === 0) {
+    container.append(
+      createTextElement(
+        "p",
+        "detail-empty-state",
+        "No filled positions yet. Open orders are listed separately and do not count as filled positions."
+      )
+    );
+    return;
+  }
+  for (const position of portfolioState.positions ?? []) {
+    const card = document.createElement("article");
+    card.className = "portfolio-position-card";
+    const heading = document.createElement("div");
+    heading.className = "portfolio-card-heading";
+    const title = createTextElement(
+      "h3",
+      "",
+      `${position.symbol} · ${position.outcome}`
+    );
+    const link = createTextElement("a", "portfolio-market-link", "Market details");
+    link.href = `/markets/${encodeURIComponent(position.marketId)}`;
+    heading.append(title, link);
+    card.append(
+      heading,
+      createTextElement("p", "portfolio-question", position.question ?? "Market question unavailable")
+    );
+    const metrics = document.createElement("dl");
+    metrics.className = "portfolio-metrics";
+    portfolioMetric(metrics, "Shares", formatInteger(position.shares));
+    portfolioMetric(metrics, "Cost basis", formatExactPlayCents(position.costBasisCents));
+    portfolioMetric(
+      metrics,
+      "Mark",
+      position.markPriceBps === null
+        ? "Unavailable"
+        : `${(position.markPriceBps / 100).toFixed(position.markPriceBps % 100 === 0 ? 0 : 2)}¢`
+    );
+    portfolioMetric(
+      metrics,
+      "Realized PnL",
+      formatExactPlayCents(position.realizedPnlCents)
+    );
+    portfolioMetric(
+      metrics,
+      "Unrealized PnL",
+      position.unrealizedPnlCents === null
+        ? "Unavailable — no reliable mark"
+        : formatExactPlayCents(position.unrealizedPnlCents)
+    );
+    portfolioMetric(
+      metrics,
+      "Estimated taker fee to exit",
+      position.estimatedExitFeeCents === null
+        ? "Unavailable"
+        : formatPlayCents(position.estimatedExitFeeCents)
+    );
+    portfolioMetric(
+      metrics,
+      "Fees paid",
+      formatPlayCents(position.feesPaidCents)
+    );
+    card.append(metrics);
+    card.append(
+      createTextElement(
+        "p",
+        "portfolio-estimate-note",
+        position.shares === "0"
+          ? `Market status: ${position.status}. Settled proceeds are included in realized PnL.`
+          : "Unrealized PnL includes the estimated taker fee and is not guaranteed proceeds."
+      )
+    );
+    container.append(card);
+  }
+}
+
+function renderPortfolioOrders() {
+  const container = document.querySelector("#portfolio-orders");
+  container.replaceChildren();
+  container.setAttribute("aria-busy", String(portfolioState.loading));
+  if (portfolioState.loading) {
+    container.append(createTextElement("p", "detail-page-status", "Loading open orders…"));
+    return;
+  }
+  if (portfolioState.ordersError) {
+    const message = createTextElement(
+      "p",
+      "detail-resource-error",
+      portfolioState.ordersError
+    );
+    message.setAttribute("role", "alert");
+    container.append(message);
+    return;
+  }
+  const orders = portfolioState.orders?.orders ?? [];
+  if (orders.length === 0) {
+    container.append(
+      createTextElement("p", "detail-empty-state", "You have no open limit orders.")
+    );
+    return;
+  }
+  for (const order of orders) {
+    const card = document.createElement("article");
+    card.className = "portfolio-order-card";
+    const market = createTextElement(
+      "a",
+      "portfolio-market-link",
+      `Market ${order.marketId.slice(0, 8)} · ${order.outcome}`
+    );
+    market.href = `/markets/${encodeURIComponent(order.marketId)}`;
+    const summary = createTextElement(
+      "p",
+      "",
+      `${order.side === "buy" ? "Buy" : "Sell"} ${formatInteger(order.remainingQuantity)} shares at ${formatCents(order.priceCents)} · ${order.status.replace("_", " ")}`
+    );
+    const reserve = createTextElement(
+      "p",
+      "portfolio-order-reserve",
+      order.side === "buy"
+        ? `Reserved ${formatPlayCents(order.reservedCents)}`
+        : `Reserved ${formatInteger(order.reservedShares)} shares`
+    );
+    card.append(market, summary, reserve);
+    const attempt = portfolioState.cancelAttempts.get(order.id);
+    if (attempt?.error) {
+      const error = createTextElement("p", "detail-resource-error", attempt.error);
+      error.setAttribute("role", "alert");
+      card.append(error);
+    }
+    const cancel = createTextElement(
+      "button",
+      "secondary-button",
+      attempt ? "Retry cancel safely" : "Cancel order"
+    );
+    cancel.type = "button";
+    cancel.disabled = portfolioState.cancelingOrderId !== null;
+    cancel.addEventListener("click", () => void cancelPortfolioOrder(order.id));
+    card.append(cancel);
+    container.append(card);
+  }
+  if (portfolioState.orders?.nextCursor) {
+    const more = createTextElement(
+      "button",
+      "secondary-button portfolio-load-more",
+      portfolioState.loadingMoreOrders ? "Loading orders…" : "Load more orders"
+    );
+    more.type = "button";
+    more.disabled = portfolioState.loadingMoreOrders;
+    more.addEventListener("click", () => void loadMorePortfolioOrders());
+    container.append(more);
+  }
+}
+
+function renderPortfolio() {
+  document.querySelector("#portfolio-notice").textContent = portfolioState.notice;
+  renderPortfolioSummary();
+  renderPortfolioPositions();
+  renderPortfolioOrders();
+}
+
+async function loadPortfolio() {
+  portfolioState.loading = true;
+  renderPortfolio();
+  const [wallet, positions, orders] = await Promise.allSettled([
+    requestJson("/v1/me/wallet"),
+    requestJson("/v1/me/portfolio"),
+    requestJson("/v1/me/open-orders?limit=500"),
+  ]);
+  const results = [wallet, positions, orders];
+  if (results.some((result) => result.status === "rejected" && result.reason?.status === 401)) {
+    window.location.replace(
+      `/login?next=${encodeURIComponent(window.location.pathname)}`
+    );
+    return;
+  }
+  if (wallet.status === "fulfilled") {
+    portfolioState.wallet = wallet.value;
+    portfolioState.walletError = "";
+  } else {
+    portfolioState.wallet = null;
+    portfolioState.walletError = "PLAY balance is unavailable for this account.";
+  }
+  if (positions.status === "fulfilled") {
+    portfolioState.positions = positions.value.positions;
+    portfolioState.positionsError = "";
+  } else {
+    portfolioState.positions = null;
+    portfolioState.positionsError =
+      "Could not load your positions. Refresh to try again.";
+  }
+  if (orders.status === "fulfilled") {
+    portfolioState.orders = orders.value;
+    portfolioState.ordersError = "";
+  } else {
+    portfolioState.orders = null;
+    portfolioState.ordersError =
+      "Could not load your open orders. Refresh to try again.";
+  }
+  portfolioState.loading = false;
+  renderPortfolio();
+}
+
+async function loadMorePortfolioOrders() {
+  const cursor = portfolioState.orders?.nextCursor;
+  if (!cursor || portfolioState.loadingMoreOrders) {
+    return;
+  }
+  portfolioState.loadingMoreOrders = true;
+  renderPortfolioOrders();
+  try {
+    const page = await requestJson(
+      `/v1/me/open-orders?limit=500&cursor=${encodeURIComponent(cursor)}`
+    );
+    portfolioState.orders = {
+      orders: [...portfolioState.orders.orders, ...page.orders],
+      nextCursor: page.nextCursor,
+    };
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    portfolioState.notice = "Could not load older open orders. Try again.";
+  } finally {
+    portfolioState.loadingMoreOrders = false;
+    renderPortfolio();
+  }
+}
+
+async function cancelPortfolioOrder(orderId) {
+  if (portfolioState.cancelingOrderId !== null) {
+    return;
+  }
+  const attempt =
+    portfolioState.cancelAttempts.get(orderId) ??
+    { idempotencyKey: crypto.randomUUID(), error: "" };
+  portfolioState.cancelAttempts.set(orderId, attempt);
+  portfolioState.cancelingOrderId = orderId;
+  renderPortfolioOrders();
+  try {
+    const result = await requestJson(
+      `/v1/orders/${encodeURIComponent(orderId)}/cancel`,
+      {
+        method: "POST",
+        headers: cookieMutationHeaders(attempt.idempotencyKey, false),
+      }
+    );
+    portfolioState.cancelAttempts.delete(orderId);
+    portfolioState.notice = result.cancelled
+      ? "Order cancelled. Your balance or shares are being refreshed."
+      : "This order was already cancelled.";
+    await loadPortfolio();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    attempt.error = ticketErrorMessage(error);
+    if (
+      Number.isInteger(error?.status) &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      error.code !== "rate_limited" &&
+      error.code !== "transaction_retry" &&
+      error.code !== "idempotency_in_progress"
+    ) {
+      portfolioState.cancelAttempts.delete(orderId);
+    }
+  } finally {
+    portfolioState.cancelingOrderId = null;
+    renderPortfolio();
+  }
+}
+
+function renderPublicLogPage(user, marketId) {
+  publicLogState.user = user;
+  publicLogState.marketId = marketId;
+  publicLogState.detail = null;
+  publicLogState.entries = [];
+  publicLogState.nextSequence = null;
+  publicLogState.loading = true;
+  publicLogState.verifying = false;
+  app.innerHTML = `
+    <div class="market-page public-log-page">
+      <header class="market-header detail-header">
+        <div class="detail-header-main">
+          <a class="wordmark" href="/" aria-label="PRAXIS markets">
+            <span class="brand-mark" aria-hidden="true">P</span>
+            <span>PRAXIS</span>
+          </a>
+          <nav class="app-nav" aria-label="Main navigation">
+            <a href="/">Markets</a>
+            <a href="/portfolio">Portfolio</a>
+          </nav>
+        </div>
+        <div class="market-header-actions">
+          <p class="play-label">PLAY MONEY — no cash value</p>
+          <span id="public-log-account-handle" class="account-handle"></span>
+          <button id="public-log-logout" class="secondary-button" type="button">Log out</button>
+        </div>
+      </header>
+      <main class="market-main public-log-main">
+        <a class="detail-back-link" href="/markets/${encodeURIComponent(marketId)}">← Market details</a>
+        <p class="eyebrow">Public lifecycle record</p>
+        <h1 id="public-log-title">Market log</h1>
+        <p id="public-log-question" class="market-intro-copy"></p>
+        <aside class="public-log-caveat">
+          Verification checks the consistency of the entries received. It cannot prove that the operator never rewrote the database; stronger tamper evidence requires publishing log heads outside the operator’s control.
+        </aside>
+        <div class="public-log-controls">
+          <button id="public-log-verify" class="primary-button" type="button" disabled>Verify chain consistency</button>
+          <button id="public-log-refresh" class="secondary-button" type="button">Refresh log</button>
+          <p id="public-log-status" role="status" aria-live="polite">Loading public log…</p>
+        </div>
+        <ol id="public-log-entries" class="public-log-entry-list" aria-busy="true"></ol>
+      </main>
+    </div>`;
+  document.querySelector("#public-log-account-handle").textContent = user.handle;
+  document
+    .querySelector("#public-log-logout")
+    .addEventListener("click", () => void logout());
+  document
+    .querySelector("#public-log-refresh")
+    .addEventListener("click", () => void loadPublicLog());
+  document
+    .querySelector("#public-log-verify")
+    .addEventListener("click", () => void verifyDisplayedPublicLog());
+  void loadPublicLog();
+}
+
+function renderPublicLogEntries() {
+  const container = document.querySelector("#public-log-entries");
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  container.setAttribute("aria-busy", String(publicLogState.loading));
+  for (const entry of publicLogState.entries) {
+    const item = document.createElement("li");
+    item.className = "public-log-entry";
+    const heading = document.createElement("div");
+    heading.className = "public-log-entry-heading";
+    heading.append(
+      createTextElement("h2", "", `#${entry.sequence} · ${entry.event_type}`),
+      createTextElement("span", "public-log-actor", entry.actor_kind)
+    );
+    const actor =
+      entry.actor_kind === "participant"
+        ? "market participant"
+        : [entry.actor_id, entry.actor_role].filter(Boolean).join(" · ") || entry.actor_kind;
+    const actorLine = createTextElement("p", "", `Actor: ${actor}`);
+    const time = createTextElement("time", "public-log-time", entry.created_at);
+    time.dateTime = entry.created_at;
+    const payload = createTextElement(
+      "pre",
+      "public-log-payload",
+      JSON.stringify(entry.payload, null, 2)
+    );
+    payload.dataset.field = "payload";
+    const hashDetails = document.createElement("details");
+    hashDetails.className = "public-log-hash-details";
+    hashDetails.append(createTextElement("summary", "", "Hash fields"));
+    for (const [label, value, field] of [
+      ["Market", entry.market_id, "marketId"],
+      ["Sequence", entry.sequence, "sequence"],
+      ["Event", entry.event_type, "eventType"],
+      ["Actor kind", entry.actor_kind, "actorKind"],
+      ["Actor ID", entry.actor_id ?? "Redacted", "actorId"],
+      ["Actor role", entry.actor_role ?? "Redacted", "actorRole"],
+      ["Created at", entry.created_at, "createdAt"],
+      ["Previous hash", entry.previous_hash, "previousHash"],
+      ["Entry hash", entry.entry_hash, "entryHash"],
+    ]) {
+      const row = document.createElement("div");
+      row.className = "public-log-hash-row";
+      row.append(
+        createTextElement("span", "public-log-hash-label", label),
+        createTextElement("code", "detail-mono", value)
+      );
+      row.dataset.field = field;
+      hashDetails.append(row);
+    }
+    const inputDetails = document.createElement("details");
+    inputDetails.className = "public-log-hash-details";
+    inputDetails.append(createTextElement("summary", "", "Canonical hash input"));
+    const hashInput = createTextElement("pre", "public-log-hash-input", entry.hashInput);
+    hashInput.dataset.field = "hashInput";
+    inputDetails.append(hashInput);
+    item.append(heading, actorLine, time, payload, hashDetails, inputDetails);
+    container.append(item);
+  }
+}
+
+async function loadPublicLog() {
+  publicLogState.loading = true;
+  const status = document.querySelector("#public-log-status");
+  const verify = document.querySelector("#public-log-verify");
+  if (status) {
+    status.textContent = "Loading public log…";
+  }
+  if (verify) {
+    verify.disabled = true;
+  }
+  renderPublicLogEntries();
+  try {
+    const [detail, page] = await Promise.all([
+      requestJson(`/v1/markets/${encodeURIComponent(publicLogState.marketId)}`),
+      requestJson(`/v1/markets/${encodeURIComponent(publicLogState.marketId)}/log?limit=500`),
+    ]);
+    publicLogState.detail = detail;
+    publicLogState.entries = page.entries;
+    publicLogState.nextSequence = page.nextSequence;
+    document.querySelector("#public-log-title").textContent =
+      `${detail.symbol} public log`;
+    document.querySelector("#public-log-question").textContent =
+      detail.question ?? "Market question unavailable";
+    if (page.nextSequence) {
+      document.querySelector("#public-log-status").textContent =
+        `Loaded ${page.entries.length} entries. More entries will be loaded before verification.`;
+    } else {
+      document.querySelector("#public-log-status").textContent =
+        `${page.entries.length} public ${page.entries.length === 1 ? "entry" : "entries"} loaded.`;
+    }
+    verify.disabled = false;
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    document.querySelector("#public-log-status").textContent =
+      "Could not load this market log. Refresh to try again.";
+  } finally {
+    publicLogState.loading = false;
+    renderPublicLogEntries();
+  }
+}
+
+function displayedLogEntries() {
+  return Array.from(document.querySelectorAll(".public-log-entry")).map((item) => {
+    const field = (name) =>
+      item.querySelector(`[data-field="${name}"] .detail-mono`)?.textContent ?? "";
+    const payloadText = item.querySelector('[data-field="payload"]')?.textContent ?? "";
+    const hashInput = item.querySelector('[data-field="hashInput"]')?.textContent ?? "";
+    let payload;
+    try {
+      payload = JSON.parse(payloadText);
+    } catch {
+      throw new Error("displayed_payload_invalid");
+    }
+    const actorKind = field("actorKind");
+    if (actorKind !== "admin" && actorKind !== "participant" && actorKind !== "system") {
+      throw new Error("displayed_actor_invalid");
+    }
+    const actorId = field("actorId");
+    const actorRole = field("actorRole");
+    return {
+      market_id: field("marketId"),
+      sequence: field("sequence"),
+      event_type: field("eventType"),
+      actor_kind: actorKind,
+      actor_id: actorId === "Redacted" ? null : actorId || null,
+      actor_role: actorRole === "Redacted" ? null : actorRole || null,
+      payload,
+      previous_hash: field("previousHash"),
+      entry_hash: field("entryHash"),
+      created_at: field("createdAt"),
+      hashInput,
+    };
+  });
+}
+
+async function verifyDisplayedPublicLog() {
+  const button = document.querySelector("#public-log-verify");
+  const status = document.querySelector("#public-log-status");
+  if (publicLogState.verifying || !publicLogState.detail) {
+    return;
+  }
+  publicLogState.verifying = true;
+  button.disabled = true;
+  status.textContent = "Loading all entries and verifying the chain…";
+  try {
+    let afterSequence = publicLogState.nextSequence;
+    while (afterSequence) {
+      if (publicLogState.entries.length >= 10_000) {
+        throw new Error("browser_log_limit");
+      }
+      const page = await requestJson(
+        `/v1/markets/${encodeURIComponent(publicLogState.marketId)}/log?limit=500&afterSequence=${encodeURIComponent(afterSequence)}`
+      );
+      publicLogState.entries.push(...page.entries);
+      afterSequence = page.nextSequence;
+      renderPublicLogEntries();
+    }
+    const expectedHead =
+      publicLogState.detail.publicLog?.headSequence &&
+      publicLogState.detail.publicLog?.headHash
+        ? {
+            sequence: publicLogState.detail.publicLog.headSequence,
+            hash: publicLogState.detail.publicLog.headHash,
+          }
+        : undefined;
+    const result = await verifyPublicLogChain(displayedLogEntries(), { expectedHead });
+    status.textContent = result.ok
+      ? `Verified ${result.entriesChecked} entries. The received chain is internally consistent with the current server-reported head; this is not an external anchor.`
+      : `Verification failed at ${result.firstBrokenSequence ?? "the chain head"} (${result.reason ?? "unknown reason"}).`;
+  } catch (error) {
+    if (error.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    status.textContent =
+      error.message === "browser_log_limit"
+        ? "This log exceeds the 10,000-entry browser verification limit; no full-chain result is claimed."
+        : "Could not load or verify the complete log. Refresh and try again.";
+  } finally {
+    publicLogState.verifying = false;
+    button.disabled = false;
+  }
+}
+
 function detailResourceMessage(container, name) {
   const resource = marketDetailState.resources[name];
   if (resource.error && !resource.data) {
@@ -817,6 +1519,7 @@ function renderDetailFrame(user) {
           </a>
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
+            <a href="/portfolio">Portfolio</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1836,6 +2539,13 @@ function renderDetailStatus() {
     summary = "This market is voided; settlement uses the recorded VOID price.";
   }
   strip.append(createTextElement("p", "detail-status-summary", summary));
+  const logLink = createTextElement(
+    "a",
+    "detail-public-log-link",
+    "View public log and verify"
+  );
+  logLink.href = `/markets/${encodeURIComponent(detail.marketId)}/log`;
+  strip.append(logLink);
 }
 
 function renderResourceErrorNotice(container, name) {
@@ -2768,6 +3478,17 @@ async function initializePage() {
     if (window.location.pathname === "/") {
       renderMarketList(me.user);
     } else {
+      const logMatch = window.location.pathname.match(
+        /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/log$/i
+      );
+      if (window.location.pathname === "/portfolio") {
+        renderPortfolioPage(me.user);
+        return;
+      }
+      if (logMatch) {
+        renderPublicLogPage(me.user, logMatch[1]);
+        return;
+      }
       const marketMatch = window.location.pathname.match(
         /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
       );
