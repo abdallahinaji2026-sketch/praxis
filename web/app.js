@@ -38,6 +38,7 @@ const marketDetailState = {
     history: { data: null, error: null, updatedAt: null },
     wallet: { data: null, error: null, updatedAt: null },
     openOrders: { data: null, error: null, updatedAt: null },
+    positions: { data: null, error: null, updatedAt: null },
   },
   ticket: {
     side: "buy",
@@ -63,6 +64,14 @@ const marketDetailState = {
   controller: null,
   visibilityHandler: null,
   pageHideHandler: null,
+  dispute: {
+    reason: "",
+    submission: null,
+    loading: false,
+    error: "",
+    notice: "",
+  },
+  disputeDeadlineTimer: null,
 };
 
 class ApiError extends Error {
@@ -1050,6 +1059,7 @@ function marketDetailRequestUrls() {
     history: `/v1/markets/${marketId}/history?${historyQuery.toString()}`,
     wallet: "/v1/me/wallet",
     openOrders: "/v1/me/open-orders?limit=500",
+    positions: `/v1/markets/${marketId}/positions`,
   };
 }
 
@@ -2179,6 +2189,196 @@ function appendTimelineItem(container, label, value) {
   container.append(item);
 }
 
+function canOpenMarketDispute(detail, lifecycle) {
+  const positionsResource = marketDetailState.resources.positions;
+  const proposal = lifecycle?.proposal;
+  const deadline = Date.parse(proposal?.disputeWindowEndsAt ?? "");
+  const positions = positionsResource.data?.positions;
+  return (
+    !positionsResource.error &&
+    Array.isArray(positions) &&
+    detail?.status === "proposed" &&
+    proposal?.status === "pending" &&
+    lifecycle.dispute === null &&
+    Number.isFinite(deadline) &&
+    deadline > Date.now() &&
+    positions.some(
+      (position) =>
+        position.marketId === marketDetailState.marketId &&
+        typeof position.shares === "string" &&
+        /^-?\d+$/.test(position.shares) &&
+        BigInt(position.shares) !== 0n
+    )
+  );
+}
+
+function renderDisputeAction(container, detail, lifecycle) {
+  if (marketDetailState.disputeDeadlineTimer !== null) {
+    clearTimeout(marketDetailState.disputeDeadlineTimer);
+    marketDetailState.disputeDeadlineTimer = null;
+  }
+  const state = marketDetailState.dispute;
+  const positionsResource = marketDetailState.resources.positions;
+  if (state.notice) {
+    const notice = createTextElement("p", "detail-empty-state", state.notice);
+    notice.setAttribute("role", "status");
+    container.append(notice);
+  }
+  if (state.error) {
+    const error = createTextElement("p", "detail-resource-error", state.error);
+    error.setAttribute("role", "alert");
+    container.append(error);
+  }
+  if (positionsResource.error) {
+    const error = createTextElement(
+      "p",
+      "detail-resource-error",
+      "Could not verify your current position. Try again before opening a dispute."
+    );
+    error.setAttribute("role", "alert");
+    container.append(error);
+    const retry = createTextElement(
+      "button",
+      "secondary-button detail-retry-button",
+      "Check position again"
+    );
+    retry.type = "button";
+    retry.addEventListener("click", () => void refreshMarketDetail());
+    container.append(retry);
+    return;
+  }
+  if (!canOpenMarketDispute(detail, lifecycle)) {
+    return;
+  }
+
+  const deadline = Date.parse(lifecycle.proposal.disputeWindowEndsAt);
+  marketDetailState.disputeDeadlineTimer = setTimeout(() => {
+    marketDetailState.disputeDeadlineTimer = null;
+    renderDetailLifecycle();
+  }, Math.max(0, deadline - Date.now()));
+
+  const section = document.createElement("section");
+  section.className = "detail-lifecycle-record detail-dispute-action";
+  section.append(
+    createTextElement("h3", "", "Dispute this proposal"),
+    createTextElement(
+      "p",
+      "",
+      `The dispute window ends ${formatCloseTime(lifecycle.proposal.disputeWindowEndsAt)}. Your reason will be included in the public lifecycle log.`
+    )
+  );
+  const form = document.createElement("form");
+  const label = createTextElement(
+    "label",
+    "order-ticket-field",
+    "Reason for the dispute"
+  );
+  label.htmlFor = "detail-dispute-reason";
+  const reason = document.createElement("textarea");
+  reason.id = "detail-dispute-reason";
+  reason.name = "reason";
+  reason.required = true;
+  reason.rows = 4;
+  reason.value = state.submission?.reason ?? state.reason;
+  reason.disabled = state.loading || state.submission !== null;
+  reason.addEventListener("input", () => {
+    if (!state.submission) {
+      state.reason = reason.value;
+    }
+  });
+  label.append(reason);
+  const submit = createTextElement(
+    "button",
+    "primary-button detail-dispute-submit",
+    state.loading
+      ? "Submitting dispute…"
+      : state.submission
+        ? "Retry dispute safely"
+        : "Submit dispute"
+  );
+  submit.type = "submit";
+  submit.disabled = state.loading;
+  form.append(label, submit);
+  form.addEventListener("submit", (event) => void submitMarketDispute(event));
+  section.append(form);
+  container.append(section);
+}
+
+async function submitMarketDispute(event) {
+  event.preventDefault();
+  const state = marketDetailState.dispute;
+  if (state.loading) {
+    return;
+  }
+  let submission = state.submission;
+  if (!submission) {
+    const reason = String(new FormData(event.currentTarget).get("reason") ?? "").trim();
+    if (!reason) {
+      state.error = "Enter a reason for the dispute.";
+      renderDetailLifecycle();
+      return;
+    }
+    if (
+      !canOpenMarketDispute(
+        marketDetailState.resources.detail.data,
+        marketDetailState.resources.lifecycle.data
+      )
+    ) {
+      state.error =
+        "The dispute window is closed or you no longer have an eligible position.";
+      renderDetailLifecycle();
+      void refreshMarketDetail();
+      return;
+    }
+    submission = { idempotencyKey: crypto.randomUUID(), reason };
+    state.submission = submission;
+    state.reason = reason;
+  }
+
+  state.loading = true;
+  state.error = "";
+  state.notice = "";
+  renderDetailLifecycle();
+  try {
+    await requestJson(
+      `/v1/markets/${encodeURIComponent(marketDetailState.marketId)}/disputes`,
+      {
+        method: "POST",
+        headers: cookieMutationHeaders(submission.idempotencyKey),
+        body: JSON.stringify({ reason: submission.reason }),
+      }
+    );
+    state.submission = null;
+    state.reason = "";
+    state.notice =
+      "Dispute submitted. Your reason is included in the public lifecycle log.";
+    await refreshMarketDetail();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    state.error =
+      error instanceof Error ? error.message : "The dispute could not be submitted.";
+    state.notice = "";
+    if (
+      Number.isInteger(error?.status) &&
+      error.status >= 400 &&
+      error.status < 500 &&
+      !["rate_limited", "transaction_retry", "idempotency_in_progress"].includes(
+        error.code
+      )
+    ) {
+      state.submission = null;
+    }
+  } finally {
+    state.loading = false;
+    renderDetailLifecycle();
+  }
+}
+
 function renderDetailLifecycle() {
   const container = document.querySelector("#detail-lifecycle-content");
   container.replaceChildren();
@@ -2189,6 +2389,7 @@ function renderDetailLifecycle() {
   renderResourceErrorNotice(container, "lifecycle");
   const detail = marketDetailState.resources.detail.data;
   const lifecycle = resource.data;
+  renderDisputeAction(container, detail, lifecycle);
   const timeline = document.createElement("ol");
   timeline.className = "detail-timeline";
   appendTimelineItem(timeline, "Scheduled close", detail.closeTime);
@@ -2409,6 +2610,10 @@ function stopMarketDetailPolling() {
     marketDetailState.timer = null;
   }
   marketDetailState.controller?.abort();
+  if (marketDetailState.disputeDeadlineTimer !== null) {
+    clearTimeout(marketDetailState.disputeDeadlineTimer);
+    marketDetailState.disputeDeadlineTimer = null;
+  }
   if (marketDetailState.visibilityHandler) {
     document.removeEventListener(
       "visibilitychange",
@@ -2435,6 +2640,7 @@ function startMarketDetail(user, marketId) {
     history: { data: null, error: null, updatedAt: null },
     wallet: { data: null, error: null, updatedAt: null },
     openOrders: { data: null, error: null, updatedAt: null },
+    positions: { data: null, error: null, updatedAt: null },
   };
   marketDetailState.ticket = {
     side: "buy",
@@ -2456,6 +2662,14 @@ function startMarketDetail(user, marketId) {
   };
   marketDetailState.inFlight = false;
   marketDetailState.refreshAgain = false;
+  marketDetailState.dispute = {
+    reason: "",
+    submission: null,
+    loading: false,
+    error: "",
+    notice: "",
+  };
+  marketDetailState.disputeDeadlineTimer = null;
   renderDetailFrame(user);
   marketDetailState.visibilityHandler = () => {
     if (document.hidden) {

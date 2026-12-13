@@ -1193,7 +1193,8 @@ input:focus-visible {
 }
 
 .order-ticket-input-wrap input,
-.order-ticket-field > input {
+.order-ticket-field > input,
+.order-ticket-field > textarea {
   width: 100%;
   min-width: 0;
   min-height: 2.8rem;
@@ -1204,6 +1205,16 @@ input:focus-visible {
   color: var(--text);
   font: inherit;
   font-size: 0.9rem;
+}
+
+.order-ticket-field > textarea {
+  min-height: 7rem;
+  resize: vertical;
+}
+
+.order-ticket-field > textarea:focus-visible {
+  outline: 2px solid var(--yes);
+  outline-offset: 2px;
 }
 
 .order-ticket-input-wrap input {
@@ -1573,6 +1584,15 @@ input:focus-visible {
   margin-top: 1rem;
   border-top: 1px solid var(--border);
   padding-top: 0.9rem;
+}
+
+.detail-dispute-action form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.detail-dispute-action .order-ticket-field {
+  margin-top: 0;
 }
 
 .detail-lifecycle-record p {

@@ -24,4 +24,12 @@
 
 **Not tested:** Physical phones or other browser engines.
 
-**Next:** Implement the dispute action, portfolio/log verifier, and admin journey in order.
+## Step 4d position-gated dispute action
+
+**Done:** Added a dispute form to market lifecycle details. It is shown only when the authenticated user's current market position is nonzero, a pending proposal exists, and the dispute deadline has not passed. The form explains that the reason is public, uses the existing cookie-CSRF and idempotent dispute endpoint, and fails closed if the position read is unavailable. The backend remains authoritative for eligibility and deadline checks.
+
+**Tested:** At 1366×900 and 390×844, the action appeared for a position holder and was absent for a user with no position; neither layout had horizontal overflow. Submitting a dispute updated the page to “Proposed · Disputed,” showed the public reason, and disabled trading. Typecheck, `npm test`, and fuzz passed (16 files, 176 tests each); scale passed (1 test).
+
+**Not tested:** Physical phones or other browser engines.
+
+**Next:** Build the portfolio/log verifier and admin journey in order.
