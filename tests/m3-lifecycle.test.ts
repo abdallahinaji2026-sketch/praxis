@@ -108,6 +108,39 @@ function pauseAfterCancellationPrice(pool: Pool): {
   return { pool: gatedPool, priced, resume: resumePricing };
 }
 
+function failSettlementInsertOnce(pool: Pool, marketId: string): Pool {
+  let failed = false;
+  return {
+    query: pool.query.bind(pool),
+    async connect() {
+      const client = await pool.connect();
+      const originalQuery = client.query.bind(client) as (
+        text: string,
+        values?: unknown[]
+      ) => Promise<unknown>;
+      return new Proxy(client, {
+        get(target, property, receiver) {
+          if (property === "query") {
+            return async (text: string, values?: unknown[]) => {
+              if (
+                !failed &&
+                text.includes("INSERT INTO settlements") &&
+                values?.[0] === marketId
+              ) {
+                failed = true;
+                throw new Error("Injected settlement persistence failure");
+              }
+              return originalQuery(text, values);
+            };
+          }
+          if (property === "release") return target.release.bind(target);
+          return Reflect.get(target, property, receiver);
+        },
+      }) as PoolClient;
+    },
+  } as unknown as Pool;
+}
+
 function symbol(): string {
   return `M3_${randomUUID().replace(/-/g, "")}`;
 }
@@ -477,6 +510,293 @@ describe("M3 resolution lifecycle", () => {
 });
 
 describe("M3 tick", () => {
+  it("does not finalize before the dispute window ends and finalizes at its deadline", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    const deadline = lifecycle.proposal?.disputeWindowEndsAt;
+    if (!deadline) {
+      throw new Error("Expected a proposal deadline");
+    }
+
+    const before = await tick(appPool, {
+      now: new Date(new Date(deadline).getTime() - 2),
+    });
+    expect(
+      before.actions.some(
+        (action) =>
+          action.marketId === marketId &&
+          action.phase === "proposal_deadline" &&
+          action.changed
+      )
+    ).toBe(false);
+    expect((await getMarketLifecycle(appPool, marketId)).status).toBe("proposed");
+
+    const due = await tick(appPool, {
+      now: new Date(new Date(deadline).getTime() + 2),
+    });
+    expect(
+      due.actions.some(
+        (action) =>
+          action.marketId === marketId &&
+          action.phase === "proposal_deadline" &&
+          action.operation === "resolution.auto_finalize" &&
+          action.changed
+      )
+    ).toBe(true);
+    expect((await getMarketLifecycle(appPool, marketId)).status).toBe("resolved");
+    expect((await reconcile(appPool)).ok).toBe(true);
+  });
+
+  it("does not finalize a proposal with an open dispute", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    await openDispute(appPool, {
+      actorId: yesUser!.userId,
+      idempotencyKey: key(),
+      marketId,
+      reason: "The result needs review",
+    });
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    const deadline = lifecycle.proposal?.disputeWindowEndsAt;
+    if (!deadline) {
+      throw new Error("Expected a proposal deadline");
+    }
+
+    const result = await tick(appPool, {
+      now: new Date(new Date(deadline).getTime() + 60_000),
+    });
+    expect(
+      result.actions.some(
+        (action) => action.marketId === marketId && action.changed
+      )
+    ).toBe(false);
+    expect((await getMarketLifecycle(appPool, marketId)).status).toBe("proposed");
+    expect((await getMarketLifecycle(appPool, marketId)).dispute?.status).toBe(
+      "open"
+    );
+    const settlement = await ownerPool.query(
+      "SELECT 1 FROM settlements WHERE market_id = $1",
+      [marketId]
+    );
+    expect(settlement.rowCount).toBe(0);
+  });
+
+  it("rejects a dispute at the deadline and resolves the tick race consistently", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    const deadline = lifecycle.proposal?.disputeWindowEndsAt;
+    if (!deadline) {
+      throw new Error("Expected a proposal deadline");
+    }
+    const atDeadline = new Date(deadline);
+    const afterDeadline = new Date(atDeadline.getTime() + 2);
+
+    const [disputeAttempt, tickResult] = await Promise.allSettled([
+      openDispute(appPool, {
+        actorId: yesUser!.userId,
+        idempotencyKey: key(),
+        marketId,
+        reason: "Submitted at the deadline",
+        effectiveNow: atDeadline,
+      }),
+      tick(appPool, { now: afterDeadline }),
+    ]);
+
+    expect(disputeAttempt.status).toBe("rejected");
+    if (disputeAttempt.status === "rejected") {
+      expect(disputeAttempt.reason).toMatchObject({ code: "dispute_error" });
+    }
+    expect(tickResult.status).toBe("fulfilled");
+    const finalLifecycle = await getMarketLifecycle(appPool, marketId);
+    expect(finalLifecycle.status).toBe("resolved");
+    expect(finalLifecycle.dispute).toBeNull();
+    const settlement = await ownerPool.query<{
+      count: number;
+      payout_count: number;
+    }>(
+      `SELECT COUNT(*)::int AS count,
+              COUNT(payout_transaction_id)::int AS payout_count
+         FROM settlements WHERE market_id = $1`,
+      [marketId]
+    );
+    expect(settlement.rows[0]).toEqual({ count: 1, payout_count: 1 });
+    expect((await reconcile(appPool)).ok).toBe(true);
+  });
+
+  it("settles only once when two ticks race", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    const deadline = lifecycle.proposal?.disputeWindowEndsAt;
+    if (!deadline) {
+      throw new Error("Expected a proposal deadline");
+    }
+    const now = new Date(new Date(deadline).getTime() + 2);
+
+    const [first, second] = await Promise.all([
+      tick(appPool, { now }),
+      tick(appPool, { now }),
+    ]);
+    expect(
+      [...first.actions, ...second.actions].filter(
+        (action) => action.marketId === marketId && action.changed
+      )
+    ).toHaveLength(1);
+
+    const settlement = await ownerPool.query<{
+      count: number;
+      payout_count: number;
+    }>(
+      `SELECT COUNT(*)::int AS count,
+              COUNT(payout_transaction_id)::int AS payout_count
+         FROM settlements WHERE market_id = $1`,
+      [marketId]
+    );
+    expect(settlement.rows[0]).toEqual({ count: 1, payout_count: 1 });
+    expect((await reconcile(appPool)).ok).toBe(true);
+  });
+
+  it("settles only once when a tick races manual finalization", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const marketId = await makeOpen();
+    await tradePair(marketId, yesUser!, noUser!);
+    await closeAndPropose(marketId, "YES");
+    const lifecycle = await getMarketLifecycle(appPool, marketId);
+    const deadline = lifecycle.proposal?.disputeWindowEndsAt;
+    if (!deadline) {
+      throw new Error("Expected a proposal deadline");
+    }
+    const now = new Date(new Date(deadline).getTime() + 2);
+
+    const [tickResult, manualResult] = await Promise.all([
+      tick(appPool, { now }),
+      finalizeResolution(appPool, {
+        actorId: RESOLVER_BOT_ID,
+        idempotencyKey: key(),
+        marketId,
+        effectiveNow: now,
+      }),
+    ]);
+    expect(tickResult.errors).toEqual([]);
+    expect(manualResult.result.status).toBe("resolved");
+    const settlement = await ownerPool.query<{
+      count: number;
+      payout_count: number;
+    }>(
+      `SELECT COUNT(*)::int AS count,
+              COUNT(payout_transaction_id)::int AS payout_count
+         FROM settlements WHERE market_id = $1`,
+      [marketId]
+    );
+    expect(settlement.rows[0]).toEqual({ count: 1, payout_count: 1 });
+    expect((await reconcile(appPool)).ok).toBe(true);
+  });
+
+  it("continues after one market fails and safely retries it, including VOID", async () => {
+    const [yesUser, noUser] = await fund(2);
+    const failedMarket = await makeOpen();
+    const successfulMarket = await makeOpen();
+    await tradePair(failedMarket, yesUser!, noUser!);
+    await tradePair(successfulMarket, yesUser!, noUser!);
+    await closeAndPropose(failedMarket, "YES");
+    await closeAndPropose(successfulMarket, "VOID");
+
+    const failedLifecycle = await getMarketLifecycle(appPool, failedMarket);
+    const successfulLifecycle = await getMarketLifecycle(appPool, successfulMarket);
+    const failedDeadline = failedLifecycle.proposal?.disputeWindowEndsAt;
+    const successfulDeadline = successfulLifecycle.proposal?.disputeWindowEndsAt;
+    if (!failedDeadline || !successfulDeadline) {
+      throw new Error("Expected deadlines for both proposals");
+    }
+    const now = new Date(
+      Math.max(
+        new Date(failedDeadline).getTime(),
+        new Date(successfulDeadline).getTime()
+      ) + 2
+    );
+
+    const partial = await tick(failSettlementInsertOnce(appPool, failedMarket), {
+      now,
+    });
+    expect(partial.errors).toHaveLength(1);
+    expect(partial.errors[0]?.marketId).toBe(failedMarket);
+    expect(
+      partial.actions.some(
+        (action) => action.marketId === successfulMarket && action.changed
+      )
+    ).toBe(true);
+    expect((await getMarketLifecycle(appPool, successfulMarket)).status).toBe(
+      "voided"
+    );
+    expect((await getMarketLifecycle(appPool, failedMarket)).status).toBe(
+      "proposed"
+    );
+    const rolledBackTransactions = await ownerPool.query<{ count: number }>(
+      `SELECT COUNT(*)::int AS count
+         FROM transaction_idempotency
+        WHERE actor_id = $1 AND idempotency_key = $2`,
+      [SYSTEM_USER_ID, `tick:proposal:${failedMarket}`]
+    );
+    expect(rolledBackTransactions.rows[0]?.count).toBe(0);
+    const voidLifecycle = await getMarketLifecycle(appPool, successfulMarket);
+    expect(voidLifecycle.voidRecord).toMatchObject({
+      source: "proposal",
+      voidPriceCents: 50,
+    });
+
+    const retry = await tick(appPool, { now });
+    expect(retry.errors).toEqual([]);
+    expect(
+      retry.actions.some(
+        (action) => action.marketId === failedMarket && action.changed
+      )
+    ).toBe(true);
+    expect((await getMarketLifecycle(appPool, failedMarket)).status).toBe(
+      "resolved"
+    );
+    const settlementRows = await ownerPool.query<{
+      market_id: string;
+      resolution: string;
+      count: number;
+      payout_count: number;
+    }>(
+      `SELECT market_id, resolution, COUNT(*)::int AS count,
+              COUNT(payout_transaction_id)::int AS payout_count
+         FROM settlements
+        WHERE market_id = ANY($1::uuid[])
+        GROUP BY market_id, resolution`,
+      [[failedMarket, successfulMarket]]
+    );
+    expect(settlementRows.rows).toHaveLength(2);
+    expect(settlementRows.rows).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          market_id: failedMarket,
+          resolution: "YES",
+          count: 1,
+          payout_count: 1,
+        }),
+        expect.objectContaining({
+          market_id: successfulMarket,
+          resolution: "VOID",
+          count: 1,
+          payout_count: 1,
+        }),
+      ])
+    );
+    expect((await reconcile(appPool)).ok).toBe(true);
+  });
+
   it("closes at close_time and escalates an unanswered market to a timeout void", async () => {
     const marketId = await makeOpen({
       closeTime: new Date(Date.now() + 5_000).toISOString(),

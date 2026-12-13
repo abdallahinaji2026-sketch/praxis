@@ -663,6 +663,8 @@ export interface OpenDisputeInput {
   idempotencyKey: string;
   marketId: string;
   reason: string;
+  /** Test-only clock injection. HTTP routes never forward this value. */
+  effectiveNow?: Date;
 }
 
 export interface OpenDisputeResult {
@@ -690,18 +692,36 @@ export async function openDispute(
       payload: { marketId, reason },
     },
     async (context) => {
+      const market = await lockMarketForUpdate(context.client, marketId);
       const proposal = await context.client.query<ProposalRow>(
         `SELECT p.*
            FROM resolution_proposals p
-           JOIN markets m ON m.id = p.market_id
           WHERE p.market_id = $1
-            FOR UPDATE OF p, m`,
+            FOR UPDATE`,
         [marketId]
       );
       const proposalRow = proposal.rows[0];
       if (!proposalRow) {
         throw new LifecycleTransitionError(
           "A dispute can be opened only after a resolution is proposed"
+        );
+      }
+
+      if (
+        !(await disputeWindowIsOpen(
+          context.client,
+          proposalRow,
+          input.effectiveNow
+        ))
+      ) {
+        throw new DisputeError("The dispute window has closed");
+      }
+      if (proposalRow.status !== "pending") {
+        throw new DisputeError("A dispute has already been opened");
+      }
+      if (market.status !== "proposed") {
+        throw new LifecycleTransitionError(
+          "A dispute can be opened only while the proposal is pending"
         );
       }
 
@@ -900,17 +920,39 @@ interface SettlementPricePlan {
   voidReason?: string;
 }
 
+async function disputeWindowIsOpen(
+  client: PoolClient,
+  proposal: ProposalRow,
+  effectiveNow?: Date
+): Promise<boolean> {
+  if (effectiveNow) {
+    return effectiveNow.getTime() < proposal.dispute_window_ends_at.getTime();
+  }
+  const result = await client.query<{ is_open: boolean }>(
+    `SELECT clock_timestamp() < dispute_window_ends_at AS is_open
+       FROM resolution_proposals
+      WHERE id = $1`,
+    [proposal.id]
+  );
+  const isOpen = result.rows[0]?.is_open;
+  if (isOpen === undefined) {
+    throw new MarketInvariantError("Unable to check the dispute-window deadline");
+  }
+  return isOpen;
+}
+
 async function planFromProposal(
   client: PoolClient,
   proposal: ProposalRow,
   dispute: DisputeRow | null,
-  now: Date
+  now: Date,
+  disputeWindowOpen: boolean
 ): Promise<SettlementPricePlan> {
   if (dispute && dispute.status === "open") {
     throw new DisputeError("The proposal cannot be finalized while a dispute is open");
   }
 
-  if (!dispute && now.getTime() < proposal.dispute_window_ends_at.getTime()) {
+  if (!dispute && disputeWindowOpen) {
     throw new DisputeError("The dispute window has not closed yet");
   }
 
@@ -1067,7 +1109,20 @@ export async function finalizeResolution(
       const dispute = disputeResult.rows[0] ?? null;
 
       const now = input.effectiveNow ?? (await dbNow(context.client));
-      const plan = await planFromProposal(context.client, proposal, dispute, now);
+      const disputeWindowOpen = dispute
+        ? false
+        : await disputeWindowIsOpen(
+            context.client,
+            proposal,
+            input.effectiveNow
+          );
+      const plan = await planFromProposal(
+        context.client,
+        proposal,
+        dispute,
+        now,
+        disputeWindowOpen
+      );
 
       await context.client.query(
         `UPDATE resolution_proposals
@@ -1374,8 +1429,12 @@ export interface TickOptions {
 
 export interface TickAction {
   marketId: string;
-  phase: "close" | "timeout" | "dispute_deadline";
-  operation: "market.auto_close" | "market.timeout_void" | "dispute.auto_reject";
+  phase: "close" | "timeout" | "dispute_deadline" | "proposal_deadline";
+  operation:
+    | "market.auto_close"
+    | "market.timeout_void"
+    | "dispute.auto_reject"
+    | "resolution.auto_finalize";
   idempotencyKey: string;
   changed: boolean;
 }
@@ -1390,7 +1449,7 @@ export interface TickResult {
 interface DueRow {
   market_id: string;
   due_at: Date;
-  phase: "close" | "timeout" | "dispute_deadline";
+  phase: "close" | "timeout" | "dispute_deadline" | "proposal_deadline";
 }
 
 const DUE_QUERY = `
@@ -1409,6 +1468,16 @@ const DUE_QUERY = `
        AND s.max_resolution_time <= $1
        AND NOT EXISTS (
            SELECT 1 FROM resolution_proposals p WHERE p.market_id = m.id
+       )
+    UNION ALL
+    SELECT m.id, p.dispute_window_ends_at, 'proposal_deadline'::text
+      FROM markets m
+      JOIN resolution_proposals p ON p.market_id = m.id
+     WHERE m.status = 'proposed'
+       AND p.status = 'pending'
+       AND p.dispute_window_ends_at <= $1
+       AND NOT EXISTS (
+           SELECT 1 FROM disputes d WHERE d.proposal_id = p.id
        )
     UNION ALL
     SELECT m.id, d.decision_deadline_at, 'dispute_deadline'::text
@@ -1635,6 +1704,92 @@ async function runTickDisputeDeadline(
   return operation.replayed ? false : operation.body.changed;
 }
 
+async function runTickProposalDeadline(
+  pool: Pool,
+  marketId: string,
+  effectiveNow?: Date
+): Promise<boolean> {
+  const operation = await runIdempotentOperation<{ changed: boolean }>(
+    pool,
+    {
+      actorId: SYSTEM_USER_ID,
+      idempotencyKey: `tick:proposal:${marketId}`,
+      operation: "resolution.auto_finalize",
+      path: "/internal/tick/proposal-deadline",
+      payload: { marketId },
+    },
+    async (context) => {
+      await setAdminContext(
+        context.client,
+        SYSTEM_USER_ID,
+        "system",
+        "resolution.finalize"
+      );
+
+      const market = await lockMarketForUpdate(context.client, marketId);
+      if (market.status !== "proposed") {
+        return { status: 200, body: { changed: false } };
+      }
+
+      const proposalResult = await context.client.query<ProposalRow>(
+        `SELECT * FROM resolution_proposals WHERE market_id = $1 FOR UPDATE`,
+        [marketId]
+      );
+      const proposal = proposalResult.rows[0];
+      if (!proposal || proposal.status !== "pending") {
+        return { status: 200, body: { changed: false } };
+      }
+
+      const disputeResult = await context.client.query<DisputeRow>(
+        `SELECT * FROM disputes WHERE market_id = $1`,
+        [marketId]
+      );
+      if (disputeResult.rows[0]) {
+        return { status: 200, body: { changed: false } };
+      }
+
+      if (
+        await disputeWindowIsOpen(context.client, proposal, effectiveNow)
+      ) {
+        return { status: 200, body: { changed: false } };
+      }
+      const now = effectiveNow ?? (await dbNow(context.client));
+
+      const plan = await planFromProposal(
+        context.client,
+        proposal,
+        null,
+        now,
+        false
+      );
+      await context.client.query(
+        `UPDATE resolution_proposals
+            SET status = 'finalized',
+                finalized_at = COALESCE($2::timestamptz, clock_timestamp()),
+                finalized_by = $3
+          WHERE id = $1`,
+        [proposal.id, effectiveNow?.toISOString() ?? null, SYSTEM_USER_ID]
+      );
+
+      const { result, changed } = await settleMarketWithin(context.client, context, {
+        marketId,
+        resolution: plan.outcome,
+        settlementPriceCents: plan.price,
+        finalStatus: plan.finalStatus,
+        voidSource: plan.voidSource,
+        voidReason: plan.voidReason,
+        effectiveNow: effectiveNow ?? null,
+      });
+      if (changed) {
+        await logSettlement(context.client, systemActor(), marketId, plan, result);
+      }
+
+      return { status: 200, body: { changed } };
+    }
+  );
+  return operation.replayed ? false : operation.body.changed;
+}
+
 export async function alertIfTickIsStale(
   pool: Pool,
   now: Date = new Date()
@@ -1661,14 +1816,22 @@ export async function tick(pool: Pool, options: TickOptions = {}): Promise<TickR
         ? `tick:close:${row.market_id}`
         : row.phase === "timeout"
           ? `tick:timeout:${row.market_id}`
-          : `tick:dispute:${row.market_id}`;
+          : row.phase === "dispute_deadline"
+            ? `tick:dispute:${row.market_id}`
+            : `tick:proposal:${row.market_id}`;
     try {
       const changed =
         row.phase === "close"
           ? await runTickClose(pool, row.market_id, now)
           : row.phase === "timeout"
             ? await runTickTimeout(pool, row.market_id, now)
-            : await runTickDisputeDeadline(pool, row.market_id, now);
+            : row.phase === "dispute_deadline"
+              ? await runTickDisputeDeadline(pool, row.market_id, now)
+              : await runTickProposalDeadline(
+                  pool,
+                  row.market_id,
+                  options.now
+                );
       result.actions.push({
         marketId: row.market_id,
         phase: row.phase,
@@ -1677,7 +1840,9 @@ export async function tick(pool: Pool, options: TickOptions = {}): Promise<TickR
             ? "market.auto_close"
             : row.phase === "timeout"
               ? "market.timeout_void"
-              : "dispute.auto_reject",
+              : row.phase === "dispute_deadline"
+                ? "dispute.auto_reject"
+                : "resolution.auto_finalize",
         idempotencyKey,
         changed,
       });
