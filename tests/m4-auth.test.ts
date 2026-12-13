@@ -9,7 +9,7 @@ import {
 } from "../src/auth.js";
 import { loadAuthConfig, type AuthConfig } from "../src/config.js";
 import { closeMarket, placeOrder } from "../src/market.js";
-import { createOpenMarket } from "../src/lifecycle.js";
+import { createDraftMarket, createOpenMarket } from "../src/lifecycle.js";
 import { evaluatePermissions } from "../src/permissions.js";
 import { buildServer } from "../src/server.js";
 import { postLedgerTransaction } from "../src/ledger.js";
@@ -282,6 +282,106 @@ describe("M4 authenticated identity", () => {
       });
       expect(closeMarket.statusCode).toBe(403);
       expect(closeMarket.json()).toMatchObject({ error: "admin_role_required" });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("refuses a normal user at every admin and KYC endpoint", async () => {
+    const user = await createUser(appPool);
+    const marketId = await market();
+    const draftMarket = await createDraftMarket(appPool, {
+      symbol: `m4_draft_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+      actorId: MARKET_CREATOR_BOT_ID,
+    });
+    const token = await authToken(user.userId);
+    const server = makeServer();
+    try {
+      const selfRoles = await server.inject({
+        method: "GET",
+        url: "/v1/me/admin-roles",
+        headers: bearerHeaders(token),
+      });
+      expect(selfRoles.statusCode).toBe(200);
+      expect(selfRoles.json()).toMatchObject({ roles: [] });
+
+      const requests: Array<{
+        method: "GET" | "PATCH" | "POST";
+        url: string;
+        payload?: Record<string, unknown>;
+      }> = [
+        {
+          method: "PATCH",
+          url: `/v1/admin/users/${user.userId}/kyc`,
+          payload: { kycStatus: "pending" },
+        },
+        { method: "GET", url: "/v1/admin/markets" },
+        { method: "GET", url: `/v1/admin/markets/${marketId}/audit` },
+        { method: "GET", url: "/v1/admin/resolution-queue" },
+        { method: "GET", url: "/v1/admin/disputes" },
+        { method: "GET", url: `/v1/admin/users/${user.userId}/restrictions` },
+        { method: "GET", url: "/v1/admin/sanctions" },
+        {
+          method: "POST",
+          url: "/v1/markets",
+          payload: { symbol: `DENIED_${randomUUID().replace(/-/g, "").slice(0, 12)}` },
+        },
+        {
+          method: "POST",
+          url: "/v1/markets/drafts",
+          payload: { symbol: `DENIED_${randomUUID().replace(/-/g, "").slice(0, 12)}` },
+        },
+        {
+          method: "PATCH",
+          url: `/v1/markets/${draftMarket.marketId}/spec`,
+          payload: { tags: [] },
+        },
+        { method: "POST", url: `/v1/markets/${marketId}/open`, payload: {} },
+        { method: "POST", url: `/v1/markets/${marketId}/close`, payload: {} },
+        {
+          method: "POST",
+          url: `/v1/markets/${marketId}/proposals`,
+          payload: {
+            outcome: "YES",
+            evidenceUrl: "https://example.com/evidence",
+            notes: "Authorization test",
+          },
+        },
+        {
+          method: "POST",
+          url: `/v1/markets/${marketId}/disputes/decision`,
+          payload: { decision: "rejected", reasoning: "Authorization test" },
+        },
+        { method: "POST", url: `/v1/markets/${marketId}/finalize`, payload: {} },
+        {
+          method: "POST",
+          url: `/v1/markets/${marketId}/void`,
+          payload: { reason: "Authorization test" },
+        },
+      ];
+
+      for (const route of requests) {
+        const response = await server.inject({
+          method: route.method,
+          url: route.url,
+          headers: {
+            ...bearerHeaders(token),
+            ...(route.method === "GET" ? {} : { "idempotency-key": key() }),
+          },
+          payload: route.payload,
+        });
+        expect({
+          method: route.method,
+          url: route.url,
+          status: response.statusCode,
+          error: response.json().error,
+        }).toEqual({
+          method: route.method,
+          url: route.url,
+          status: 403,
+          error: "admin_role_required",
+        });
+      }
     } finally {
       await server.close();
     }
