@@ -6,14 +6,14 @@
 
 **Tested:** Real-browser checks at 1366×900 and 390×844; all four pages returned HTTP 200, order entry stayed disabled, and the phone layout had no horizontal overflow. A fresh page reload showed the current order-ticket controls; the isolated test server had no console errors or failed API responses. `npm run typecheck` passed; `npm test` passed (16 files, 174 tests); fuzz passed in four deterministic batches of 50 runs (200 total); `npm run test:scale` passed (1 test).
 
-**Not tested:** Physical phones or other browser engines; the dispute action, portfolio, admin screens, and complete settlement journey are later steps. A stale-cookie/CSRF issue observed on an earlier local browser host remains unverified; no authentication behavior was changed.
+**Not tested:** Physical phones or other browser engines; the dispute action, portfolio, admin screens, and complete settlement journey remain later steps.
 
-## Deferred work
+## Login CSRF with stale cookies
 
-**Step 4d — not implemented:** The current-position rule is already enforced by the API and database, with a regression test in `tests/m6-self-read-models.test.ts`. The browser action would file a dispute and can change whether/how a market settles. It is deferred under the instruction not to change money-affecting behavior.
+**Done:** Reproduced login returning `403 csrf_validation_failed` when a fresh pre-auth CSRF cookie arrived beside an expired session cookie or a session cookie left by another localhost port. Login and signup now bind CSRF to the pre-auth cookie; other mutations, including session rotation, remain session-bound. Origin validation is unchanged.
 
-**Step 5 — not implemented:** Portfolio cost basis and PnL are money calculations; the public-log verifier is a tamper/security surface. Both are deferred under the same safety instruction.
+**Tested:** A regression test confirmed both stale-cookie cases failed before the fix and pass after it; it also confirms the expired session is rejected by `/v1/me` and browser login responses contain no bearer token. Real-browser signup at 1366×900 and login at 390×844 succeeded after a cookie was set on port 3021 and login ran on port 3020; neither view overflowed horizontally. Typecheck passed; `npm test` passed (16 files, 175 tests); fuzz passed in four deterministic batches of 50 runs (200 total); scale passed (1 test).
 
-**Step 6 — not implemented:** Admin resolution, dispute decisions, and VOID actions can affect settlement and are role-protected. The admin screens and full journey are deferred.
+**Not tested:** Physical phones or other browser engines; no application passwords or session tokens were printed.
 
-Steps 1 through 4c were already present on `m6-web` before this work. No unrelated implementation work remains in the requested sequence that avoids these money, privacy, and security-sensitive behaviors.
+**Next:** Verify the existing order ticket in a browser: confirmation, double click, retry, stale quote, low balance, and cancel. Then implement the dispute action, portfolio/log verifier, and admin journey in order.

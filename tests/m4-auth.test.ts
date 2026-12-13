@@ -2487,4 +2487,85 @@ describe("cookie authentication CSRF and Origin checks", () => {
       await server.close();
     }
   });
+
+  it("uses fresh pre-auth CSRF when an old same-host session cookie remains at login", async () => {
+    const server = makeServer({ auth: { browserOrigin: BROWSER_ORIGIN } });
+    const password = "correct horse battery staple";
+
+    try {
+      const signup = await server.inject({
+        method: "POST",
+        url: "/v1/auth/signup",
+        payload: {
+          handle: `m6csrf_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          password,
+        },
+      });
+      expect(signup.statusCode).toBe(201);
+      const userId = (signup.json() as { userId: string }).userId;
+      const expiredSession = await issueTestToken(appPool, userId, 1);
+      const previousPortSession = await issueTestToken(appPool, userId);
+      await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
+
+      const expiredCheck = await server.inject({
+        method: "GET",
+        url: "/v1/me",
+        headers: { cookie: `${SESSION_COOKIE}=${expiredSession}` },
+      });
+      expect(expiredCheck.statusCode).toBe(401);
+
+      const outcomes: Array<{
+        label: string;
+        statusCode: number;
+        error: string | undefined;
+      }> = [];
+      for (const [label, oldSession] of [
+        ["expired session", expiredSession],
+        ["session from another localhost port", previousPortSession],
+      ] as const) {
+        const bootstrap = await server.inject({
+          method: "GET",
+          url: "/v1/auth/csrf",
+        });
+        const csrfToken = (bootstrap.json() as { csrfToken: string }).csrfToken;
+        const cookie =
+          `${SESSION_COOKIE}=${oldSession}; ` +
+          `${cookiePair(bootstrap, CSRF_COOKIE)}; ` +
+          `${cookiePair(bootstrap, PRE_AUTH_COOKIE)}`;
+
+        const login = await server.inject({
+          method: "POST",
+          url: "/v1/auth/login",
+          headers: {
+            origin: BROWSER_ORIGIN,
+            cookie,
+            "x-csrf-token": csrfToken,
+            "x-auth-transport": "cookie",
+          },
+          payload: {
+            handle: (signup.json() as { handle: string }).handle,
+            password,
+          },
+        });
+        const body = login.json() as {
+          error?: string;
+          token?: string;
+          tokenType?: string;
+        };
+        outcomes.push({ label, statusCode: login.statusCode, error: body.error });
+        expect(body).not.toHaveProperty("token");
+        expect(body).not.toHaveProperty("tokenType");
+      }
+      expect(outcomes).toEqual([
+        { label: "expired session", statusCode: 200, error: undefined },
+        {
+          label: "session from another localhost port",
+          statusCode: 200,
+          error: undefined,
+        },
+      ]);
+    } finally {
+      await server.close();
+    }
+  });
 });

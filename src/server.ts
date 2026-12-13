@@ -220,9 +220,12 @@ function assertCookieMutation(request: FastifyRequest, auth: AuthConfig): void {
 
   const csrfCookie = cookieValue(request, CSRF_COOKIE_NAME);
   const csrfHeader = request.headers[CSRF_HEADER_NAME];
+  const path = request.url.split("?", 1)[0];
   const bindingToken =
-    cookieValue(request, SESSION_COOKIE_NAME) ??
-    cookieValue(request, PRE_AUTH_COOKIE_NAME);
+    path === "/v1/auth/signup" || path === "/v1/auth/login"
+      ? cookieValue(request, PRE_AUTH_COOKIE_NAME)
+      : cookieValue(request, SESSION_COOKIE_NAME) ??
+        cookieValue(request, PRE_AUTH_COOKIE_NAME);
   const expectedCsrf = bindingToken
     ? csrfTokenForSession(bindingToken)
     : undefined;
