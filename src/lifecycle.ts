@@ -705,6 +705,23 @@ export async function openDispute(
         );
       }
 
+      const position = await context.client.query<{ eligible: boolean }>(
+        `SELECT EXISTS (
+           SELECT 1
+             FROM share_accounts
+            WHERE user_id = $1
+              AND market_id = $2
+              AND account_type = 'user_position'
+              AND balance_shares <> 0
+         ) AS eligible`,
+        [actorId, marketId]
+      );
+      if (!position.rows[0]?.eligible) {
+        throw new DisputeError(
+          "A dispute can be opened only by a user who currently holds a position in this market"
+        );
+      }
+
       const dispute = await context.client.query<DisputeRow>(
         `INSERT INTO disputes
            (market_id, proposal_id, opened_by, reason, opened_at,

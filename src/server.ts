@@ -24,6 +24,8 @@ import {
   closeMarket,
   getOrderBook,
   getPositions,
+  getUserOpenOrders,
+  getUserPositions,
   getTradesPage,
   placeOrder,
   type MarketSpecInput,
@@ -72,6 +74,7 @@ import {
   PermissionDeniedError,
   assertCanDeposit,
   evaluatePermissions,
+  listVisibleMarkets,
   type PermissionDecision,
 } from "./permissions.js";
 import {
@@ -703,6 +706,19 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return decision;
   }
 
+  async function visibleMarketIdsFor(
+    actor: AuthSession,
+    request: FastifyRequest
+  ): Promise<string[]> {
+    const location = locationFor(request);
+    const visible = await listVisibleMarkets(pool, {
+      userId: actor.userId,
+      locationCountry: location.country,
+      locationRegion: location.region,
+    });
+    return visible.markets.map((market) => market.marketId);
+  }
+
   async function requirePublicMarketView(
     request: FastifyRequest,
     marketId: string
@@ -1008,6 +1024,48 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/v1/me/profile", async (request) => {
     const actor = await requireActor(request);
     return getProfile(pool, actor.userId);
+  });
+
+  app.get("/v1/me/positions", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Positions are scoped to the authenticated user");
+    }
+    return getUserPositions(
+      pool,
+      actor.userId,
+      await visibleMarketIdsFor(actor, request),
+      {
+        limit:
+          queryString(query.limit, "limit") === undefined
+            ? undefined
+            : Number(queryString(query.limit, "limit")),
+        cursor: cursorFrom(query.cursor) ?? null,
+      }
+    );
+  });
+
+  app.get("/v1/me/open-orders", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Open orders are scoped to the authenticated user");
+    }
+    return getUserOpenOrders(
+      pool,
+      actor.userId,
+      await visibleMarketIdsFor(actor, request),
+      {
+        limit:
+          queryString(query.limit, "limit") === undefined
+            ? undefined
+            : Number(queryString(query.limit, "limit")),
+        cursor: cursorFrom(query.cursor) ?? null,
+      }
+    );
   });
 
   app.patch("/v1/me/profile", async (request) => {

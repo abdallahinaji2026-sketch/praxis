@@ -2066,6 +2066,21 @@ export interface PositionView {
   shares: string;
 }
 
+export interface UserPositionsPage {
+  positions: PositionView[];
+  nextCursor: string | null;
+}
+
+export interface UserOpenOrdersPage {
+  orders: OrderView[];
+  nextCursor: string | null;
+}
+
+export interface UserReadOptions {
+  limit?: number;
+  cursor?: string | null;
+}
+
 export async function getPositions(
   pool: Pool,
   marketId: string,
@@ -2099,6 +2114,112 @@ export async function getPositions(
     outcome: row.outcome,
     shares: row.balance_shares,
   }));
+}
+
+export async function getUserPositions(
+  pool: Pool,
+  userId: string,
+  visibleMarketIds: readonly string[],
+  options: UserReadOptions = {}
+): Promise<UserPositionsPage> {
+  const actorId = assertUuid(userId, "userId");
+  const marketIds = [...new Set(visibleMarketIds.map((id) => assertUuid(id, "marketId")))].sort();
+  const limit = limitFrom(options.limit, 100, 500);
+  const sort = "user-positions";
+  const hash = filterHash({ userId: actorId, marketIds });
+  const cursor =
+    options.cursor === undefined || options.cursor === null
+      ? null
+      : decodeCursor(options.cursor, sort, hash, ["uuid", "string"]);
+  const afterMarketId = cursor?.k[0] ?? null;
+  const afterOutcome = cursor?.k[1] ?? null;
+  if (
+    cursor !== null &&
+    (typeof afterMarketId !== "string" ||
+      (afterOutcome !== "YES" && afterOutcome !== "NO"))
+  ) {
+    throw new InvalidCursorError();
+  }
+
+  const result = await pool.query<{
+    user_id: string;
+    market_id: string;
+    outcome: Outcome;
+    balance_shares: string;
+  }>(
+    `SELECT user_id, market_id, outcome, balance_shares::text AS balance_shares
+       FROM share_accounts
+      WHERE user_id = $1
+        AND market_id = ANY($2::uuid[])
+        AND account_type = 'user_position'
+        AND balance_shares <> 0
+        AND (
+          $3::uuid IS NULL
+          OR market_id > $3::uuid
+          OR (market_id = $3::uuid AND outcome > $4::outcome)
+        )
+      ORDER BY market_id, outcome
+      LIMIT $5`,
+    [actorId, marketIds, afterMarketId, afterOutcome, limit + 1]
+  );
+  const hasMore = result.rows.length > limit;
+  const pageRows = result.rows.slice(0, limit);
+  const last = pageRows[pageRows.length - 1];
+  return {
+    positions: pageRows.map((row) => ({
+      userId: row.user_id,
+      marketId: row.market_id,
+      outcome: row.outcome,
+      shares: row.balance_shares,
+    })),
+    nextCursor:
+      hasMore && last
+        ? encodeCursor(sort, hash, [last.market_id, last.outcome])
+        : null,
+  };
+}
+
+export async function getUserOpenOrders(
+  pool: Pool,
+  userId: string,
+  visibleMarketIds: readonly string[],
+  options: UserReadOptions = {}
+): Promise<UserOpenOrdersPage> {
+  const actorId = assertUuid(userId, "userId");
+  const marketIds = [...new Set(visibleMarketIds.map((id) => assertUuid(id, "marketId")))].sort();
+  const limit = limitFrom(options.limit, 100, 500);
+  const sort = "user-open-orders";
+  const hash = filterHash({ userId: actorId, marketIds });
+  const cursor =
+    options.cursor === undefined || options.cursor === null
+      ? null
+      : decodeCursor(options.cursor, sort, hash, ["integer-string"]);
+  const afterSequence = cursor?.k[0] ?? null;
+  if (cursor !== null && typeof afterSequence !== "string") {
+    throw new InvalidCursorError();
+  }
+
+  const result = await pool.query<OrderRow>(
+    `SELECT ${ORDER_COLUMNS}
+       FROM orders
+      WHERE user_id = $1
+        AND market_id = ANY($2::uuid[])
+        AND status IN ('open', 'partially_filled')
+        AND ($3::bigint IS NULL OR sequence < $3::bigint)
+      ORDER BY sequence DESC
+      LIMIT $4`,
+    [actorId, marketIds, afterSequence, limit + 1]
+  );
+  const hasMore = result.rows.length > limit;
+  const pageRows = result.rows.slice(0, limit);
+  const last = pageRows[pageRows.length - 1];
+  return {
+    orders: pageRows.map(orderView),
+    nextCursor:
+      hasMore && last
+        ? encodeCursor(sort, hash, [last.sequence])
+        : null,
+  };
 }
 
 export interface TradesPage {

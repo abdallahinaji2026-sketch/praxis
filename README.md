@@ -1120,6 +1120,8 @@ PATCH /v1/me/profile
   "dateOfBirth": "1990-01-01" }
 
 GET  /v1/me/wallet
+GET  /v1/me/positions?limit=100&cursor=...   # self only; visible markets
+GET  /v1/me/open-orders?limit=100&cursor=... # self only; visible markets
 
 POST /v1/wallet/deposits                # always 403 real_money_not_enabled
 POST /v1/wallet/withdrawals             # always 403 real_money_not_enabled
