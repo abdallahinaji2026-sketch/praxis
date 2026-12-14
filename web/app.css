@@ -1225,6 +1225,72 @@ input:focus-visible {
   max-width: 100%;
 }
 
+.kyc-status-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.65rem 1rem;
+  margin-top: 1.4rem;
+  border: 1px solid var(--border);
+  border-radius: 0.9rem;
+  padding: clamp(1rem, 2.5vw, 1.4rem);
+  background: var(--card);
+}
+
+.kyc-status-card h2 {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.kyc-status-value {
+  margin: 0;
+  color: #b6e8d6;
+  font-weight: 650;
+}
+
+.kyc-status-card .secondary-button {
+  width: auto;
+  margin: 0;
+}
+
+.kyc-form {
+  display: grid;
+  width: min(100%, 34rem);
+  gap: 1rem;
+  margin-top: 1.25rem;
+}
+
+.kyc-field {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+  color: #d7d9dc;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.kyc-notice,
+.kyc-explanation {
+  color: var(--muted);
+  font-size: 0.86rem;
+  line-height: 1.6;
+}
+
+.kyc-notice {
+  color: #b6e8d6;
+}
+
+.kyc-notice[hidden] {
+  display: none;
+}
+
+.kyc-error {
+  color: #ffabb7;
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+
 .admin-warning {
   margin: 0;
   border-left: 2px solid var(--no);

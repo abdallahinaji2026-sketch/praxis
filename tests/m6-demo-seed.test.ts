@@ -186,11 +186,13 @@ describe("M6 local demo seed", () => {
       expect(spec.fallback_source_url).toMatch(/^https:\/\//);
     }
 
-    const book = await getOrderBook(appPool, firstMarket!.marketId);
-    expect(book.bids.YES.length).toBeGreaterThan(0);
-    expect(book.bids.NO.length).toBeGreaterThan(0);
-    expect(book.asks.YES.length).toBeGreaterThan(0);
-    expect(book.asks.NO.length).toBeGreaterThan(0);
+    for (const market of first.markets) {
+      const book = await getOrderBook(appPool, market.marketId);
+      expect(book.bids.YES.length).toBeGreaterThan(0);
+      expect(book.bids.NO.length).toBeGreaterThan(0);
+      expect(book.asks.YES.length).toBeGreaterThan(0);
+      expect(book.asks.NO.length).toBeGreaterThan(0);
+    }
     const history = await getMarketHistory(appPool, firstMarket!.marketId, {
       outcome: "YES",
       bucket: "1h",

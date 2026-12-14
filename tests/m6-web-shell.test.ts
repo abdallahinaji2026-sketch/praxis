@@ -44,6 +44,7 @@ describe("M6 protected web shell", () => {
     "/markets/00000000-0000-0000-0000-000000000001",
     "/markets/00000000-0000-0000-0000-000000000001/log",
     "/portfolio",
+    "/kyc",
     "/admin",
   ])(
     "redirects unauthenticated visits to %s before serving the app",
@@ -77,6 +78,11 @@ describe("M6 protected web shell", () => {
         url: "/portfolio",
         headers: { cookie: `${SESSION_COOKIE}=${token}` },
       });
+      const kycPage = await server.inject({
+        method: "GET",
+        url: "/kyc",
+        headers: { cookie: `${SESSION_COOKIE}=${token}` },
+      });
       const publicLogPage = await server.inject({
         method: "GET",
         url: "/markets/00000000-0000-0000-0000-000000000001/log",
@@ -90,6 +96,7 @@ describe("M6 protected web shell", () => {
 
       expect(response.statusCode).toBe(200);
       expect(portfolioPage.statusCode).toBe(200);
+      expect(kycPage.statusCode).toBe(200);
       expect(publicLogPage.statusCode).toBe(200);
       expect(adminPage.statusCode).toBe(200);
       expect(response.headers["content-type"]).toContain("text/html");

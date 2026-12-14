@@ -1411,6 +1411,50 @@ describe("M4 first-party auth", () => {
 });
 
 describe("M4 KYC and jurisdiction permissions", () => {
+  it("submits only the authenticated user's residency and fixes the status to pending", async () => {
+    const user = await createUser(appPool, { verified: false });
+    const token = await authToken(user.userId);
+    const server = makeServer();
+    try {
+      const submitted = await server.inject({
+        method: "PATCH",
+        url: "/v1/me/kyc",
+        headers: bearerHeaders(token),
+        payload: {
+          residencyCountry: "ca",
+          residencyRegion: "ON",
+          kycStatus: "verified",
+          userId: randomUUID(),
+        },
+      });
+      expect(submitted.statusCode).toBe(200);
+      expect(submitted.json()).toMatchObject({
+        userId: user.userId,
+        residencyCountry: "CA",
+        residencyRegion: "ON",
+        kycStatus: "pending",
+        kycVerifiedAt: null,
+      });
+
+      const duplicate = await server.inject({
+        method: "PATCH",
+        url: "/v1/me/kyc",
+        headers: bearerHeaders(token),
+        payload: {
+          residencyCountry: "US",
+          residencyRegion: "NV",
+          kycStatus: "verified",
+        },
+      });
+      expect(duplicate.statusCode).toBe(409);
+      expect(duplicate.json()).toMatchObject({
+        error: "kyc_submission_not_allowed",
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
   it("trades without KYC in PLAY while REAL keeps the KYC gate", async () => {
     const user = await createUser(appPool, { verified: false });
     const reviewer = await createUser(appPool);

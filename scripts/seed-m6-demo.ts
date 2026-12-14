@@ -537,37 +537,38 @@ export async function seedM6DemoData(
       key: "no-ask",
     },
   ] as const;
-  const market = markets[0];
-  if (!market) {
+  if (markets.length === 0) {
     throw new Error("The demo order references a missing market");
   }
-  for (const operation of orderOperations) {
-    await placeOrder(appPool, {
-      actorId: operation.account.id,
-      idempotencyKey: `m6-demo:${market.symbol}:${operation.key}`,
-      marketId: market.marketId,
-      side: operation.side,
-      outcome: operation.outcome,
-      priceCents: operation.priceCents,
-      quantity: operation.quantity,
-    });
-  }
+  for (const market of markets) {
+    for (const operation of orderOperations) {
+      await placeOrder(appPool, {
+        actorId: operation.account.id,
+        idempotencyKey: `m6-demo:${market.symbol}:${operation.key}`,
+        marketId: market.marketId,
+        side: operation.side,
+        outcome: operation.outcome,
+        priceCents: operation.priceCents,
+        quantity: operation.quantity,
+      });
+    }
 
-  const book = await getOrderBook(appPool, market.marketId);
-  if (
-    book.bids.YES.length === 0 ||
-    book.bids.NO.length === 0 ||
-    book.asks.YES.length === 0 ||
-    book.asks.NO.length === 0
-  ) {
-    throw new Error("The seeded market must have YES and NO bids and asks");
-  }
-  const history = await getMarketHistory(appPool, market.marketId, {
-    outcome: "YES",
-    bucket: "1h",
-  });
-  if (history.buckets.length === 0 || history.buckets[0]?.lastPriceCents <= 0) {
-    throw new Error("The seeded market must have a non-empty executed-trade price");
+    const book = await getOrderBook(appPool, market.marketId);
+    if (
+      book.bids.YES.length === 0 ||
+      book.bids.NO.length === 0 ||
+      book.asks.YES.length === 0 ||
+      book.asks.NO.length === 0
+    ) {
+      throw new Error(`The seeded market ${market.symbol} must have YES and NO bids and asks`);
+    }
+    const history = await getMarketHistory(appPool, market.marketId, {
+      outcome: "YES",
+      bucket: "1h",
+    });
+    if (history.buckets.length === 0 || history.buckets[0]?.lastPriceCents <= 0) {
+      throw new Error(`The seeded market ${market.symbol} must have a non-empty executed-trade price`);
+    }
   }
 
   return { accounts, markets };

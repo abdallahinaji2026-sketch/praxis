@@ -84,3 +84,13 @@
 **Authorization and validation:** Added an integration test that checks an ordinary user receives `403 admin_role_required` from every `/v1/admin/*` and KYC endpoint, plus the market creator, resolver, and reviewer lifecycle write endpoints. `/v1/me/admin-roles` returns 200 with an empty role list. Typecheck passed; fast tests passed (17 files, 187 tests); fuzz passed (17 files, 187 tests); scale passed (1 test).
 
 **Not tested:** The complete requested browser journey, the signup user's order, KYC, manual market close, post-dispute settlement, physical phones, or other browser engines.
+
+## M6 workflow screens
+
+**Implemented:** Added user residency/KYC submission and status, a compliance-only review queue with only user ID and residency country/region, market close controls for the existing market-creator/system roles, and a manual finalization queue/button under the existing endpoint permissions. No migration or changes to eligibility, settlement, or permission rules were needed. Extended disposable demo seeding so every demo market has executable order books.
+
+**Fixes found during verification:** Decided disputes were omitted from the finalization queue because opening a dispute changes its proposal status from `pending` to `disputed`; the queue now includes both states. The live browser also found that `/kyc` was missing from the protected web-shell routes; added that route and regression coverage.
+
+**Tested:** Full fast suite passed (18 files, 190 tests); scale passed (1 test); fuzz passed in four serial deterministic batches of 50 (200 cases). The protected web-shell tests passed (12 tests), including unauthenticated redirects and authenticated `/kyc` serving. Typecheck and browser JavaScript syntax checks passed. Demo setup and a signup succeeded in a fresh `praxis_test_*` database; that database, the temporary credentials file, and the server were cleaned up.
+
+**Failed / incomplete:** The browser's `/kyc` page continued to display the earlier 404 after the server restart, despite the route regression test passing. A browser interaction was interrupted by active user input. The journey stopped after the first signup; KYC submission/approval, order, close, proposal, dispute, reviewer decision, manual finalization, portfolio/log verification, desktop/phone checks, and final wallet calculations were not completed. No direct service calls were used after demo seeding, and no migration was applied.

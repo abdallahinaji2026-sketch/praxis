@@ -36,6 +36,13 @@ export const ADMIN_ROLE_MATRIX = {
   markets: ["market_creator", "resolver", "dispute_reviewer", "compliance", "system"],
   audit: ["market_creator", "resolver", "dispute_reviewer", "system"],
   resolutionQueue: ["resolver", "dispute_reviewer", "system"],
+  finalizationQueue: [
+    "market_creator",
+    "resolver",
+    "dispute_reviewer",
+    "compliance",
+    "system",
+  ],
   disputes: ["dispute_reviewer", "system"],
   restrictions: ["compliance", "system"],
   sanctions: ["compliance", "system"],
@@ -65,6 +72,149 @@ export interface AdminPage<T> {
   limit: number;
   nextCursor: string | null;
   items: T[];
+}
+
+export interface KycQueueItem {
+  userId: string;
+  residencyCountry: string;
+  residencyRegion: string | null;
+}
+
+export async function requireComplianceQueueRole(
+  db: Db,
+  userId: string
+): Promise<void> {
+  if (!isUuid(userId)) {
+    throw new ValidationError("userId must be a UUID");
+  }
+  const roles = await getAdminRoles(db, userId);
+  if (!roles.includes("compliance")) {
+    throw new AdminRoleRequiredError();
+  }
+}
+
+export async function getKycQueue(
+  db: Db,
+  options: { limit?: number | string; cursor?: string | null } = {}
+): Promise<AdminPage<KycQueueItem>> {
+  const limit = limitFrom(options.limit, 50, 100);
+  const sort = "admin:kyc-queue";
+  const hash = filterHash({});
+  const cursor =
+    options.cursor === undefined || options.cursor === null
+      ? null
+      : decodeCursor(options.cursor, sort, hash, ["uuid"]);
+  const params: unknown[] = [];
+  let keyset = "";
+  if (cursor !== null) {
+    params.push(cursor.k[0]);
+    keyset = `AND user_id > $${params.length}::uuid`;
+  }
+  params.push(limit + 1);
+  const result = await db.query<{
+    user_id: string;
+    residency_country: string;
+    residency_region: string | null;
+  }>(
+    `SELECT user_id, residency_country, residency_region
+       FROM user_profiles
+      WHERE kyc_status = 'pending'
+        ${keyset}
+      ORDER BY user_id ASC
+      LIMIT $${params.length}`,
+    params
+  );
+  const hasMore = result.rows.length > limit;
+  const pageRows = result.rows.slice(0, limit);
+  const last = pageRows[pageRows.length - 1];
+  return {
+    limit,
+    nextCursor:
+      hasMore && last
+        ? encodeCursor(sort, hash, [last.user_id])
+        : null,
+    items: pageRows.map((row) => ({
+      userId: row.user_id,
+      residencyCountry: row.residency_country,
+      residencyRegion: row.residency_region,
+    })),
+  };
+}
+
+export interface FinalizationQueueItem {
+  marketId: string;
+  symbol: string;
+  proposalOutcome: Resolution;
+  disputeStatus: string | null;
+  disputeDecisionOutcome: Resolution | null;
+  disputeWindowEndsAt: string;
+}
+
+export async function getFinalizationQueue(
+  db: Db,
+  options: { limit?: number | string; cursor?: string | null } = {}
+): Promise<AdminPage<FinalizationQueueItem>> {
+  const limit = limitFrom(options.limit, 50, 100);
+  const sort = "admin:finalization-queue";
+  const hash = filterHash({});
+  const cursor =
+    options.cursor === undefined || options.cursor === null
+      ? null
+      : decodeCursor(options.cursor, sort, hash, ["uuid"]);
+  const params: unknown[] = [];
+  let keyset = "";
+  if (cursor !== null) {
+    params.push(cursor.k[0]);
+    keyset = `AND m.id > $${params.length}::uuid`;
+  }
+  params.push(limit + 1);
+  const result = await db.query<{
+    market_id: string;
+    symbol: string;
+    proposal_outcome: Resolution;
+    dispute_status: string | null;
+    dispute_decision_outcome: Resolution | null;
+    dispute_window_ends_at: Date;
+  }>(
+    `SELECT m.id AS market_id, m.symbol,
+            rp.outcome AS proposal_outcome,
+            d.status AS dispute_status,
+            d.decision_outcome AS dispute_decision_outcome,
+            rp.dispute_window_ends_at
+       FROM markets m
+       JOIN resolution_proposals rp ON rp.market_id = m.id
+       LEFT JOIN disputes d ON d.market_id = m.id
+      WHERE m.status = 'proposed'
+        AND rp.status IN ('pending', 'disputed')
+        AND (
+          (d.id IS NULL AND clock_timestamp() >= rp.dispute_window_ends_at)
+          OR d.status = 'rejected'
+          OR (
+            d.status = 'upheld'
+            AND d.decision_outcome IS NOT NULL
+          )
+        )
+        ${keyset}
+      ORDER BY m.id ASC
+      LIMIT $${params.length}`,
+    params
+  );
+  const hasMore = result.rows.length > limit;
+  const pageRows = result.rows.slice(0, limit);
+  const last = pageRows[pageRows.length - 1];
+  return {
+    limit,
+    nextCursor:
+      hasMore && last ? encodeCursor(sort, hash, [last.market_id]) : null,
+    items: pageRows.map((row) => ({
+      marketId: row.market_id,
+      symbol: row.symbol,
+      proposalOutcome: row.proposal_outcome,
+      disputeStatus: row.dispute_status,
+      disputeDecisionOutcome: row.dispute_decision_outcome,
+      disputeWindowEndsAt: row.dispute_window_ends_at.toISOString(),
+    })),
+  };
 }
 
 export interface AdminMarketItem {

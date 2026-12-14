@@ -66,6 +66,7 @@ import {
   revokeSession,
   rotateSession,
   signup,
+  submitKyc,
   updateKyc,
   updateSelfProfile,
   type AuthSession,
@@ -100,11 +101,14 @@ import {
 import {
   ADMIN_ROLE_MATRIX,
   getAdminDisputes,
+  getFinalizationQueue,
+  getKycQueue,
   getAdminMarkets,
   getMarketAudit,
   getResolutionQueue,
   getSanctions,
   getUserRestrictions,
+  requireComplianceQueueRole,
   requireAdminRole,
   type AdminMarketSort,
 } from "./adminReads.js";
@@ -832,6 +836,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/markets/:marketId", serveProtectedWebPage);
   app.get("/markets/:marketId/log", serveProtectedWebPage);
   app.get("/portfolio", serveProtectedWebPage);
+  app.get("/kyc", serveProtectedWebPage);
   app.get("/log", serveProtectedWebPage);
   app.get("/admin", serveProtectedWebPage);
 
@@ -1211,6 +1216,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     });
   });
 
+  app.patch("/v1/me/kyc", async (request) => {
+    const actor = await requireActor(request);
+    const body = bodyObject(request.body);
+    return submitKyc(pool, actor.userId, {
+      residencyCountry: requiredString(
+        body.residencyCountry,
+        "residencyCountry"
+      ),
+      residencyRegion:
+        body.residencyRegion === undefined
+          ? undefined
+          : body.residencyRegion === null
+            ? null
+            : requiredString(body.residencyRegion, "residencyRegion"),
+    });
+  });
+
   /**
    * Real-money funding is permanently unavailable in this play-money release.
    * These routes exist so the deny is an explicit, stable API response rather
@@ -1321,6 +1343,32 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // -------------------------------------------------------------------------
   // Admin read APIs (M5)
   // -------------------------------------------------------------------------
+
+  app.get("/v1/admin/kyc-queue", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireComplianceQueueRole(pool, actor.userId);
+    const query = request.query as Record<string, unknown>;
+    return getKycQueue(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/finalization-queue", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(
+      pool,
+      actor.userId,
+      ADMIN_ROLE_MATRIX.finalizationQueue
+    );
+    const query = request.query as Record<string, unknown>;
+    return getFinalizationQueue(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
 
   app.get("/v1/admin/markets", async (request) => {
     const actor = await requireActor(request);

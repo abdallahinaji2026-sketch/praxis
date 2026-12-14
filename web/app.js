@@ -97,21 +97,41 @@ const publicLogState = {
   loading: true,
   verifying: false,
 };
+const kycState = {
+  user: null,
+  profile: null,
+  draft: null,
+  submitting: false,
+  error: "",
+  notice: "",
+};
 const adminState = {
   user: null,
   roles: null,
   markets: [],
   queue: [],
   disputes: [],
+  kycQueue: [],
+  kycQueueNextCursor: null,
+  finalizationQueue: [],
+  finalizationQueueNextCursor: null,
   notice: "",
   loading: true,
   roleError: "",
   marketsError: "",
   queueError: "",
   disputesError: "",
+  kycQueueError: "",
+  finalizationQueueError: "",
+  kycDecisionAttempts: new Map(),
+  closeAttempt: null,
+  closeMarketId: "",
   proposalAttempt: null,
   decisionAttempts: new Map(),
   activeDecisionId: null,
+  activeKycUserId: null,
+  activeFinalizationId: null,
+  finalizationAttempts: new Map(),
   voidAttempt: null,
   voidMarketId: "",
   voidConfirmed: false,
@@ -739,6 +759,7 @@ function renderMarketList(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/" aria-current="page">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
           </nav>
         </div>
@@ -877,6 +898,7 @@ function renderPortfolioPage(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio" aria-current="page">Portfolio</a>
+            <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
           </nav>
         </div>
@@ -918,6 +940,256 @@ function renderPortfolioPage(user) {
       void loadPortfolio();
     });
   void loadPortfolio();
+}
+
+function renderKycPage(user, profile) {
+  kycState.user = user;
+  kycState.profile = profile;
+  kycState.draft = null;
+  kycState.submitting = false;
+  kycState.error = "";
+  kycState.notice = "";
+  app.innerHTML = `
+    <div class="market-page kyc-page">
+      <header class="market-header detail-header">
+        <div class="detail-header-main">
+          <a class="wordmark" href="/" aria-label="PRAXIS markets">
+            <span class="brand-mark" aria-hidden="true">P</span>
+            <span>PRAXIS</span>
+          </a>
+          <nav class="app-nav" aria-label="Main navigation">
+            <a href="/">Markets</a>
+            <a href="/portfolio">Portfolio</a>
+            <a href="/kyc" aria-current="page">Identity</a>
+            <a href="/admin">Admin</a>
+          </nav>
+        </div>
+        <div class="market-header-actions">
+          <p class="play-label">PLAY MONEY — no cash value</p>
+          <span id="kyc-account-handle" class="account-handle"></span>
+          <button id="kyc-logout" class="secondary-button" type="button">Log out</button>
+        </div>
+      </header>
+      <main class="market-main kyc-main">
+        <p class="eyebrow">Residency verification</p>
+        <h1>Identity status</h1>
+        <p class="market-intro-copy">Submit your country and region for compliance review. This demo does not request identity documents or uploads.</p>
+        <div id="kyc-content"></div>
+      </main>
+    </div>`;
+  document.querySelector("#kyc-account-handle").textContent = user.handle;
+  document
+    .querySelector("#kyc-logout")
+    .addEventListener("click", () => void logout());
+  renderKycContent();
+}
+
+function renderKycContent() {
+  const container = document.querySelector("#kyc-content");
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  const status = kycState.profile.kycStatus;
+  const statusLabels = {
+    unverified: "Not submitted",
+    pending: "Pending compliance review",
+    verified: "Verified",
+    rejected: "Rejected",
+  };
+  const statusCard = document.createElement("section");
+  statusCard.className = "kyc-status-card";
+  statusCard.setAttribute("aria-labelledby", "kyc-status-title");
+  statusCard.append(
+    createTextElement("h2", "", "Your KYC status"),
+    createTextElement(
+      "p",
+      "kyc-status-value",
+      statusLabels[status] ?? "Unavailable"
+    )
+  );
+  const refresh = createTextElement(
+    "button",
+    "secondary-button",
+    "Refresh status"
+  );
+  refresh.type = "button";
+  refresh.addEventListener("click", () => void refreshKycStatus());
+  statusCard.append(refresh);
+  container.append(statusCard);
+
+  const notice = createTextElement("p", "kyc-notice", kycState.notice);
+  notice.setAttribute("role", "status");
+  notice.setAttribute("aria-live", "polite");
+  notice.hidden = !kycState.notice;
+  container.append(notice);
+  if (kycState.error) {
+    const error = createTextElement("p", "kyc-error", kycState.error);
+    error.setAttribute("role", "alert");
+    container.append(error);
+  }
+
+  if (status === "pending") {
+    container.append(
+      createTextElement(
+        "p",
+        "kyc-explanation",
+        "Your residency submission is with compliance. It cannot be edited while review is pending."
+      )
+    );
+    return;
+  }
+  if (status === "verified") {
+    container.append(
+      createTextElement(
+        "p",
+        "kyc-explanation",
+        "Your residency has been verified. A residency change will require a new review."
+      )
+    );
+    return;
+  }
+
+  const draft = kycState.draft ?? {
+    residencyCountry: kycState.profile.residencyCountry,
+    residencyRegion: kycState.profile.residencyRegion ?? "",
+  };
+  const form = document.createElement("form");
+  form.className = "kyc-form";
+  const countryLabel = createTextElement("label", "kyc-field", "Country code");
+  const country = document.createElement("input");
+  country.className = "admin-control";
+  country.type = "text";
+  country.name = "residencyCountry";
+  country.required = true;
+  country.minLength = 2;
+  country.maxLength = 2;
+  country.pattern = "[A-Za-z]{2}";
+  country.autocomplete = "country";
+  country.value = draft.residencyCountry;
+  country.setAttribute("aria-describedby", "kyc-country-help");
+  countryLabel.append(country);
+  const countryHelp = createTextElement(
+    "span",
+    "field-hint",
+    "Use the two-letter ISO country code, for example US."
+  );
+  countryHelp.id = "kyc-country-help";
+  countryLabel.append(countryHelp);
+
+  const regionLabel = createTextElement(
+    "label",
+    "kyc-field",
+    "Region or state (if applicable)"
+  );
+  const region = document.createElement("input");
+  region.className = "admin-control";
+  region.type = "text";
+  region.name = "residencyRegion";
+  region.maxLength = 20;
+  region.autocomplete = "address-level1";
+  region.value = draft.residencyRegion;
+  regionLabel.append(region);
+
+  country.addEventListener("input", () => {
+    kycState.draft = {
+      residencyCountry: country.value,
+      residencyRegion: region.value,
+    };
+  });
+  region.addEventListener("input", () => {
+    kycState.draft = {
+      residencyCountry: country.value,
+      residencyRegion: region.value,
+    };
+  });
+  form.append(countryLabel, regionLabel);
+  if (status === "rejected") {
+    form.append(
+      createTextElement(
+        "p",
+        "kyc-explanation",
+        "Your previous submission was rejected. You may correct your residency details and submit again."
+      )
+    );
+  }
+  const submit = createTextElement(
+    "button",
+    "primary-button",
+    kycState.submitting ? "Submitting…" : "Submit for review"
+  );
+  submit.type = "submit";
+  submit.disabled = kycState.submitting;
+  form.append(submit);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitKycForm(country.value, region.value);
+  });
+  container.append(form);
+}
+
+async function submitKycForm(residencyCountry, residencyRegion) {
+  if (kycState.submitting) {
+    return;
+  }
+  kycState.draft = { residencyCountry, residencyRegion };
+  kycState.submitting = true;
+  kycState.error = "";
+  kycState.notice = "";
+  renderKycContent();
+  try {
+    const profile = await requestJson("/v1/me/kyc", {
+      method: "PATCH",
+      headers: cookieMutationHeaders(),
+      body: JSON.stringify({
+        residencyCountry,
+        residencyRegion: residencyRegion.trim() || null,
+      }),
+    });
+    kycState.profile = profile;
+    kycState.draft = null;
+    kycState.notice = "Residency submitted. Your status is pending compliance review.";
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/kyc")}`);
+      return;
+    }
+    kycState.error =
+      error?.status === 409
+        ? "A submission is already pending or your residency is verified. Refresh the status before trying again."
+        : error?.status === 400
+          ? error.message
+          : "Could not submit residency. Refresh the status and try again.";
+  } finally {
+    kycState.submitting = false;
+    renderKycContent();
+  }
+}
+
+async function refreshKycStatus() {
+  const refresh = document.querySelector("#kyc-content .secondary-button");
+  if (refresh) {
+    refresh.disabled = true;
+  }
+  kycState.error = "";
+  try {
+    const me = await requestJson("/v1/me");
+    kycState.profile = me.profile;
+    kycState.notice = "";
+    renderKycContent();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/kyc")}`);
+      return;
+    }
+    kycState.error = "Could not refresh KYC status. Try again.";
+    renderKycContent();
+  } finally {
+    const button = document.querySelector("#kyc-content .secondary-button");
+    if (button) {
+      button.disabled = false;
+    }
+  }
 }
 
 function renderPortfolioSummary() {
@@ -1263,6 +1535,7 @@ function renderPublicLogPage(user, marketId) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
           </nav>
         </div>
@@ -1592,6 +1865,7 @@ function renderAdminPage(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/kyc">Identity</a>
             <a href="/admin" aria-current="page">Admin</a>
           </nav>
         </div>
@@ -1613,7 +1887,10 @@ function renderAdminPage(user) {
     </div>`;
   document.querySelector("#admin-account-handle").textContent = user.handle;
   document.querySelector("#admin-logout").addEventListener("click", () => void logout());
-  document.querySelector("#admin-refresh").addEventListener("click", () => void loadAdminData());
+  document.querySelector("#admin-refresh").addEventListener("click", () => {
+    adminState.kycDecisionAttempts.clear();
+    void loadAdminData();
+  });
   void loadAdminData();
 }
 
@@ -1623,6 +1900,10 @@ async function loadAdminData() {
   adminState.marketsError = "";
   adminState.queueError = "";
   adminState.disputesError = "";
+  adminState.kycQueueError = "";
+  adminState.finalizationQueueError = "";
+  adminState.kycQueueNextCursor = null;
+  adminState.finalizationQueueNextCursor = null;
   const status = document.querySelector("#admin-page-status");
   if (status) {
     status.textContent = "Checking your assigned role…";
@@ -1635,6 +1916,8 @@ async function loadAdminData() {
       adminState.markets = [];
       adminState.queue = [];
       adminState.disputes = [];
+      adminState.kycQueue = [];
+      adminState.finalizationQueue = [];
       adminState.loading = false;
       renderAdminContent();
       return;
@@ -1649,6 +1932,8 @@ async function loadAdminData() {
     const canReadDisputes = adminState.roles.some((role) =>
       ["dispute_reviewer", "system"].includes(role)
     );
+    const canReadKycQueue = adminState.roles.includes("compliance");
+    const canReadFinalizationQueue = adminState.roles.length > 0;
     const requests = await Promise.allSettled([
       canReadMarkets
         ? requestJson("/v1/admin/markets?status=open,closed,proposed&limit=100")
@@ -1659,8 +1944,20 @@ async function loadAdminData() {
       canReadDisputes
         ? requestJson("/v1/admin/disputes?limit=100")
         : Promise.resolve({ items: [] }),
+      canReadKycQueue
+        ? requestJson("/v1/admin/kyc-queue?limit=100")
+        : Promise.resolve({ items: [], nextCursor: null }),
+      canReadFinalizationQueue
+        ? requestJson("/v1/admin/finalization-queue?limit=100")
+        : Promise.resolve({ items: [], nextCursor: null }),
     ]);
-    const [marketsResult, queueResult, disputesResult] = requests;
+    const [
+      marketsResult,
+      queueResult,
+      disputesResult,
+      kycQueueResult,
+      finalizationQueueResult,
+    ] = requests;
     for (const result of requests) {
       if (result.status === "rejected" && result.reason.status === 401) {
         window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
@@ -1676,6 +1973,24 @@ async function loadAdminData() {
     adminState.disputes = disputesResult.status === "fulfilled" && Array.isArray(disputesResult.value.items)
       ? disputesResult.value.items
       : [];
+    adminState.kycQueue =
+      kycQueueResult.status === "fulfilled" &&
+      Array.isArray(kycQueueResult.value.items)
+        ? kycQueueResult.value.items
+        : [];
+    adminState.kycQueueNextCursor =
+      kycQueueResult.status === "fulfilled"
+        ? kycQueueResult.value.nextCursor ?? null
+        : null;
+    adminState.finalizationQueue =
+      finalizationQueueResult.status === "fulfilled" &&
+      Array.isArray(finalizationQueueResult.value.items)
+        ? finalizationQueueResult.value.items
+        : [];
+    adminState.finalizationQueueNextCursor =
+      finalizationQueueResult.status === "fulfilled"
+        ? finalizationQueueResult.value.nextCursor ?? null
+        : null;
     if (marketsResult.status === "rejected") {
       adminState.marketsError = adminSafeError(marketsResult.reason);
     }
@@ -1684,6 +1999,14 @@ async function loadAdminData() {
     }
     if (disputesResult.status === "rejected") {
       adminState.disputesError = adminSafeError(disputesResult.reason);
+    }
+    if (kycQueueResult.status === "rejected") {
+      adminState.kycQueueError = adminSafeError(kycQueueResult.reason);
+    }
+    if (finalizationQueueResult.status === "rejected") {
+      adminState.finalizationQueueError = adminSafeError(
+        finalizationQueueResult.reason
+      );
     }
   } catch (error) {
     if (error.status === 401) {
@@ -1746,17 +2069,119 @@ function renderAdminContent() {
   if (adminState.roles.some((role) => ["resolver", "system"].includes(role))) {
     renderAdminProposal(container);
   }
+  if (adminState.roles.some((role) => ["market_creator", "system"].includes(role))) {
+    renderAdminClose(container);
+  }
   if (adminState.roles.some((role) => ["dispute_reviewer", "system"].includes(role))) {
     renderAdminDisputes(container);
     renderAdminEmergencyVoid(container);
   }
+  if (adminState.roles.includes("compliance")) {
+    renderAdminKycQueue(container);
+  }
+  if (adminState.roles.length > 0) {
+    renderAdminFinalizationQueue(container);
+  }
   if (adminState.roles.some((role) => ["resolver", "dispute_reviewer", "system"].includes(role))) {
     renderAdminQueue(container);
   }
-  if (!adminState.roles.some((role) => ["resolver", "dispute_reviewer", "system"].includes(role))) {
-    container.append(
-      adminNode("p", "admin-muted", "Your assigned role does not include any lifecycle actions in this console.")
+}
+
+function renderAdminClose(container) {
+  const section = adminSection(
+    "Close a market",
+    "Closing stops trading and cancels all resting orders under the existing market-close rules."
+  );
+  const openMarkets = adminState.markets.filter((market) => market.status === "open");
+  const attempt = adminState.closeAttempt;
+  const form = adminNode("form", "admin-form");
+  const market = adminSelect(
+    "marketId",
+    [["", "Choose an open market"], ...openMarkets.map((item) => [
+      item.marketId,
+      `${item.symbol} — ${item.question ?? "Question unavailable"}`,
+    ])],
+    attempt?.marketId ?? adminState.closeMarketId
+  );
+  market.addEventListener("change", () => {
+    adminState.closeMarketId = market.value;
+    if (attempt && market.value !== attempt.marketId) {
+      adminState.closeAttempt = null;
+      renderAdminContent();
+    }
+  });
+  form.append(adminField("Market", market));
+  if (attempt?.error) {
+    const error = adminNode("p", "admin-error", attempt.error);
+    error.setAttribute("role", "alert");
+    form.append(error);
+  }
+  const actions = adminNode("div", "admin-form-actions");
+  const submit = adminNode(
+    "button",
+    "primary-button",
+    attempt ? "Retry same close request" : "Close market"
+  );
+  submit.type = "submit";
+  submit.disabled =
+    Boolean(attempt?.loading) || openMarkets.length === 0 || !market.value;
+  actions.append(submit);
+  if (attempt) {
+    const reset = adminNode("button", "secondary-button", "Choose another market");
+    reset.type = "button";
+    reset.addEventListener("click", () => {
+      adminState.closeAttempt = null;
+      renderAdminContent();
+    });
+    actions.append(reset);
+    market.disabled = true;
+    reset.disabled = false;
+  }
+  form.append(actions);
+  if (openMarkets.length === 0) {
+    section.append(adminNode("p", "admin-muted", "No open markets are currently available to close."));
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (!adminState.closeAttempt) {
+      adminState.closeAttempt = {
+        marketId: market.value,
+        idempotencyKey: newAdminIdempotencyKey(),
+        loading: false,
+        error: "",
+      };
+    }
+    void submitAdminClose();
+  });
+  section.append(form);
+  container.append(section);
+}
+
+async function submitAdminClose() {
+  const attempt = adminState.closeAttempt;
+  if (!attempt || attempt.loading) {
+    return;
+  }
+  attempt.loading = true;
+  attempt.error = "";
+  renderAdminContent();
+  try {
+    await requestJson(
+      `/v1/markets/${encodeURIComponent(attempt.marketId)}/close`,
+      adminRequestOptions({}, attempt.idempotencyKey)
     );
+    adminState.closeAttempt = null;
+    adminState.notice =
+      "Market closed. Resting orders were canceled under the existing close rules.";
+    await loadAdminData();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    attempt.loading = false;
+    attempt.error = adminSafeError(error);
+    renderAdminContent();
   }
 }
 
@@ -2139,6 +2564,261 @@ async function submitAdminEmergencyVoid() {
   }
 }
 
+function renderAdminKycQueue(container) {
+  const section = adminSection(
+    "Residency verification queue",
+    "Review only the residency country and region submitted by each applicant. No identity documents or uploads are collected."
+  );
+  if (adminState.kycQueueError) {
+    const error = adminNode("p", "admin-error", adminState.kycQueueError);
+    error.setAttribute("role", "alert");
+    section.append(error);
+  }
+  if (adminState.kycQueue.length === 0) {
+    section.append(adminNode("p", "admin-muted", "There are no pending residency submissions."));
+  }
+  for (const application of adminState.kycQueue) {
+    const card = adminNode("article", "admin-dispute-card kyc-review-card");
+    card.append(
+      adminNode("h3", "", "Pending residency review"),
+      adminNode("p", "admin-market-id", `User ${application.userId}`),
+      adminNode(
+        "p",
+        "admin-dispute-reason",
+        `Country ${application.residencyCountry} · Region ${application.residencyRegion ?? "not provided"}`
+      )
+    );
+    const uncertain = adminState.kycDecisionAttempts.has(application.userId);
+    if (uncertain) {
+      card.append(
+        adminNode(
+          "p",
+          "admin-warning",
+          "The last decision could not be confirmed. Refresh the console before deciding again."
+        )
+      );
+    }
+    const actions = adminNode("div", "admin-form-actions");
+    for (const [status, label] of [
+      ["verified", "Approve residency"],
+      ["rejected", "Reject submission"],
+    ]) {
+      const button = adminNode(
+        "button",
+        status === "rejected" ? "secondary-button" : "primary-button",
+        label
+      );
+      button.type = "button";
+      button.disabled =
+        adminState.activeKycUserId !== null ||
+        uncertain ||
+        adminState.loading;
+      button.addEventListener("click", () => {
+        void decideKycSubmission(application.userId, status);
+      });
+      actions.append(button);
+    }
+    card.append(actions);
+    section.append(card);
+  }
+  if (adminState.kycQueueNextCursor) {
+    const more = adminNode("button", "secondary-button", "Load more submissions");
+    more.type = "button";
+    more.disabled = adminState.loading;
+    more.addEventListener("click", () => void loadMoreKycQueue());
+    section.append(more);
+  }
+  container.append(section);
+}
+
+async function loadMoreKycQueue() {
+  const cursor = adminState.kycQueueNextCursor;
+  if (!cursor || adminState.loading) {
+    return;
+  }
+  try {
+    const page = await requestJson(
+      `/v1/admin/kyc-queue?limit=100&cursor=${encodeURIComponent(cursor)}`
+    );
+    adminState.kycQueue.push(...page.items);
+    adminState.kycQueueNextCursor = page.nextCursor ?? null;
+    adminState.kycQueueError = "";
+  } catch (error) {
+    adminState.kycQueueError = adminSafeError(error);
+  }
+  renderAdminContent();
+}
+
+async function decideKycSubmission(userId, kycStatus) {
+  if (adminState.activeKycUserId || adminState.kycDecisionAttempts.has(userId)) {
+    return;
+  }
+  adminState.activeKycUserId = userId;
+  adminState.kycQueueError = "";
+  renderAdminContent();
+  try {
+    await requestJson(`/v1/admin/users/${encodeURIComponent(userId)}/kyc`, {
+      method: "PATCH",
+      headers: cookieMutationHeaders(),
+      body: JSON.stringify({ kycStatus }),
+    });
+    adminState.notice =
+      kycStatus === "verified"
+        ? "Residency approved. The applicant can refresh their status."
+        : "Residency submission rejected.";
+    await loadAdminData();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    adminState.kycDecisionAttempts.set(userId, true);
+    adminState.kycQueueError = adminSafeError(error);
+  } finally {
+    adminState.activeKycUserId = null;
+    renderAdminContent();
+  }
+}
+
+function renderAdminFinalizationQueue(container) {
+  const section = adminSection(
+    "Waiting for finalization",
+    "Finalize proposals only after their dispute window has closed or a dispute has been decided. Finalization settles the market immediately; this list does not run settlement automatically."
+  );
+  if (adminState.finalizationQueueError) {
+    const error = adminNode(
+      "p",
+      "admin-error",
+      adminState.finalizationQueueError
+    );
+    error.setAttribute("role", "alert");
+    section.append(error);
+  }
+  if (adminState.finalizationQueue.length === 0) {
+    section.append(
+      adminNode("p", "admin-muted", "No proposals are currently waiting for finalization.")
+    );
+  }
+  for (const item of adminState.finalizationQueue) {
+    const card = adminNode("article", "admin-dispute-card");
+    card.append(
+      adminNode("h3", "", `${item.symbol} — ready to finalize`),
+      adminNode("p", "admin-market-id", `Market ${item.marketId}`),
+      adminNode(
+        "p",
+        "admin-dispute-reason",
+        item.disputeStatus === "upheld"
+          ? `Dispute upheld · final outcome ${item.disputeDecisionOutcome}`
+          : item.disputeStatus === "rejected"
+            ? `Dispute rejected · original proposal ${item.proposalOutcome} stands`
+            : `Dispute window ended · proposal ${item.proposalOutcome}`
+      )
+    );
+    if (item.proposalOutcome === "VOID" || item.disputeDecisionOutcome === "VOID") {
+      card.append(
+        adminNode(
+          "p",
+          "admin-warning",
+          "A VOID settlement uses the market's existing cancellation policy."
+        )
+      );
+    }
+    const attempt = adminState.finalizationAttempts.get(item.marketId);
+    if (attempt?.error) {
+      const error = adminNode("p", "admin-error", attempt.error);
+      error.setAttribute("role", "alert");
+      card.append(error);
+    }
+    const button = adminNode(
+      "button",
+      "primary-button",
+      attempt ? "Retry same finalization" : "Finalize and settle"
+    );
+    button.type = "button";
+    button.disabled =
+      Boolean(attempt?.loading) ||
+      Boolean(
+        adminState.activeFinalizationId &&
+          adminState.activeFinalizationId !== item.marketId
+      ) ||
+      adminState.loading;
+    button.addEventListener("click", () => {
+      void finalizeAdminMarket(item.marketId);
+    });
+    card.append(button);
+    section.append(card);
+  }
+  if (adminState.finalizationQueueNextCursor) {
+    const more = adminNode("button", "secondary-button", "Load more finalizations");
+    more.type = "button";
+    more.disabled = adminState.loading;
+    more.addEventListener("click", () => void loadMoreFinalizationQueue());
+    section.append(more);
+  }
+  container.append(section);
+}
+
+async function loadMoreFinalizationQueue() {
+  const cursor = adminState.finalizationQueueNextCursor;
+  if (!cursor || adminState.loading) {
+    return;
+  }
+  try {
+    const page = await requestJson(
+      `/v1/admin/finalization-queue?limit=100&cursor=${encodeURIComponent(cursor)}`
+    );
+    adminState.finalizationQueue.push(...page.items);
+    adminState.finalizationQueueNextCursor = page.nextCursor ?? null;
+    adminState.finalizationQueueError = "";
+  } catch (error) {
+    adminState.finalizationQueueError = adminSafeError(error);
+  }
+  renderAdminContent();
+}
+
+async function finalizeAdminMarket(marketId) {
+  if (
+    adminState.activeFinalizationId &&
+    adminState.activeFinalizationId !== marketId
+  ) {
+    return;
+  }
+  const attempt =
+    adminState.finalizationAttempts.get(marketId) ?? {
+      idempotencyKey: newAdminIdempotencyKey(),
+      loading: false,
+      error: "",
+    };
+  if (attempt.loading) {
+    return;
+  }
+  adminState.finalizationAttempts.set(marketId, attempt);
+  attempt.loading = true;
+  attempt.error = "";
+  adminState.activeFinalizationId = marketId;
+  renderAdminContent();
+  try {
+    const result = await requestJson(
+      `/v1/markets/${encodeURIComponent(marketId)}/finalize`,
+      adminRequestOptions({}, attempt.idempotencyKey)
+    );
+    adminState.finalizationAttempts.delete(marketId);
+    adminState.notice =
+      `Market finalized as ${result.resolution} and settled at ${formatCents(result.settlement.settlementPriceCents)} per YES share.`;
+    await loadAdminData();
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(`/login?next=${encodeURIComponent("/admin")}`);
+      return;
+    }
+    attempt.loading = false;
+    attempt.error = adminSafeError(error);
+  } finally {
+    adminState.activeFinalizationId = null;
+    renderAdminContent();
+  }
+}
+
 function renderAdminQueue(container) {
   const section = adminSection("Resolution queue", "Markets currently waiting on a resolution proposal, dispute decision, or dispute window.");
   if (adminState.queueError) {
@@ -2217,6 +2897,7 @@ function renderDetailFrame(user) {
           <nav class="app-nav" aria-label="Main navigation">
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
+            <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
           </nav>
         </div>
@@ -4181,6 +4862,10 @@ async function initializePage() {
       );
       if (window.location.pathname === "/portfolio") {
         renderPortfolioPage(me.user);
+        return;
+      }
+      if (window.location.pathname === "/kyc") {
+        renderKycPage(me.user, me.profile);
         return;
       }
       if (window.location.pathname === "/admin") {
