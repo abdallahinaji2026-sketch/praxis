@@ -2938,17 +2938,26 @@ function renderDetailFrame(user) {
               <strong id="detail-probability" class="detail-probability">—</strong>
               <p id="detail-probability-source" class="detail-probability-source"></p>
               <div id="detail-price-bar" class="detail-price-bar" role="img"></div>
-              <div class="detail-outcome-prices">
-                <span id="detail-yes-price" class="yes-price"></span>
-                <span id="detail-no-price" class="no-price"></span>
+              <div id="detail-price-shortcuts" class="detail-outcome-prices" role="group" aria-label="Prefill an order at the market estimate">
+                <button id="detail-yes-price" class="price-button price-button-yes" type="button" data-price-outcome="YES" hidden>
+                  <span class="price-button-label">Buy YES</span>
+                  <span class="price-button-value" data-price-value></span>
+                  <span class="price-button-meta">Prefill order</span>
+                </button>
+                <button id="detail-no-price" class="price-button price-button-no" type="button" data-price-outcome="NO" hidden>
+                  <span class="price-button-label">Buy NO</span>
+                  <span class="price-button-value" data-price-value></span>
+                  <span class="price-button-meta">Prefill order</span>
+                </button>
               </div>
+              <p id="detail-quick-pick-status" class="detail-price-hint" role="status" aria-live="polite">Pick an outcome to prefill the order ticket.</p>
               <p id="detail-no-price-message" class="detail-no-price-message" hidden></p>
             </div>
           </section>
           <section id="detail-status-strip" class="detail-status-strip" aria-label="Market status"></section>
           <div class="detail-data-grid">
             <div class="detail-data-column">
-              <section class="detail-panel" aria-labelledby="detail-chart-title">
+              <section class="detail-panel detail-chart-panel" aria-labelledby="detail-chart-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-chart-title">YES price history</h2>
                   <div id="detail-history-ranges" class="detail-range-controls" role="group" aria-label="Chart range">
@@ -2960,14 +2969,14 @@ function renderDetailFrame(user) {
                 </div>
                 <div id="detail-history-content" class="detail-chart-content" aria-live="polite"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-book-title">
+              <section class="detail-panel detail-book-panel" aria-labelledby="detail-book-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-book-title">Order book</h2>
                   <span class="detail-panel-note">Open limit orders · PLAY market</span>
                 </div>
                 <div id="detail-book-content"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-trades-title">
+              <section class="detail-panel detail-trades-panel" aria-labelledby="detail-trades-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-trades-title">Executed trades</h2>
                   <span class="detail-panel-note">Prices shown as YES probability</span>
@@ -3028,17 +3037,17 @@ function renderDetailFrame(user) {
                   <button id="detail-place-order" class="primary-button order-ticket-submit" type="button">Place limit order</button>
                 </section>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-open-orders-title">
+              <section class="detail-panel detail-open-orders-panel" aria-labelledby="detail-open-orders-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-open-orders-title">Your open orders</h2>
                 </div>
                 <div id="detail-open-orders-content"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-rules-title">
+              <section class="detail-panel detail-rules-panel" aria-labelledby="detail-rules-title">
                 <h2 id="detail-rules-title">Rules and sources</h2>
                 <div id="detail-rules-content"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-lifecycle-title">
+              <section class="detail-panel detail-lifecycle-panel" aria-labelledby="detail-lifecycle-title">
                 <h2 id="detail-lifecycle-title">Resolution timeline</h2>
                 <div id="detail-lifecycle-content"></div>
               </section>
@@ -3058,6 +3067,9 @@ function renderDetailFrame(user) {
   document
     .querySelector("#detail-ticket-outcome")
     .addEventListener("click", handleTicketOutcomeClick);
+  document
+    .querySelector("#detail-price-shortcuts")
+    .addEventListener("click", handleDetailPriceShortcut);
   document
     .querySelector("#detail-ticket-price")
     .addEventListener("input", invalidateTicketQuote);
@@ -3248,6 +3260,47 @@ function handleTicketOutcomeClick(event) {
   renderDetailOrderTicket();
 }
 
+function detailPriceCents(outcome) {
+  const detail = marketDetailState.resources.detail.data;
+  const bps = detail?.pricing?.impliedProbabilityBps;
+  if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) {
+    return null;
+  }
+  const yesCents = Math.round(bps / 100);
+  return outcome === "YES" ? yesCents : 100 - yesCents;
+}
+
+function handleDetailPriceShortcut(event) {
+  const button = event.target.closest("button[data-price-outcome]");
+  if (!button || button.disabled) {
+    return;
+  }
+  const ticket = marketDetailState.ticket;
+  const detail = marketDetailState.resources.detail.data;
+  if (
+    !detail ||
+    detail.status !== "open" ||
+    ticket.submission ||
+    ticket.quoteLoading ||
+    ticket.submitLoading
+  ) {
+    return;
+  }
+  const outcome = button.dataset.priceOutcome;
+  const cents = detailPriceCents(outcome);
+  if ((outcome !== "YES" && outcome !== "NO") || cents === null) {
+    return;
+  }
+  ticket.side = "buy";
+  ticket.outcome = outcome;
+  document.querySelector("#detail-ticket-price").value = String(cents);
+  invalidateTicketQuote();
+  const quickPickStatus = document.querySelector("#detail-quick-pick-status");
+  if (quickPickStatus) {
+    quickPickStatus.textContent = `Ticket set to Buy ${outcome} at ${cents}¢. Add a budget, then get a quote to review.`;
+  }
+}
+
 function handleTicketBudgetClick(event) {
   const button = event.target.closest("button[data-budget]");
   if (!button || marketDetailState.ticket.submission) {
@@ -3314,6 +3367,19 @@ function renderDetailOrderTicket() {
     ".order-ticket-chips button[data-budget]"
   )) {
     button.disabled = !open || editingLocked || ticket.side !== "buy";
+  }
+  for (const button of document.querySelectorAll(
+    "#detail-price-shortcuts button[data-price-outcome]"
+  )) {
+    const cents = detailPriceCents(button.dataset.priceOutcome);
+    button.disabled = !open || editingLocked || cents === null;
+    button.classList.toggle(
+      "is-selected",
+      cents !== null &&
+        ticket.side === "buy" &&
+        ticket.outcome === button.dataset.priceOutcome &&
+        ticket.priceCents === String(cents)
+    );
   }
 
   const quoteButton = document.querySelector("#detail-get-quote");
@@ -3829,6 +3895,7 @@ function renderDetailOverview() {
   const priceBar = document.querySelector("#detail-price-bar");
   const yesPrice = document.querySelector("#detail-yes-price");
   const noPrice = document.querySelector("#detail-no-price");
+  const quickPickStatus = document.querySelector("#detail-quick-pick-status");
   const noPriceMessage = document.querySelector("#detail-no-price-message");
   probability.textContent = hasPrice
     ? `${new Intl.NumberFormat(undefined, {
@@ -3858,18 +3925,38 @@ function renderDetailOverview() {
       "aria-label",
       `YES ${yesCents} cents, NO ${noCents} cents`
     );
-    yesPrice.textContent = `YES ${yesCents}¢`;
-    noPrice.textContent = `NO ${noCents}¢`;
+    yesPrice.querySelector("[data-price-value]").textContent = `${yesCents}¢`;
+    noPrice.querySelector("[data-price-value]").textContent = `${noCents}¢`;
+    yesPrice.setAttribute(
+      "aria-label",
+      `Buy YES at ${yesCents} cents and prefill the order ticket`
+    );
+    noPrice.setAttribute(
+      "aria-label",
+      `Buy NO at ${noCents} cents and prefill the order ticket`
+    );
+    yesPrice.dataset.priceCents = String(yesCents);
+    noPrice.dataset.priceCents = String(noCents);
     yesPrice.hidden = false;
     noPrice.hidden = false;
     noPriceMessage.hidden = true;
+    if (quickPickStatus && quickPickStatus.dataset.emptyPrice === "true") {
+      quickPickStatus.dataset.emptyPrice = "false";
+      quickPickStatus.textContent = "Pick an outcome to prefill the order ticket.";
+    }
   } else {
     priceBar.replaceChildren();
     priceBar.removeAttribute("aria-label");
     yesPrice.hidden = true;
     noPrice.hidden = true;
+    delete yesPrice.dataset.priceCents;
+    delete noPrice.dataset.priceCents;
     noPriceMessage.textContent = "No price yet";
     noPriceMessage.hidden = false;
+    if (quickPickStatus) {
+      quickPickStatus.dataset.emptyPrice = "true";
+      quickPickStatus.textContent = "No reliable price to prefill the order ticket.";
+    }
   }
 }
 
@@ -3879,7 +3966,16 @@ function renderDetailStatus() {
   const strip = document.querySelector("#detail-status-strip");
   strip.replaceChildren();
   if (!detail) {
+    delete strip.dataset.status;
+    delete strip.dataset.dispute;
     return;
+  }
+  const dispute = lifecycle?.dispute;
+  strip.dataset.status = detail.status;
+  if (dispute?.status === "open") {
+    strip.dataset.dispute = "open";
+  } else {
+    delete strip.dataset.dispute;
   }
   const voided = detail.status === "voided" || detail.resolution === "VOID";
   const statusLabel = voided
@@ -3892,7 +3988,6 @@ function renderDetailStatus() {
   );
   strip.append(statusBadge);
 
-  const dispute = lifecycle?.dispute;
   if (dispute) {
     const disputeLabel =
       dispute.status === "open" ? "Disputed" : `Dispute ${dispute.status}`;
