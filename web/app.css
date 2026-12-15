@@ -941,7 +941,9 @@ select.admin-control {
     "prices prices"
     "meta meta";
   grid-template-columns: minmax(0, 1.2fr) minmax(7rem, 0.8fr);
+  grid-template-rows: auto 1fr auto auto;
   align-items: start;
+  align-content: stretch;
   gap: 0.85rem 1rem;
   padding: 1.35rem;
   border: 1px solid var(--border);
@@ -1114,6 +1116,27 @@ select.admin-control {
   color: var(--muted);
   font-weight: 550;
   transition: color 140ms var(--ease);
+}
+
+.market-card-book {
+  flex: 1 1 100%;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.market-card-change {
+  color: var(--muted);
+  font-size: 0.66rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
+}
+
+.market-card-change.is-positive {
+  color: var(--accent);
+}
+
+.market-card-change.is-negative {
+  color: var(--danger);
 }
 
 .market-card:hover .market-card-link-hint {

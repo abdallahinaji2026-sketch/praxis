@@ -16,6 +16,7 @@ const marketState = {
   search: "",
   category: "",
   sort: "recent",
+  marketStatusFilter: "all",
   nextCursor: null,
   loading: true,
   loadingMore: false,
@@ -26,7 +27,14 @@ const marketState = {
   walletError: "",
   requestId: 0,
   marketsController: null,
+  popstateHandler: null,
 };
+const marketSortOptions = new Set([
+  "recent",
+  "closing_soon",
+  "volume_24h",
+  "symbol",
+]);
 const marketDetailState = {
   marketId: "",
   user: null,
@@ -557,8 +565,12 @@ function renderMarketCard(market) {
 
   const prices = document.createElement("div");
   prices.className = `market-card-prices${hasPrice ? "" : " has-no-price"}`;
+  let accessiblePrices = "No reliable market estimate.";
   if (hasPrice) {
     const yesCents = Math.round(basisPoints / 100);
+    accessiblePrices = `Market estimate ${new Intl.NumberFormat(undefined, {
+      maximumFractionDigits: 1,
+    }).format(basisPoints / 100)}%. YES ${yesCents} cents, NO ${100 - yesCents} cents.`;
     const yes = createTextElement("span", "yes-price");
     yes.append(
       createTextElement("span", "card-price-label", "YES"),
@@ -577,6 +589,33 @@ function renderMarketCard(market) {
   const meta = document.createElement("div");
   meta.className = "market-meta";
   const volume = market.pricing?.volume24hCents;
+  const bestBidCents = market.pricing?.bestBidCents;
+  const bestAskCents = market.pricing?.bestAskCents;
+  const spreadCents = market.pricing?.spreadCents;
+  let accessibleBook = "";
+  if (Number.isInteger(bestBidCents) || Number.isInteger(bestAskCents)) {
+    const bookContext = createTextElement("span", "market-card-book");
+    const bidLabel = Number.isInteger(bestBidCents)
+      ? `bid ${formatCents(bestBidCents)}`
+      : "bid unavailable";
+    const askLabel = Number.isInteger(bestAskCents)
+      ? `ask ${formatCents(bestAskCents)}`
+      : "ask unavailable";
+    bookContext.textContent = `YES book · ${bidLabel} · ${askLabel}${Number.isInteger(spreadCents) ? ` · spread ${formatCents(spreadCents)}` : ""}`;
+    accessibleBook = `${bidLabel}, ${askLabel}${Number.isInteger(spreadCents) ? `, spread ${formatCents(spreadCents)}` : ""}.`;
+    meta.append(bookContext);
+  }
+  const change24hBps = market.pricing?.change24hBps;
+  if (Number.isInteger(change24hBps)) {
+    const changePoints = change24hBps / 100;
+    const sign = changePoints > 0 ? "+" : changePoints < 0 ? "−" : "";
+    const change = createTextElement(
+      "span",
+      `market-card-change${changePoints > 0 ? " is-positive" : changePoints < 0 ? " is-negative" : ""}`,
+      `24h ${sign}${Math.abs(changePoints).toFixed(1)} pp`
+    );
+    probability.append(change);
+  }
   meta.append(
     createTextElement(
       "span",
@@ -594,6 +633,10 @@ function renderMarketCard(market) {
   );
 
   link.append(top, title, probability, prices, meta);
+  link.setAttribute(
+    "aria-label",
+    `${market.question || market.symbol}. ${accessiblePrices} ${accessibleBook} Open market details.`
+  );
   return link;
 }
 
@@ -699,6 +742,11 @@ async function loadMarkets({ append = false } = {}) {
   if (marketState.category) {
     query.set("category", marketState.category);
   }
+  if (marketState.marketStatusFilter === "open") {
+    query.set("status", "open");
+  } else if (marketState.marketStatusFilter === "history") {
+    query.set("status", "resolved,voided");
+  }
   if (append && marketState.nextCursor) {
     query.set("cursor", marketState.nextCursor);
   }
@@ -760,7 +808,78 @@ async function loadWallet() {
   renderWallet();
 }
 
-function setMarketSearch(value) {
+function readMarketFiltersFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const rawCategory = (params.get("category") ?? "").trim().toLowerCase();
+  const category = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(rawCategory)
+    ? rawCategory
+    : "";
+  const requestedSort = params.get("sort") === "volume"
+    ? "volume_24h"
+    : params.get("sort") ?? "";
+  const requestedStatus = params.get("status") ?? "";
+  return {
+    search: (params.get("q") ?? "").trim().slice(0, 100),
+    category,
+    sort: marketSortOptions.has(requestedSort) ? requestedSort : "recent",
+    marketStatusFilter:
+      requestedStatus === "open" || requestedStatus === "history"
+        ? requestedStatus
+        : "all",
+  };
+}
+
+function syncMarketFiltersToUrl(mode = "replace") {
+  const url = new URL(window.location.href);
+  if (marketState.search) {
+    url.searchParams.set("q", marketState.search);
+  } else {
+    url.searchParams.delete("q");
+  }
+  if (marketState.category) {
+    url.searchParams.set("category", marketState.category);
+  } else {
+    url.searchParams.delete("category");
+  }
+  if (marketState.sort !== "recent") {
+    url.searchParams.set("sort", marketState.sort);
+  } else {
+    url.searchParams.delete("sort");
+  }
+  if (marketState.marketStatusFilter !== "all") {
+    url.searchParams.set("status", marketState.marketStatusFilter);
+  } else {
+    url.searchParams.delete("status");
+  }
+  const relativeUrl = `${url.pathname}${url.search}${url.hash}`;
+  if (mode === "push") {
+    window.history.pushState(null, "", relativeUrl);
+  } else {
+    window.history.replaceState(null, "", relativeUrl);
+  }
+}
+
+function applyMarketFiltersFromUrl() {
+  Object.assign(marketState, readMarketFiltersFromUrl());
+  for (const selector of ["#market-search-input", "#market-search-mobile-input"]) {
+    const input = document.querySelector(selector);
+    if (input) {
+      input.value = marketState.search;
+    }
+  }
+  const sort = document.querySelector("#market-sort");
+  if (sort) {
+    sort.value = marketState.sort;
+  }
+  const statusFilter = document.querySelector("#market-status-filter");
+  if (statusFilter) {
+    statusFilter.value = marketState.marketStatusFilter;
+  }
+  renderCategoryFilters();
+  void loadMarkets();
+}
+
+function setMarketSearch(value, historyMode = "replace") {
   marketState.search = value.trim().slice(0, 100);
   for (const selector of ["#market-search-input", "#market-search-mobile-input"]) {
     const input = document.querySelector(selector);
@@ -768,6 +887,7 @@ function setMarketSearch(value) {
       input.value = marketState.search;
     }
   }
+  syncMarketFiltersToUrl(historyMode);
   void loadMarkets();
 }
 
@@ -775,9 +895,7 @@ function renderMarketList(user) {
   marketState.user = user;
   marketState.markets = [];
   marketState.categories = [];
-  marketState.search = "";
-  marketState.category = "";
-  marketState.sort = "recent";
+  Object.assign(marketState, readMarketFiltersFromUrl());
   marketState.nextCursor = null;
   marketState.error = "";
   marketState.moreError = "";
@@ -837,6 +955,14 @@ function renderMarketList(user) {
               <option value="symbol">Alphabetical</option>
             </select>
           </label>
+          <label class="sort-control" for="market-status-filter">
+            <span>Markets</span>
+            <select id="market-status-filter">
+              <option value="all">All markets</option>
+              <option value="open">Open markets</option>
+              <option value="history">Resolved &amp; voided</option>
+            </select>
+          </label>
         </div>
         <div id="category-filters" class="category-filters" role="group" aria-label="Filter by category"></div>
         <p id="category-error" class="category-error" role="status" hidden></p>
@@ -848,6 +974,16 @@ function renderMarketList(user) {
 
   document.querySelector("#account-handle").textContent = user.handle;
   document.querySelector("#logout").addEventListener("click", () => void logout());
+  if (marketState.popstateHandler) {
+    window.removeEventListener("popstate", marketState.popstateHandler);
+  }
+  marketState.popstateHandler = applyMarketFiltersFromUrl;
+  window.addEventListener("popstate", marketState.popstateHandler);
+  document.querySelector("#market-search-input").value = marketState.search;
+  document.querySelector("#market-search-mobile-input").value = marketState.search;
+  document.querySelector("#market-sort").value = marketState.sort;
+  document.querySelector("#market-status-filter").value =
+    marketState.marketStatusFilter;
   let searchTimer;
   for (const [formSelector, inputSelector] of [
     ["#market-search", "#market-search-input"],
@@ -861,7 +997,7 @@ function renderMarketList(user) {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       clearTimeout(searchTimer);
-      setMarketSearch(input.value);
+      setMarketSearch(input.value, "push");
     });
     input.addEventListener("input", () => {
       clearTimeout(searchTimer);
@@ -874,13 +1010,22 @@ function renderMarketList(user) {
       return;
     }
     marketState.category = button.dataset.category;
+    syncMarketFiltersToUrl("push");
     renderCategoryFilters();
     void loadMarkets();
   });
   document.querySelector("#market-sort").addEventListener("change", (event) => {
     marketState.sort = event.currentTarget.value;
+    syncMarketFiltersToUrl("push");
     void loadMarkets();
   });
+  document
+    .querySelector("#market-status-filter")
+    .addEventListener("change", (event) => {
+      marketState.marketStatusFilter = event.currentTarget.value;
+      syncMarketFiltersToUrl("push");
+      void loadMarkets();
+    });
   renderCategoryFilters();
   renderWallet();
   renderMarketResults();
