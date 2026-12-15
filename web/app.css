@@ -1855,9 +1855,9 @@ select.admin-control {
 /* ---------- Order ticket ---------- */
 
 .order-ticket-panel {
-  border-color: rgba(255, 255, 255, 0.125);
+  border-color: rgba(102, 227, 180, 0.18);
   background:
-    linear-gradient(180deg, rgba(102, 227, 180, 0.03), transparent 8rem),
+    linear-gradient(180deg, rgba(102, 227, 180, 0.055), transparent 10rem),
     var(--surface);
 }
 
@@ -1869,8 +1869,8 @@ select.admin-control {
 
 .order-ticket-panel > h2 {
   margin-bottom: 0.45rem;
-  font-size: 1.02rem;
-  letter-spacing: -0.015em;
+  font-size: 1.08rem;
+  letter-spacing: -0.025em;
 }
 
 .order-ticket-intro {
@@ -1883,7 +1883,8 @@ select.admin-control {
 .order-ticket-controls {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.5rem;
+  gap: 0.6rem;
+  margin: 1.05rem 0 0.2rem;
 }
 
 .order-ticket-toggle {
@@ -1892,7 +1893,7 @@ select.admin-control {
   gap: 2px;
   padding: 3px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 11px;
   background: var(--bg-elevated);
 }
 
@@ -1934,9 +1935,9 @@ select.admin-control {
 }
 
 #detail-ticket-outcome button[data-outcome="NO"][aria-pressed="true"] {
-  background: var(--ivory-soft);
-  box-shadow: inset 0 0 0 1px rgba(236, 231, 219, 0.24);
-  color: var(--ivory);
+  background: rgba(255, 255, 255, 0.075);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+  color: var(--text);
 }
 
 .order-ticket-field {
