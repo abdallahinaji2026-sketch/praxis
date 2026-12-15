@@ -17,6 +17,10 @@ import { grantRole } from "./m3-helpers.js";
 const SESSION_COOKIE = "__Host-praxis_session";
 const BROWSER_ORIGIN = "http://localhost:3000";
 
+function normalizeLineEndings(value: string): string {
+  return value.replace(/\r\n?/g, "\n");
+}
+
 let appPool: Pool;
 let ownerPool: Pool;
 
@@ -234,7 +238,9 @@ describe("M6 protected web shell", () => {
       expect(ticketModule.headers["content-type"]).toContain("text/javascript");
       expect(verifierModule.headers["content-type"]).toContain("text/javascript");
       expect(ticketModule.body).toContain("parsePlayAmountCents");
-      expect(verifierModule.body).toBe(generatedVerifier);
+      expect(normalizeLineEndings(verifierModule.body)).toBe(
+        normalizeLineEndings(generatedVerifier)
+      );
       expect(script.body).toContain("./public-log-verifier.js");
       expect(style.headers["content-type"]).toContain("text/css");
       expect(login.body).toContain("PLAY MONEY — no cash value");
