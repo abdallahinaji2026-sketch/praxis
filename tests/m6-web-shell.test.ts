@@ -38,6 +38,27 @@ function makeServer() {
   });
 }
 
+async function readAppFunctions(): Promise<Map<string, string>> {
+  const appSource = await readFile(
+    path.join(process.cwd(), "web", "app.js"),
+    "utf8"
+  );
+  const sourceFile = ts.createSourceFile(
+    "app.js",
+    appSource,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS
+  );
+  const functions = new Map<string, string>();
+  for (const statement of sourceFile.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name) {
+      functions.set(statement.name.text, statement.getText(sourceFile));
+    }
+  }
+  return functions;
+}
+
 describe("M6 protected web shell", () => {
   it.each([
     "/",
@@ -272,6 +293,233 @@ describe("M6 protected web shell", () => {
     expect(() =>
       vm.runInNewContext(program, { document: { cookie: "" } })
     ).toThrow("The security check is missing");
+  });
+
+  it("returns to /kyc after login when the protected page redirected there", async () => {
+    const appSource = await readFile(
+      path.join(process.cwd(), "web", "app.js"),
+      "utf8"
+    );
+    const sourceFile = ts.createSourceFile(
+      "app.js",
+      appSource,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.JS
+    );
+    const functions = new Map<string, string>();
+    for (const statement of sourceFile.statements) {
+      if (ts.isFunctionDeclaration(statement) && statement.name) {
+        functions.set(statement.name.text, statement.getText(sourceFile));
+      }
+    }
+    const safeNextPath = functions.get("safeNextPath");
+    expect(safeNextPath).toBeTruthy();
+
+    const resolveNext = (search: string) =>
+      vm.runInNewContext(
+        `${safeNextPath}\nsafeNextPath()`,
+        {
+          URL,
+          URLSearchParams,
+          window: {
+            location: {
+              origin: "http://localhost:3000",
+              search,
+            },
+          },
+        }
+      );
+
+    expect(resolveNext("?next=%2Fkyc")).toBe("/kyc");
+    expect(resolveNext("?next=%2Fportfolio")).toBe("/portfolio");
+    expect(resolveNext("?next=%2F%2Fevil.example")).toBe("/");
+    expect(resolveNext("?next=%2Fkyc%3Ffoo%3Dbar")).toBe("/");
+  });
+
+  it("enables the admin close submit after selecting an open market", async () => {
+    const functions = await readAppFunctions();
+    const renderAdminClose = functions.get("renderAdminClose");
+    expect(renderAdminClose).toBeTruthy();
+
+    const program = `
+      class FakeElement {
+        constructor(tag, className = "", text = "") {
+          this.tagName = tag.toUpperCase();
+          this.className = className;
+          this.textContent = text;
+          this.children = [];
+          this.listeners = {};
+          this.disabled = false;
+          this.value = "";
+          this.type = "";
+        }
+        append(...nodes) {
+          this.children.push(...nodes);
+        }
+        addEventListener(type, handler) {
+          (this.listeners[type] ??= []).push(handler);
+        }
+        querySelector(selector) {
+          for (const child of this.children) {
+            if (
+              selector === 'button[type="submit"]' &&
+              child.tagName === "BUTTON" &&
+              child.type === "submit"
+            ) {
+              return child;
+            }
+            const nested = child.querySelector(selector);
+            if (nested) return nested;
+          }
+          return null;
+        }
+      }
+      function findByTag(node, tag) {
+        if (node.tagName === tag) return node;
+        for (const child of node.children) {
+          const found = findByTag(child, tag);
+          if (found) return found;
+        }
+        return null;
+      }
+      function adminSection() {
+        return new FakeElement("section");
+      }
+      function adminNode(tag, className, text) {
+        return new FakeElement(tag, className, text);
+      }
+      function adminSelect(name, _options, selected) {
+        const select = new FakeElement("select");
+        select.name = name;
+        if (selected) select.value = selected;
+        return select;
+      }
+      function adminField(_label, control) {
+        const field = new FakeElement("label");
+        field.append(control);
+        return field;
+      }
+      function renderAdminContent() {}
+      function submitAdminClose() {}
+      const adminState = {
+        markets: [
+          {
+            marketId: "market-1",
+            symbol: "MKT_ONE",
+            question: "Open market one?",
+            status: "open",
+          },
+        ],
+        closeMarketId: "",
+        closeAttempt: null,
+      };
+      ${renderAdminClose}
+      const container = new FakeElement("div");
+      renderAdminClose(container);
+      const select = findByTag(container, "SELECT");
+      const submit = findByTag(container, "BUTTON");
+      const initialDisabled = submit.disabled;
+      select.value = "market-1";
+      select.listeners.change[0]();
+      const afterSelectDisabled = submit.disabled;
+      select.value = "";
+      select.listeners.change[0]();
+      const afterClearDisabled = submit.disabled;
+      JSON.stringify({ initialDisabled, afterSelectDisabled, afterClearDisabled });
+    `;
+
+    expect(JSON.parse(vm.runInNewContext(program, {}))).toEqual({
+      initialDisabled: true,
+      afterSelectDisabled: false,
+      afterClearDisabled: true,
+    });
+  });
+
+  it("uses each M6 page's own logout button id", async () => {
+    const functions = await readAppFunctions();
+    const logout = functions.get("logout");
+    expect(logout).toBeTruthy();
+
+    const pageLogoutIds = [
+      "logout",
+      "detail-logout",
+      "portfolio-logout",
+      "kyc-logout",
+      "admin-logout",
+      "public-log-logout",
+    ];
+    const program = `
+      const csrfCookieName = "__Host-praxis_csrf";
+      function readCookie(name) {
+        return name === csrfCookieName ? "csrf-token" : "";
+      }
+      const requests = [];
+      async function requestJson(url, options) {
+        requests.push({ url, options });
+        return { revoked: true };
+      }
+      const replacements = [];
+      const window = {
+        location: { replace: (target) => replacements.push(target) },
+      };
+      const document = {
+        querySelector(selector) {
+          const ids = selector.split(",").map((part) => part.trim());
+          return ids.includes("#" + globalThis.currentLogoutId)
+            ? globalThis.currentButton
+            : null;
+        },
+        createElement() {
+          throw new Error("unexpected error path");
+        },
+      };
+      ${logout}
+      async function runCases(ids) {
+        const outcomes = [];
+        for (const id of ids) {
+          globalThis.currentLogoutId = id;
+          globalThis.currentButton = {
+            disabled: false,
+            textContent: "Log out",
+            parentElement: { append() {} },
+          };
+          replacements.length = 0;
+          const before = requests.length;
+          await logout();
+          outcomes.push({
+            id,
+            disabled: globalThis.currentButton.disabled,
+            textContent: globalThis.currentButton.textContent,
+            replacements: [...replacements],
+            requests: requests.slice(before).map(({ url, options }) => ({
+              url,
+              method: options.method,
+              csrf: options.headers["x-csrf-token"],
+            })),
+          });
+        }
+        return outcomes;
+      }
+      runCases(${JSON.stringify(pageLogoutIds)});
+    `;
+
+    const outcomes = await vm.runInNewContext(program, {});
+    expect(outcomes).toEqual(
+      pageLogoutIds.map((id) => ({
+        id,
+        disabled: true,
+        textContent: "Logging out…",
+        replacements: ["/login"],
+        requests: [
+          {
+            url: "/v1/auth/revoke",
+            method: "POST",
+            csrf: "csrf-token",
+          },
+        ],
+      }))
+    );
   });
 
   it("offers emergency VOID only for market states accepted by the lifecycle", async () => {

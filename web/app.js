@@ -199,6 +199,7 @@ function safeNextPath() {
     if (
       target.pathname === "/" ||
       target.pathname === "/portfolio" ||
+      target.pathname === "/kyc" ||
       target.pathname === "/log" ||
       target.pathname === "/admin" ||
       /^\/markets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/log$/i.test(
@@ -2108,6 +2109,13 @@ function renderAdminClose(container) {
     if (attempt && market.value !== attempt.marketId) {
       adminState.closeAttempt = null;
       renderAdminContent();
+      return;
+    }
+    if (!attempt) {
+      const submit = form.querySelector('button[type="submit"]');
+      if (submit) {
+        submit.disabled = openMarkets.length === 0 || !market.value;
+      }
     }
   });
   form.append(adminField("Market", market));
@@ -4781,7 +4789,9 @@ function startMarketDetail(user, marketId) {
 }
 
 async function logout() {
-  const button = document.querySelector("#logout, #detail-logout");
+  const button = document.querySelector(
+    "#logout, #detail-logout, #portfolio-logout, #kyc-logout, #admin-logout, #public-log-logout"
+  );
   button.disabled = true;
   button.textContent = "Logging out…";
   try {
