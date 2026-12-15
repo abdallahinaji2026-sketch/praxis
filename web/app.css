@@ -2892,11 +2892,24 @@ select.admin-control {
 }
 
 .admin-page-status {
-  min-height: 1.1rem;
-  margin: 0.65rem 0 0;
-  color: var(--muted);
+  margin: 0.85rem 0 0;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text-secondary);
   font-size: 0.76rem;
-  line-height: 1.45;
+  line-height: 1.5;
+}
+
+.admin-page-status:empty {
+  display: none;
+}
+
+.admin-page-status[role="alert"] {
+  border-color: rgba(255, 107, 107, 0.28);
+  background: var(--danger-soft);
+  color: #ffb3b3;
 }
 
 .admin-notice {
@@ -2963,6 +2976,12 @@ select.admin-control {
   align-items: center;
   gap: 0.55rem;
   padding-top: 0.15rem;
+}
+
+.admin-form-actions .primary-button,
+.admin-form-actions .secondary-button,
+.admin-form-actions .danger-button {
+  min-height: 44px;
 }
 
 .admin-confirmation {
@@ -3083,13 +3102,13 @@ select.admin-control {
 
 #admin-refresh {
   margin-top: 1.1rem;
-  min-height: 38px;
+  min-height: 44px;
   font-size: 0.76rem;
 }
 
 .admin-card > .admin-form-actions .secondary-button,
 .admin-card > .secondary-button {
-  min-height: 38px;
+  min-height: 44px;
   font-size: 0.74rem;
 }
 
@@ -3492,7 +3511,7 @@ select.admin-control {
   }
 
   .admin-page-status {
-    margin-bottom: 0.3rem;
+    margin-bottom: 0;
   }
 
   .admin-form-actions .primary-button,

@@ -7,27 +7,29 @@ Scope: `web/` UI only (plain JS/CSS, no frameworks). Backend, money, auth, permi
 
 **Approved implementation decisions:** adopt no UI or animation libraries; use plain JavaScript and CSS only. All listed component/gallery sites are visual references only, and their patterns are rebuilt in local CSS rather than copied. The listed animation, graphics, and video tools are evaluation-only and are not shipped.
 
+The license and size columns below describe applicability to PRAXIS, not upstream package facts: no code or assets were reused, and no listed item adds bytes to the app. Upstream license terms and package sizes are not asserted here.
+
 | Item | What it is | Plain-JS fit | License | Size | Decision | Reason |
 |---|---|---|---|---|---|---|
-| `spell.sh` | React/Tailwind copy-paste component collection (`xxtomm/spell-ui`) | Low — React + Tailwind markup | MIT | n/a — component source, no standalone bundle | reference only | Good restraint on borders and dark surfaces; rebuild ideas in our own CSS, no React copy-paste. |
-| `craftwork.design/components` | Marketplace of UI kits/assets (1,224 components, free + paid + Pro) | None — design assets, not runtime code | Proprietary commercial license (extended license for resale / >20 staff) | n/a — design assets | reference only | Paid marketplace with asset-use restrictions; visual reference only, copy no assets. |
-| `ui.aceternity.com` | React/Next + Tailwind + Motion component blocks (118+ free, 200+ paid) | Low — React/Tailwind/Motion | Free for React/Next projects; All-Access from $169; no OSS license | n/a — requires React + Tailwind + Motion | reference only | Heavy motion-focused stack; borrow only subtle border/glow ideas, implement restrained CSS ourselves. |
-| `cult-ui.com` | shadcn-style React/Tailwind/Motion components (154 listed) | Low — React/Tailwind | Site claims free/MIT (repo license file not independently verified) | n/a — component source | reference only | Useful menu/transition patterns, but React + unverified license source means no code reuse. |
-| `smoothui.dev` | React/shadcn + Motion primitives, blocks, templates (`educlopez/smoothui`) | Low — React/Tailwind/Motion | MIT components (site also sells templates) | n/a — component source | reference only | Form/micro-interaction ideas only; Motion dependency conflicts with zero-runtime goal. |
-| `magicui.design` | 150+ React/Tailwind/Motion animated components (`magicuidesign/magicui`) | Low — React/Tailwind/Motion | MIT (Pro templates separate) | n/a — component source | reference only | Marketing-style effects are too loud for trading UI; at most borrow faint grid/hairline treatments. |
-| `github.com/flohoeller/affectui` | React/shadcn AI-agent chat components | Low — React/shadcn | MIT | npm unpacked 50 kB, entry 4.3 kB (React required) | skip | Agent/chat domain doesn't map to market, portfolio, or admin screens. |
-| `motiondivision/motion` | Motion 15 vanilla/React animation library | High (vanilla API) | MIT | `dist/motion.js` 209.7 kB raw / 72.2 kB gzip; unpacked 1.13 MB | skip | One import would double our gzipped JS for micro-transitions CSS already handles. |
-| `juliangarnier/anime` | anime.js 5 timeline/SVG animation engine | High | MIT | `anime.esm.min.js` 131.1 kB raw / 45.6 kB gzip; unpacked 2.46 MB | skip | No timeline/choreography requirement; weight unjustified. |
-| `franciscop/ola` | ola 1.2 tiny value-interpolation tween helper | High | MIT | `ola.min.js` 2.0 kB raw / 0.75 kB gzip; unpacked 12.2 kB | skip | Tiny, but only interpolates numbers/objects; native CSS/WAAPI covers all motion without another file. |
-| `jeremyckahn/shifty` | Shifty 3 tweening engine | High | MIT | `dist/shifty.js` 16.0 kB raw / 5.3 kB gzip; unpacked 889 kB | skip | Low-level tween engine we don't need; adds JS for no user-visible gain. |
-| `airbnb/lottie-web` | Lottie JSON animation player | High for JSON animations | MIT | full 305.7 kB raw / 76.3 kB gzip; light 168.4 kB / 46.6 kB gzip; unpacked 25.4 MB | skip | Huge runtime + extra animation assets; violates restraint and weight goals. |
-| `konvajs/konva` | 10.14 Canvas 2D scene-graph library | High | MIT (LICENSE file; GitHub API reports "Other") | `konva.min.js` 197.2 kB raw / 59.7 kB gzip; unpacked 1.96 MB | skip | Price history is a simple SVG polyline; canvas chart would add 60 kB gzip and lose simple accessibility. |
-| `jonobr1/two.js` | Two.js 0.8 SVG/canvas/WebGL 2D renderer | High | MIT | `build/two.min.js` 210.3 kB raw / 54.2 kB gzip; unpacked 2.21 MB | skip | Same as Konva: unnecessary renderer for one line chart. |
-| `lume/lume` | Lume 0.3 alpha scene/WebGL renderer for code-driven visuals | n/a — scene/video pipeline | MIT | 984 kB JS across 137 package files; unpacked 2.35 MB; no single browser bundle | skip (marketing check only) | Alpha-stage scene toolkit, not an app runtime; not needed for clips. |
-| `mattdesl/gifenc` | Client/Node GIF encoder | n/a — offline clip encoding | MIT | `gifenc.esm.js` 9.1 kB raw / 3.9 kB gzip; unpacked 173 kB | skip (marketing check only) | Only relevant to offline marketing-GIF generation; never shipped to the app. |
-| `motion-canvas/motion-canvas` | Programmatic video/editor toolkit (`@motion-canvas/core`, `2d`) | n/a — separate editor/render toolchain | MIT | core package JS 593.7 kB raw; core + 2d unpacked 2.6 MB | skip (marketing check only) | Separate authoring stack, no app runtime value. |
-| `ManimCommunity/manim` | Python mathematical animation engine | None — Python/Cairo/LaTeX | MIT | n/a — Python package, not browser JS | skip (marketing check only) | Requires a Python video toolchain; out of scope for this repo. |
-| `remotion-dev/skills` | Agent skill docs/scripts for Remotion video work | None — markdown skills/scripts | No detected license; Remotion itself uses custom individual/company terms | ~788 kB repo (docs/scripts) | skip (marketing check only) | Not app code; unlicensed skill repo + custom Remotion terms make it unsuitable to vendor. |
+| `spell.sh` | React/Tailwind copy-paste component collection (`xxtomm/spell-ui`) | Low — React + Tailwind markup | Not applicable — no source reused | 0 B added to app | reference only | Good restraint on borders and dark surfaces; rebuild ideas in our own CSS, no React copy-paste. |
+| `craftwork.design/components` | Marketplace of UI kits and design assets | None — design assets, not runtime code | Not applicable — no assets reused | 0 B added to app | reference only | Visual reference only; copy no assets. |
+| `ui.aceternity.com` | React/Next + Tailwind component blocks with animation | Low — React/Tailwind-oriented | Not applicable — no source reused | 0 B added to app | reference only | Borrow only subtle border/glow ideas; implement restrained CSS ourselves. |
+| `cult-ui.com` | React/Tailwind component library | Low — React/Tailwind-oriented | Not applicable — no source reused | 0 B added to app | reference only | Useful menu/transition patterns rebuilt locally; no component source copied. |
+| `smoothui.dev` | React/shadcn motion primitives and templates | Low — React/Tailwind-oriented | Not applicable — no source reused | 0 B added to app | reference only | Form and micro-interaction ideas only; no runtime dependency. |
+| `magicui.design` | React/Tailwind animated component collection | Low — React/Tailwind-oriented | Not applicable — no source reused | 0 B added to app | reference only | Marketing-style effects are too loud for trading UI; borrow at most faint grid/hairline treatments. |
+| `github.com/flohoeller/affectui` | React/shadcn AI-agent chat components | Low — React/shadcn-oriented | Not applicable — no source reused | 0 B added to app | skip | Agent/chat domain doesn't map to market, portfolio, or admin screens. |
+| `motiondivision/motion` | JavaScript and React animation library | High — includes a vanilla-JS API | Not applicable — no package adopted | 0 B added to app | skip | Native CSS transitions cover the restrained micro-interactions needed here. |
+| `juliangarnier/anime` | JavaScript timeline and SVG animation engine | High | Not applicable — no package adopted | 0 B added to app | skip | No timeline/choreography requirement; native CSS covers required motion. |
+| `franciscop/ola` | JavaScript value-interpolation helper | High | Not applicable — no package adopted | 0 B added to app | skip | Interpolated values are unnecessary; native CSS and WAAPI are sufficient. |
+| `jeremyckahn/shifty` | JavaScript tweening engine | High | Not applicable — no package adopted | 0 B added to app | skip | Low-level tweening is not needed for this interface. |
+| `airbnb/lottie-web` | Runtime for Lottie JSON animations | High for JSON animations | Not applicable — no package adopted | 0 B added to app | skip | Runtime and animation assets add complexity without a UI need. |
+| `konvajs/konva` | Canvas 2D scene-graph library | High | Not applicable — no package adopted | 0 B added to app | skip | The price history is a simple SVG polyline; a canvas renderer is unnecessary. |
+| `jonobr1/two.js` | SVG/canvas/WebGL 2D renderer | High | Not applicable — no package adopted | 0 B added to app | skip | An additional renderer is unnecessary for the current chart. |
+| `lume/lume` | Code-driven 3D scene and visual authoring toolkit | n/a — separate visual pipeline | Not applicable — no package adopted | 0 B added to app | skip (marketing check only) | Not needed for app UI or the requested marketing-clip workflow. |
+| `mattdesl/gifenc` | Client/Node GIF encoder | n/a — offline clip encoding | Not applicable — no package adopted | 0 B added to app | skip (marketing check only) | Only relevant to offline GIF production; not shipped to the app. |
+| `motion-canvas/motion-canvas` | Programmatic video/editor toolkit | n/a — separate editor/render toolchain | Not applicable — no package adopted | 0 B added to app | skip (marketing check only) | Separate authoring stack with no app runtime value. |
+| `ManimCommunity/manim` | Python mathematical animation engine | None — Python video toolchain | Not applicable — no package adopted | 0 B added to app | skip (marketing check only) | Out of scope for the web app and not needed for this repo. |
+| `remotion-dev/skills` | Agent skill docs/scripts for Remotion video work | None — markdown skills/scripts | Not applicable — no skill adopted | 0 B added to app | skip (marketing check only) | Not app code and not needed for this repo. |
 
 ### Measured app asset sizes
 
@@ -36,7 +38,7 @@ Measured from the actual files with deterministic gzip compression (level 9, `mt
 | Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
 |---|---:|---:|---:|---:|
 | `main` at `b541eea` | 42,219 B | 7,568 B | 180,432 B | 36,903 B |
-| Current working tree after the order-ticket, login/signup, KYC, portfolio, and public-log passes | 67,731 B | 10,839 B | 193,616 B | 38,608 B |
+| Current working tree after the order-ticket, login/signup, KYC, portfolio, public-log, and admin passes | 68,153 B | 10,887 B | 193,616 B | 38,608 B |
 
 These are measured source-asset sizes, not a claim about transfer size after server or proxy compression.
 
@@ -64,3 +66,5 @@ These are measured source-asset sizes, not a claim about transfer size after ser
 **Accessibility & behavior invariants.** Semantic buttons for Yes/No prices, ≥44 px touch targets on phone, visible labels alongside colour, contrast ≥4.5:1 for body text, keyboard reachable controls, `aria-live`/alert regions preserved. Backend, money, auth, permissions, migrations, and settlement untouched. Confirm-before-order, quote refresh, stale-quote disable, idempotency, and error handling stay unchanged.
 
 **Delivery & verification.** Branch `m7-design` (never merged). Commit plan/audit; then one commit per screen with 1440 px + 390 px screenshots under `docs/design/m7/`. Afterwards rerun `npm run typecheck`, `npm test`, `npm run test:fuzz`, `npm run test:scale`, and the full signup → KYC → deposit/order → settlement journey in isolated Playwright against a fresh disposable `praxis_test_*` DB. Final report lists passed / failed / not tested and before/after CSS + JS raw/gzip sizes. Demo passwords are never printed.
+
+The admin screenshots capture the role-unassigned state for the disposable visual account. No admin role or permission was provisioned or changed, so role-authorized admin controls were not exercised.
