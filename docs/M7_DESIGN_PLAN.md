@@ -33,14 +33,15 @@ The license and size columns below describe applicability to PRAXIS, not upstrea
 
 ### Measured app asset sizes
 
-Measured from the actual files with deterministic gzip compression (level 9, `mtime=0`). The JavaScript total is the sum of the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`), each compressed independently.
+Measured from the tracked `main` files and the current `m7-design` files using Python `gzip.compress` (level 9, `mtime=0`). JavaScript totals sum the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`); each module is compressed independently before summing.
 
 | Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
 |---|---:|---:|---:|---:|
-| `main` at `b541eea` | 42,219 B | 7,568 B | 180,432 B | 36,903 B |
-| Current working tree after the order-ticket, login/signup, KYC, portfolio, public-log, and admin passes | 68,153 B | 10,887 B | 193,616 B | 38,608 B |
+| `main` at `b541eea` | 42,219 B | 7,583 B | 180,432 B | 36,870 B |
+| `m7-design` after all screen commits | 75,230 B | 11,441 B | 195,945 B | 38,990 B |
+| Change from `main` | +33,011 B | +3,858 B | +15,513 B | +2,120 B |
 
-These are measured source-asset sizes, not a claim about transfer size after server or proxy compression.
+CSS and JavaScript sizes are source-asset measurements, not transfer sizes after server or proxy compression.
 
 ## One-page design plan
 
@@ -65,6 +66,8 @@ These are measured source-asset sizes, not a claim about transfer size after ser
 
 **Accessibility & behavior invariants.** Semantic buttons for Yes/No prices, ≥44 px touch targets on phone, visible labels alongside colour, contrast ≥4.5:1 for body text, keyboard reachable controls, `aria-live`/alert regions preserved. Backend, money, auth, permissions, migrations, and settlement untouched. Confirm-before-order, quote refresh, stale-quote disable, idempotency, and error handling stay unchanged.
 
-**Delivery & verification.** Branch `m7-design` (never merged). Commit plan/audit; then one commit per screen with 1440 px + 390 px screenshots under `docs/design/m7/`. Afterwards rerun `npm run typecheck`, `npm test`, `npm run test:fuzz`, `npm run test:scale`, and the full signup → KYC → deposit/order → settlement journey in isolated Playwright against a fresh disposable `praxis_test_*` DB. Final report lists passed / failed / not tested and before/after CSS + JS raw/gzip sizes. Demo passwords are never printed.
+**Delivery & verification.** Branch `m7-design` (not merged). Each screen has a separate commit and 1440 px + 390 px screenshots under `docs/design/m7/`. Source-asset size measurements above compare `main` at `b541eea` with the completed screen commits.
+
+**Validation results.** `npm run typecheck` passed and `npm run test:scale` passed. `npm test` and `npm run test:fuzz` each passed 193 tests and failed one assertion in `tests/m6-web-shell.test.ts`: the served `web/public-log-verifier.js` contains CRLF line endings while TypeScript transpilation in the test produces LF. No test or verifier changes were made for this unrelated line-ending mismatch. In isolated Playwright against a disposable `praxis_test_*` database, signup and KYC submission succeeded. The full signup-to-settlement journey was not completed; the browser run stopped with KYC pending. The new account remained unprivileged, no seeded admin login was used, and no direct lifecycle endpoint was called. Admin screenshots therefore remain the unassigned-role state; role-authorized actions were not tested. Demo passwords were not printed.
 
 The admin screenshots capture the role-unassigned state for the disposable visual account. No admin role or permission was provisioned or changed, so role-authorized admin controls were not exercised.
