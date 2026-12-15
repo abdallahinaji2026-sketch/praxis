@@ -1029,6 +1029,44 @@ function renderKycContent() {
     verified: "Verified",
     rejected: "Rejected",
   };
+  const progress = document.createElement("ol");
+  progress.className = "kyc-steps";
+  progress.setAttribute("aria-label", "Residency verification progress");
+  const steps = [
+    {
+      label: "Not submitted",
+      complete:
+        status === "pending" || status === "verified" || status === "rejected",
+      current: status === "unverified",
+    },
+    {
+      label: "Pending",
+      complete: status === "verified",
+      current: status === "pending",
+      error: status === "rejected",
+    },
+    {
+      label: "Verified",
+      complete: status === "verified",
+    },
+  ];
+  for (const stepData of steps) {
+    const step = createTextElement("li", "kyc-step", stepData.label);
+    if (stepData.complete) {
+      step.classList.add("is-complete");
+    }
+    if (stepData.current) {
+      step.classList.add("is-current");
+      step.setAttribute("aria-current", "step");
+    }
+    if (stepData.error) {
+      step.classList.add("is-error");
+      step.setAttribute("aria-current", "step");
+    }
+    progress.append(step);
+  }
+  container.append(progress);
+
   const statusCard = document.createElement("section");
   statusCard.className = "kyc-status-card";
   statusCard.setAttribute("aria-labelledby", "kyc-status-title");

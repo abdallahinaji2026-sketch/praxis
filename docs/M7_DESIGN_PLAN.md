@@ -31,12 +31,12 @@ Scope: `web/` UI only (plain JS/CSS, no frameworks). Backend, money, auth, permi
 
 ### Measured app asset sizes
 
-Measured from the actual files with gzip compression (`mtime=0`). The JavaScript total is the sum of the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`), each compressed independently.
+Measured from the actual files with deterministic gzip compression (level 9, `mtime=0`). The JavaScript total is the sum of the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`), each compressed independently.
 
 | Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
 |---|---:|---:|---:|---:|
-| `main` at `b541eea` | 42,219 B | 7,583 B | 180,432 B | 36,870 B |
-| Current working tree after the order-ticket and login/signup passes | 66,509 B | 10,623 B | 191,570 B | 38,140 B |
+| `main` at `b541eea` | 42,219 B | 7,568 B | 180,432 B | 36,903 B |
+| Current working tree after the order-ticket, login/signup, and KYC passes | 66,648 B | 10,669 B | 192,679 B | 38,400 B |
 
 These are measured source-asset sizes, not a claim about transfer size after server or proxy compression.
 

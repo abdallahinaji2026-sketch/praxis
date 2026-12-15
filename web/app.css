@@ -2275,11 +2275,15 @@ select.admin-control {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.55rem;
   margin: 1.4rem 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: kyc-progress;
 }
 
 .kyc-step {
   position: relative;
   display: flex;
+  counter-increment: kyc-progress;
   align-items: center;
   gap: 0.45rem;
   color: var(--subtle);
@@ -2299,7 +2303,7 @@ select.admin-control {
   background: var(--surface);
   font-size: 0.6rem;
   font-weight: 650;
-  content: "";
+  content: counter(kyc-progress);
 }
 
 .kyc-step.is-complete {
@@ -2382,7 +2386,7 @@ select.admin-control {
   grid-column: 2;
   grid-row: 1 / span 2;
   align-self: center;
-  min-height: 38px;
+  min-height: 44px;
   font-size: 0.75rem;
 }
 
@@ -2439,6 +2443,7 @@ select.admin-control {
 
 .kyc-form .primary-button {
   justify-self: start;
+  min-height: 44px;
   margin-top: 0.15rem;
 }
 
