@@ -109,3 +109,9 @@ This is the safe end-to-end demo path for this scope: fixtures contain clearly d
 `.gitattributes` enforces LF for the verifier source, served verifier, and related tests; the shell test compares generated and served verifier text after newline normalization.
 
 `tests/m7-signup-settlement.test.ts` complements the browser journey with an HTTP-level cookie-auth flow through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It uses Fastify `server.inject` and the scheduler in the unique `praxis_test_*` database harness. The M7 additions are client-side UI, browser-test infrastructure, documentation, and screenshots; no production backend, money, auth, permissions, migration, or settlement logic was changed.
+
+### Final release verification
+
+On code commit `d28cff1`, all checks passed: `npm run typecheck`; `npm test` (195 tests); `npm run test:fuzz` (195 tests); `npm run test:scale` (1 test); and `npm run test:e2e` (1 browser journey, including settled portfolio verification). The browser run also verified zero horizontal overflow at 390 px and 1440 px on the market list, market detail, portfolio, and public verifier; keyboard focus styling and accessible labels passed. Desktop and phone screenshots were visually inspected. No test failures.
+
+Not tested: a persistent, manually browsable local demo server. The isolated browser journey is the safe reproducible demo/test path; the existing M6 seed command was not run because it targets the `praxis` database. A Brier score is not available without user forecast-history data.
