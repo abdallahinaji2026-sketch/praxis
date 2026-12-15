@@ -4188,6 +4188,50 @@ function renderDetailHistory() {
     return;
   }
 
+  if (buckets.length === 1) {
+    const bucket = buckets[0];
+    const singlePoint = document.createElement("div");
+    singlePoint.className = "detail-chart-single";
+    singlePoint.append(
+      createTextElement(
+        "span",
+        "detail-chart-single-label",
+        "Last observed YES price"
+      ),
+      createTextElement(
+        "strong",
+        "detail-chart-single-value",
+        formatCents(bucket.lastPriceCents)
+      )
+    );
+    const scale = document.createElement("div");
+    scale.className = "detail-chart-single-scale";
+    scale.setAttribute("role", "meter");
+    scale.setAttribute("aria-label", "Last observed YES price");
+    scale.setAttribute("aria-valuemin", "0");
+    scale.setAttribute("aria-valuemax", "100");
+    scale.setAttribute("aria-valuenow", String(bucket.lastPriceCents));
+    const fill = document.createElement("span");
+    fill.style.width = `${Math.max(0, Math.min(100, bucket.lastPriceCents))}%`;
+    scale.append(fill);
+    singlePoint.append(
+      scale,
+      createTextElement(
+        "p",
+        "detail-chart-single-note",
+        "One executed price in this range; a trend needs more trades."
+      )
+    );
+    container.append(singlePoint);
+    const summary = createTextElement(
+      "p",
+      "detail-chart-summary",
+      `1 price point · latest ${formatCents(bucket.lastPriceCents)}`
+    );
+    container.append(summary);
+    return;
+  }
+
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 1000 300");
   svg.setAttribute("role", "img");
@@ -4208,8 +4252,7 @@ function renderDetailHistory() {
     svg.append(line);
   }
   const points = buckets.map((bucket, index) => {
-    const x =
-      buckets.length === 1 ? 500 : (index / (buckets.length - 1)) * 1_000;
+    const x = (index / (buckets.length - 1)) * 1_000;
     const y = 270 - (bucket.lastPriceCents / 100) * 240;
     return `${x},${y}`;
   });
@@ -4220,20 +4263,6 @@ function renderDetailHistory() {
   line.setAttribute("points", points.join(" "));
   line.setAttribute("class", "detail-chart-line");
   svg.append(line);
-  if (buckets.length === 1) {
-    const marker = document.createElementNS(
-      "http://www.w3.org/2000/svg",
-      "circle"
-    );
-    marker.setAttribute("cx", "500");
-    marker.setAttribute(
-      "cy",
-      String(270 - (buckets[0].lastPriceCents / 100) * 240)
-    );
-    marker.setAttribute("r", "7");
-    marker.setAttribute("class", "detail-chart-marker");
-    svg.append(marker);
-  }
   container.append(svg);
   const summary = createTextElement(
     "p",
