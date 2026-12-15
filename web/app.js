@@ -895,14 +895,36 @@ function formatExactPlayCents(value) {
   return `${sign}${whole}.${fraction} PLAY`;
 }
 
-function portfolioMetric(list, label, value) {
+function portfolioMetric(list, label, value, tone = "") {
   const item = document.createElement("div");
   item.className = "portfolio-metric";
+  if (tone) {
+    item.dataset.tone = tone;
+  }
   item.append(
     createTextElement("dt", "", label),
     createTextElement("dd", "detail-mono", value)
   );
   list.append(item);
+}
+
+function portfolioPnlMetric(list, label, cents) {
+  const formatted = formatExactPlayCents(cents);
+  const numerator = BigInt(cents.numerator);
+  const tone =
+    formatted === "Unavailable"
+      ? "unavailable"
+      : numerator < 0n
+        ? "negative"
+        : numerator > 0n
+          ? "positive"
+          : "neutral";
+  portfolioMetric(
+    list,
+    label,
+    tone === "positive" ? `+${formatted}` : formatted,
+    tone
+  );
 }
 
 function renderPortfolioPage(user) {
@@ -1346,18 +1368,21 @@ function renderPortfolioPositions() {
         ? "Unavailable"
         : `${(position.markPriceBps / 100).toFixed(position.markPriceBps % 100 === 0 ? 0 : 2)}¢`
     );
-    portfolioMetric(
-      metrics,
-      "Realized PnL",
-      formatExactPlayCents(position.realizedPnlCents)
-    );
-    portfolioMetric(
-      metrics,
-      "Unrealized PnL",
-      position.unrealizedPnlCents === null
-        ? "Unavailable — no reliable mark"
-        : formatExactPlayCents(position.unrealizedPnlCents)
-    );
+    portfolioPnlMetric(metrics, "Realized PnL", position.realizedPnlCents);
+    if (position.unrealizedPnlCents === null) {
+      portfolioMetric(
+        metrics,
+        "Unrealized PnL",
+        "Unavailable — no reliable mark",
+        "unavailable"
+      );
+    } else {
+      portfolioPnlMetric(
+        metrics,
+        "Unrealized PnL",
+        position.unrealizedPnlCents
+      );
+    }
     portfolioMetric(
       metrics,
       "Estimated taker fee to exit",

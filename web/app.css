@@ -2471,6 +2471,10 @@ select.admin-control {
   margin-bottom: 1.9rem;
 }
 
+.portfolio-main .market-heading-row > .secondary-button {
+  min-height: 44px;
+}
+
 .portfolio-summary-card {
   display: grid;
   gap: 0.5rem;
@@ -2603,6 +2607,27 @@ select.admin-control {
   overflow-wrap: anywhere;
 }
 
+.portfolio-metric[data-tone] dd {
+  font-size: 0.84rem;
+  font-weight: 650;
+}
+
+.portfolio-metric[data-tone="positive"] dd {
+  color: var(--accent);
+}
+
+.portfolio-metric[data-tone="negative"] dd {
+  color: var(--danger);
+}
+
+.portfolio-metric[data-tone="neutral"] dd {
+  color: var(--text-secondary);
+}
+
+.portfolio-metric[data-tone="unavailable"] dd {
+  color: var(--muted);
+}
+
 .portfolio-estimate-note {
   margin: 0;
   color: var(--subtle);
@@ -2624,7 +2649,7 @@ select.admin-control {
 
 .portfolio-order-card .secondary-button {
   align-self: flex-start;
-  min-height: 36px;
+  min-height: 44px;
   margin-top: 0.15rem;
   padding: 0.42rem 0.72rem;
   font-size: 0.72rem;
