@@ -3031,6 +3031,7 @@ select.admin-control {
   margin: 0.85rem 0 0;
   padding: 0.85rem 1rem;
   border: 1px solid var(--border);
+  border-left: 2px solid rgba(102, 227, 180, 0.32);
   border-radius: var(--radius-md);
   background: var(--surface);
   color: var(--text-secondary);
