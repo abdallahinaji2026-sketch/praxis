@@ -1357,13 +1357,23 @@ function renderPortfolioPositions() {
     return;
   }
   if (portfolioState.positions?.length === 0) {
-    container.append(
+    const emptyState = document.createElement("div");
+    emptyState.className = "detail-empty-state portfolio-empty-state";
+    emptyState.append(
       createTextElement(
         "p",
-        "detail-empty-state",
+        "",
         "No filled positions yet. Open orders are listed separately and do not count as filled positions."
       )
     );
+    const browse = createTextElement(
+      "a",
+      "secondary-button",
+      "Explore markets"
+    );
+    browse.href = "/";
+    emptyState.append(browse);
+    container.append(emptyState);
     return;
   }
   for (const position of portfolioState.positions ?? []) {

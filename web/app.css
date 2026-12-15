@@ -2654,6 +2654,23 @@ select.admin-control {
   grid-column: 1 / -1;
 }
 
+.portfolio-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.portfolio-empty-state p {
+  max-width: 42rem;
+  margin: 0;
+}
+
+.portfolio-empty-state .secondary-button {
+  min-height: 44px;
+  flex-shrink: 0;
+}
+
 .portfolio-position-card,
 .portfolio-order-card {
   display: flex;
@@ -3732,6 +3749,11 @@ select.admin-control {
 
   .kyc-form .primary-button {
     width: 100%;
+  }
+
+  .portfolio-empty-state {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .portfolio-card-heading {
