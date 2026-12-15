@@ -1,7 +1,7 @@
 # M7 Design Plan — Quiet Terminal
 
 Branch: `m7-design` (from merged `main` at `b541eea`). This branch is not to be merged.
-Scope: `web/` UI only (plain JS/CSS, no frameworks). Backend, money, auth, permissions, migrations, and settlement stay untouched; the selected AMM+CLOB direction is not implemented without backend authorization.
+Scope: `web/` UI only (plain JS/CSS, no frameworks). Keep the existing CLOB-only trading architecture; do not add an AMM. Backend, money, auth, permissions, migrations, and settlement stay untouched.
 
 ## Library evaluation
 
@@ -81,4 +81,4 @@ CSS and JavaScript sizes are source-asset measurements, not transfer sizes after
 
 **Validation results.** After the priority UI refinements, `node --check web/app.js`, `npm run typecheck`, and `git diff --check` passed. Playwright verification against an isolated mock API confirmed that search, category, sort, and open/history filters update and restore from the URL; the history filter showed resolved results, and back navigation restored the selected filter. No horizontal overflow was measured at 390 px or 1440 px. The screenshots use mock market data and do not represent a database-backed journey.
 
-Earlier M7 suites reported `npm run test:scale` passing, while `npm test` and `npm run test:fuzz` each passed 193 tests and failed one assertion in `tests/m6-web-shell.test.ts` due to CRLF/LF differences in the served verifier. The latest fast-suite attempt was interrupted after that same test file reported one failure; it did not produce a final summary. Fuzz and scale were not reached. The earlier isolated browser run completed signup and KYC submission but stopped with KYC pending, so the full signup-to-settlement journey remains untested. No admin role or permission was provisioned or changed, and role-authorized admin actions were not tested. Demo passwords were not printed.
+Latest complete suite run: `npm test` and `npm run test:fuzz` each passed 193 tests and failed one assertion in `tests/m6-web-shell.test.ts`; `verifierModule.body` differs from the generated verifier due to CRLF/LF line endings. `npm run test:scale` passed (1 test). No test or verifier changes were made for this unrelated mismatch. The earlier isolated browser run completed signup and KYC submission but stopped with KYC pending, so the full signup-to-settlement journey remains untested. No admin role or permission was provisioned or changed, and role-authorized admin actions were not tested. Demo passwords were not printed.
