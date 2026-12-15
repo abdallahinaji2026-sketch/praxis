@@ -3234,16 +3234,16 @@ function renderDetailFrame(user) {
               <strong id="detail-probability" class="detail-probability">—</strong>
               <p id="detail-probability-source" class="detail-probability-source"></p>
               <div id="detail-price-bar" class="detail-price-bar" role="img"></div>
-              <div id="detail-price-shortcuts" class="detail-outcome-prices" role="group" aria-label="Prefill an order at the market estimate">
+              <div id="detail-price-shortcuts" class="detail-outcome-prices" role="group" aria-label="Prefill an order at the best available ask or market estimate">
                 <button id="detail-yes-price" class="price-button price-button-yes" type="button" data-price-outcome="YES" hidden>
                   <span class="price-button-label">Buy YES</span>
                   <span class="price-button-value" data-price-value></span>
-                  <span class="price-button-meta">Prefill order</span>
+                  <span class="price-button-meta" data-price-source></span>
                 </button>
                 <button id="detail-no-price" class="price-button price-button-no" type="button" data-price-outcome="NO" hidden>
                   <span class="price-button-label">Buy NO</span>
                   <span class="price-button-value" data-price-value></span>
-                  <span class="price-button-meta">Prefill order</span>
+                  <span class="price-button-meta" data-price-source></span>
                 </button>
               </div>
               <p id="detail-quick-pick-status" class="detail-price-hint" role="status" aria-live="polite">Pick an outcome to prefill the order ticket.</p>
@@ -3281,9 +3281,15 @@ function renderDetailFrame(user) {
               </section>
             </div>
             <aside class="detail-side-column">
-              <section class="detail-panel order-ticket-panel" aria-labelledby="detail-ticket-title">
-                <p class="eyebrow order-ticket-eyebrow">Order ticket</p>
-                <h2 id="detail-ticket-title">Place a limit order</h2>
+              <dialog id="detail-ticket-dialog" class="detail-ticket-dialog" open aria-labelledby="detail-ticket-title">
+                <section class="detail-panel order-ticket-panel" aria-labelledby="detail-ticket-title">
+                  <div class="order-ticket-heading">
+                    <div>
+                      <p class="eyebrow order-ticket-eyebrow">Order ticket</p>
+                      <h2 id="detail-ticket-title">Place a limit order</h2>
+                    </div>
+                    <button id="detail-ticket-close" class="secondary-button order-ticket-close" type="button">Close</button>
+                  </div>
                 <p class="order-ticket-intro">Review the quote before placing. Buys use a PLAY budget; sells use whole shares.</p>
                 <div class="order-ticket-controls">
                   <div id="detail-ticket-side" class="order-ticket-toggle" role="group" aria-label="Order side">
@@ -3333,7 +3339,8 @@ function renderDetailFrame(user) {
                   <p id="detail-quote-stale" class="detail-stale-warning" hidden>The order book changed. Refresh and review a new quote before placing.</p>
                   <button id="detail-place-order" class="primary-button order-ticket-submit" type="button">Place limit order</button>
                 </section>
-              </section>
+                </section>
+              </dialog>
               <section class="detail-panel detail-open-orders-panel" aria-labelledby="detail-open-orders-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-open-orders-title">Your open orders</h2>
@@ -3350,6 +3357,10 @@ function renderDetailFrame(user) {
               </section>
             </aside>
           </div>
+          <div id="detail-mobile-ticket-dock" class="detail-mobile-ticket-dock" hidden>
+            <span>Trade this market</span>
+            <button id="detail-mobile-ticket-open" class="primary-button" type="button">Open order ticket</button>
+          </div>
         </div>
       </main>
     </div>`;
@@ -3361,6 +3372,20 @@ function renderDetailFrame(user) {
   document
     .querySelector("#detail-ticket-side")
     .addEventListener("click", handleTicketSideClick);
+  document
+    .querySelector("#detail-ticket-close")
+    .addEventListener("click", () => {
+      const dialog = document.querySelector("#detail-ticket-dialog");
+      if (dialog.matches(":modal")) {
+        dialog.close();
+      }
+    });
+  document
+    .querySelector("#detail-mobile-ticket-open")
+    .addEventListener("click", () => openDetailTicketOnMobile(false));
+  const mobileTicketLayout = window.matchMedia("(max-width: 760px)");
+  mobileTicketLayout.addEventListener("change", syncDetailTicketLayout);
+  syncDetailTicketLayout();
   document
     .querySelector("#detail-ticket-outcome")
     .addEventListener("click", handleTicketOutcomeClick);
@@ -3557,14 +3582,22 @@ function handleTicketOutcomeClick(event) {
   renderDetailOrderTicket();
 }
 
-function detailPriceCents(outcome) {
+function detailPricePrefill(outcome) {
   const detail = marketDetailState.resources.detail.data;
+  const bookSide = detail?.pricing?.book?.[outcome.toLowerCase()];
+  const bestAskCents = bookSide?.asks?.[0]?.priceCents;
+  if (Number.isInteger(bestAskCents) && bestAskCents >= 1 && bestAskCents <= 99) {
+    return { cents: bestAskCents, source: "Best ask" };
+  }
   const bps = detail?.pricing?.impliedProbabilityBps;
   if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) {
     return null;
   }
   const yesCents = Math.round(bps / 100);
-  return outcome === "YES" ? yesCents : 100 - yesCents;
+  return {
+    cents: outcome === "YES" ? yesCents : 100 - yesCents,
+    source: "Estimate",
+  };
 }
 
 function handleDetailPriceShortcut(event) {
@@ -3584,18 +3617,60 @@ function handleDetailPriceShortcut(event) {
     return;
   }
   const outcome = button.dataset.priceOutcome;
-  const cents = detailPriceCents(outcome);
-  if ((outcome !== "YES" && outcome !== "NO") || cents === null) {
+  const prefill = detailPricePrefill(outcome);
+  if ((outcome !== "YES" && outcome !== "NO") || !prefill) {
     return;
   }
+  const { cents, source } = prefill;
   ticket.side = "buy";
   ticket.outcome = outcome;
   document.querySelector("#detail-ticket-price").value = String(cents);
   invalidateTicketQuote();
   const quickPickStatus = document.querySelector("#detail-quick-pick-status");
   if (quickPickStatus) {
-    quickPickStatus.textContent = `Ticket set to Buy ${outcome} at ${cents}¢. Add a budget, then get a quote to review.`;
+    quickPickStatus.textContent = `Ticket set to Buy ${outcome} at ${cents}¢ (${source.toLowerCase()}). Add a budget, then get a quote to review.`;
   }
+  openDetailTicketOnMobile(true);
+}
+
+function syncDetailTicketLayout() {
+  const dialog = document.querySelector("#detail-ticket-dialog");
+  const dock = document.querySelector("#detail-mobile-ticket-dock");
+  if (!dialog || !dock) {
+    return;
+  }
+  const mobile = window.matchMedia("(max-width: 760px)").matches;
+  dock.hidden =
+    !mobile || marketDetailState.resources.detail.data?.status !== "open";
+  if (mobile) {
+    if (dialog.open && !dialog.matches(":modal")) {
+      dialog.close();
+    }
+    if (!dialog.matches(":modal")) {
+      dialog.removeAttribute("open");
+    }
+  } else {
+    if (dialog.matches(":modal")) {
+      dialog.close();
+    }
+    if (!dialog.open) {
+      dialog.setAttribute("open", "");
+    }
+  }
+}
+
+function openDetailTicketOnMobile(focusBudget) {
+  if (!window.matchMedia("(max-width: 760px)").matches) {
+    return;
+  }
+  const dialog = document.querySelector("#detail-ticket-dialog");
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  const focusTarget = focusBudget
+    ? document.querySelector("#detail-ticket-budget")
+    : document.querySelector("#detail-ticket-price");
+  focusTarget?.focus({ preventScroll: true });
 }
 
 function handleTicketBudgetClick(event) {
@@ -3678,7 +3753,8 @@ function renderDetailOrderTicket() {
   for (const button of document.querySelectorAll(
     "#detail-price-shortcuts button[data-price-outcome]"
   )) {
-    const cents = detailPriceCents(button.dataset.priceOutcome);
+    const cents =
+      detailPricePrefill(button.dataset.priceOutcome)?.cents ?? null;
     button.disabled = !open || editingLocked || cents === null;
     button.classList.toggle(
       "is-selected",
@@ -4238,18 +4314,26 @@ function renderDetailOverview() {
       "aria-label",
       `YES ${yesCents} cents, NO ${noCents} cents`
     );
-    yesPrice.querySelector("[data-price-value]").textContent = `${yesCents}¢`;
-    noPrice.querySelector("[data-price-value]").textContent = `${noCents}¢`;
+    const yesPrefill = detailPricePrefill("YES");
+    const noPrefill = detailPricePrefill("NO");
+    const yesPrefillCents = yesPrefill?.cents ?? yesCents;
+    const noPrefillCents = noPrefill?.cents ?? noCents;
+    yesPrice.querySelector("[data-price-value]").textContent = `${yesPrefillCents}¢`;
+    noPrice.querySelector("[data-price-value]").textContent = `${noPrefillCents}¢`;
+    yesPrice.querySelector("[data-price-source]").textContent =
+      `${yesPrefill?.source ?? "Estimate"} · prefill`;
+    noPrice.querySelector("[data-price-source]").textContent =
+      `${noPrefill?.source ?? "Estimate"} · prefill`;
     yesPrice.setAttribute(
       "aria-label",
-      `Buy YES at ${yesCents} cents and prefill the order ticket`
+      `Prefill Buy YES at ${yesPrefillCents} cents using the ${yesPrefill?.source?.toLowerCase() ?? "market estimate"}`
     );
     noPrice.setAttribute(
       "aria-label",
-      `Buy NO at ${noCents} cents and prefill the order ticket`
+      `Prefill Buy NO at ${noPrefillCents} cents using the ${noPrefill?.source?.toLowerCase() ?? "market estimate"}`
     );
-    yesPrice.dataset.priceCents = String(yesCents);
-    noPrice.dataset.priceCents = String(noCents);
+    yesPrice.dataset.priceCents = String(yesPrefillCents);
+    noPrice.dataset.priceCents = String(noPrefillCents);
     yesPrice.hidden = false;
     noPrice.hidden = false;
     noPriceMessage.hidden = true;
@@ -4334,6 +4418,46 @@ function renderDetailStatus() {
     summary = "This market is voided; settlement uses the recorded VOID price.";
   }
   strip.append(createTextElement("p", "detail-status-summary", summary));
+  const facts = document.createElement("div");
+  facts.className = "detail-status-facts";
+  appendDetailStatusFact(
+    facts,
+    "Close time",
+    detail.closeTime ? formatCloseTime(detail.closeTime) : "Unavailable"
+  );
+  const sourceFact = document.createElement("div");
+  appendExternalSource(
+    sourceFact,
+    "Resolution source",
+    detail.sources?.primary?.name,
+    detail.sources?.primary?.url
+  );
+  if (sourceFact.firstElementChild) {
+    sourceFact.firstElementChild.classList.add("detail-status-source");
+    facts.append(sourceFact.firstElementChild);
+  } else {
+    appendDetailStatusFact(facts, "Resolution source", "Not specified in market rules");
+  }
+  const proposal = lifecycle?.proposal;
+  if (proposal?.disputeWindowEndsAt) {
+    appendDetailStatusFact(
+      facts,
+      "Dispute deadline",
+      formatCloseTime(proposal.disputeWindowEndsAt)
+    );
+  } else if (
+    detail.status !== "resolved" &&
+    detail.status !== "voided" &&
+    Number.isInteger(detail.rules?.disputeWindowMinutes)
+  ) {
+    const minutes = detail.rules.disputeWindowMinutes;
+    appendDetailStatusFact(
+      facts,
+      "Dispute window",
+      `${minutes} minute${minutes === 1 ? "" : "s"} after proposal`
+    );
+  }
+  strip.append(facts);
   const logLink = createTextElement(
     "a",
     "detail-public-log-link",
@@ -4341,6 +4465,16 @@ function renderDetailStatus() {
   );
   logLink.href = `/markets/${encodeURIComponent(detail.marketId)}/log`;
   strip.append(logLink);
+}
+
+function appendDetailStatusFact(container, label, value) {
+  const fact = document.createElement("div");
+  fact.className = "detail-status-fact";
+  fact.append(
+    createTextElement("span", "detail-status-fact-label", label),
+    createTextElement("span", "detail-status-fact-value", value)
+  );
+  container.append(fact);
 }
 
 function renderResourceErrorNotice(container, name) {
@@ -4696,7 +4830,7 @@ function renderDetailRules() {
     appendRule(
       rules,
       "Dispute window",
-      `${detail.rules.disputeWindowMinutes} minutes`
+      `${detail.rules.disputeWindowMinutes} minute${detail.rules.disputeWindowMinutes === 1 ? "" : "s"}`
     );
   }
   if (rules.childElementCount > 0) {
@@ -5062,6 +5196,7 @@ function renderMarketDetail() {
   renderDetailRules();
   renderDetailLifecycle();
   renderDetailHeaderWallet();
+  syncDetailTicketLayout();
 }
 
 async function refreshMarketDetail() {
