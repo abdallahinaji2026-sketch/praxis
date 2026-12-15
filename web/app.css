@@ -443,9 +443,8 @@ p {
 .auth-card {
   padding: clamp(1.4rem, 3vw, 2rem);
   border: 1px solid var(--border);
-  border-radius: 20px;
+  border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: 0 28px 70px rgba(0, 0, 0, 0.32);
 }
 
 .auth-card h2 {

@@ -36,7 +36,7 @@ Measured from the actual files with gzip compression (`mtime=0`). The JavaScript
 | Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
 |---|---:|---:|---:|---:|
 | `main` at `b541eea` | 42,219 B | 7,583 B | 180,432 B | 36,870 B |
-| Current working tree, including the in-progress order-ticket pass | 66,544 B | 10,642 B | 191,570 B | 38,140 B |
+| Current working tree after the order-ticket and login/signup passes | 66,509 B | 10,623 B | 191,570 B | 38,140 B |
 
 These are measured source-asset sizes, not a claim about transfer size after server or proxy compression.
 
