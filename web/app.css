@@ -2699,13 +2699,13 @@ select.admin-control {
 }
 
 .public-log-controls .primary-button {
-  min-height: 40px;
+  min-height: 44px;
   padding-inline: 1.1rem;
   font-size: 0.79rem;
 }
 
 .public-log-controls .secondary-button {
-  min-height: 40px;
+  min-height: 44px;
   padding-inline: 1rem;
   font-size: 0.78rem;
 }
@@ -2737,12 +2737,27 @@ select.admin-control {
 
 .public-log-entry-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 0.75rem;
 }
 
+.public-log-sequence {
+  flex-shrink: 0;
+  padding: 0.24rem 0.52rem;
+  border: 1px solid rgba(102, 227, 180, 0.24);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.65rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
 .public-log-entry-heading h2 {
+  flex: 1 1 7rem;
+  min-width: 0;
   margin: 0;
   font-size: 0.86rem;
   font-weight: 600;
@@ -2777,6 +2792,11 @@ select.admin-control {
   font-size: 0.68rem;
 }
 
+.public-log-payload-details {
+  padding: 0.55rem 0;
+  border-block: 1px solid var(--border);
+}
+
 .public-log-payload,
 .public-log-hash-input {
   max-height: 15rem;
@@ -2799,6 +2819,7 @@ select.admin-control {
   border-top: 1px solid var(--border);
 }
 
+.public-log-payload-details summary,
 .public-log-hash-details summary {
   display: flex;
   align-items: center;
@@ -2810,10 +2831,12 @@ select.admin-control {
   cursor: pointer;
 }
 
+.public-log-payload-details summary::-webkit-details-marker,
 .public-log-hash-details summary::-webkit-details-marker {
   display: none;
 }
 
+.public-log-payload-details summary::before,
 .public-log-hash-details summary::before {
   color: var(--accent);
   font-size: 0.8rem;
@@ -2821,6 +2844,7 @@ select.admin-control {
   content: "+";
 }
 
+.public-log-payload-details[open] summary::before,
 .public-log-hash-details[open] summary::before {
   content: "\2212";
 }
@@ -3583,9 +3607,9 @@ select.admin-control {
   }
 
   .public-log-entry-heading {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: 0.45rem;
+    align-items: center;
+    flex-direction: row;
+    gap: 0.5rem;
   }
 
   .public-log-controls .primary-button {

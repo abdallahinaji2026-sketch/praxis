@@ -36,7 +36,7 @@ Measured from the actual files with deterministic gzip compression (level 9, `mt
 | Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
 |---|---:|---:|---:|---:|
 | `main` at `b541eea` | 42,219 B | 7,568 B | 180,432 B | 36,903 B |
-| Current working tree after the order-ticket, login/signup, KYC, and portfolio passes | 67,105 B | 10,753 B | 193,267 B | 38,567 B |
+| Current working tree after the order-ticket, login/signup, KYC, portfolio, and public-log passes | 67,731 B | 10,839 B | 193,616 B | 38,608 B |
 
 These are measured source-asset sizes, not a claim about transfer size after server or proxy compression.
 

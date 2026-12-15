@@ -1682,7 +1682,8 @@ function renderPublicLogEntries() {
     const heading = document.createElement("div");
     heading.className = "public-log-entry-heading";
     heading.append(
-      createTextElement("h2", "", `#${entry.sequence} · ${entry.event_type}`),
+      createTextElement("span", "public-log-sequence", `#${entry.sequence}`),
+      createTextElement("h2", "", entry.event_type),
       createTextElement("span", "public-log-actor", entry.actor_kind)
     );
     const actor =
@@ -1692,12 +1693,16 @@ function renderPublicLogEntries() {
     const actorLine = createTextElement("p", "", `Actor: ${actor}`);
     const time = createTextElement("time", "public-log-time", entry.created_at);
     time.dateTime = entry.created_at;
+    const payloadDetails = document.createElement("details");
+    payloadDetails.className = "public-log-payload-details";
+    payloadDetails.append(createTextElement("summary", "", "Event payload"));
     const payload = createTextElement(
       "pre",
       "public-log-payload",
       JSON.stringify(entry.payload, null, 2)
     );
     payload.dataset.field = "payload";
+    payloadDetails.append(payload);
     const hashDetails = document.createElement("details");
     hashDetails.className = "public-log-hash-details";
     hashDetails.append(createTextElement("summary", "", "Hash fields"));
@@ -1727,7 +1732,14 @@ function renderPublicLogEntries() {
     const hashInput = createTextElement("pre", "public-log-hash-input", entry.hashInput);
     hashInput.dataset.field = "hashInput";
     inputDetails.append(hashInput);
-    item.append(heading, actorLine, time, payload, hashDetails, inputDetails);
+    item.append(
+      heading,
+      actorLine,
+      time,
+      payloadDetails,
+      hashDetails,
+      inputDetails
+    );
     container.append(item);
   }
 }
