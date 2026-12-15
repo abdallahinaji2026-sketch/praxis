@@ -324,7 +324,7 @@ p {
 }
 
 .auth-intro h1 {
-  max-width: 12ch;
+  max-width: 24ch;
   margin: 0 0 1rem;
   font-size: clamp(2.4rem, 4.6vw, 3.7rem);
   font-weight: 600;
