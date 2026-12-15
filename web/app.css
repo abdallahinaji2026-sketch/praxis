@@ -933,14 +933,22 @@ select.admin-control {
 }
 
 .market-card {
-  display: flex;
+  display: grid;
   min-width: 0;
-  flex-direction: column;
-  gap: 0.9rem;
+  grid-template-areas:
+    "top top"
+    "question probability"
+    "prices prices"
+    "meta meta";
+  grid-template-columns: minmax(0, 1.2fr) minmax(7rem, 0.8fr);
+  align-items: start;
+  gap: 0.85rem 1rem;
   padding: 1.35rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  background: var(--surface);
+  background:
+    radial-gradient(22rem 12rem at 100% 0, rgba(102, 227, 180, 0.035), transparent 70%),
+    var(--surface);
   color: var(--text);
   text-decoration: none;
   transition:
@@ -958,6 +966,7 @@ select.admin-control {
 
 .market-card-top {
   display: flex;
+  grid-area: top;
   min-height: 1.5rem;
   align-items: center;
   justify-content: space-between;
@@ -976,20 +985,25 @@ select.admin-control {
 }
 
 .market-question {
-  min-height: 2.9rem;
+  grid-area: question;
+  min-width: 0;
+  min-height: 0;
   margin: 0;
   color: var(--text);
-  font-size: 1.04rem;
-  font-weight: 560;
-  letter-spacing: -0.015em;
-  line-height: 1.4;
+  font-size: 1rem;
+  font-weight: 580;
+  letter-spacing: -0.022em;
+  line-height: 1.35;
   text-wrap: balance;
 }
 
 .market-card-probability {
   display: grid;
-  gap: 0.35rem;
-  margin-top: 0.35rem;
+  grid-area: probability;
+  justify-items: end;
+  gap: 0.4rem;
+  margin: 0;
+  text-align: right;
 }
 
 .probability-label {
@@ -1002,17 +1016,34 @@ select.admin-control {
 }
 
 .probability-value {
-  font-size: clamp(2.35rem, 3.3vw, 2.9rem);
+  font-size: clamp(2.05rem, 3vw, 2.65rem);
   font-weight: 600;
   letter-spacing: -0.055em;
-  line-height: 0.9;
+  line-height: 1;
+}
+
+.market-card-probability-track {
+  display: block;
+  width: min(100%, 8.5rem);
+  height: 5px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+}
+
+.market-card-probability-track span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
 }
 
 .market-card-prices {
   display: grid;
+  grid-area: prices;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.5rem;
-  margin-top: auto;
+  margin: 0;
 }
 
 .market-card-prices .yes-price,
@@ -1066,6 +1097,7 @@ select.admin-control {
 
 .market-meta {
   display: flex;
+  grid-area: meta;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -1078,6 +1110,7 @@ select.admin-control {
 }
 
 .market-card-link-hint {
+  margin-left: auto;
   color: var(--muted);
   font-weight: 550;
   transition: color 140ms var(--ease);
@@ -3596,6 +3629,16 @@ select.admin-control {
 
   .sort-control {
     width: 100%;
+  }
+
+  .market-card {
+    grid-template-columns: minmax(0, 1.15fr) minmax(6.5rem, 0.85fr);
+    gap: 0.78rem 0.8rem;
+    padding: 1rem;
+  }
+
+  .market-card-prices {
+    gap: 0.45rem;
   }
 
   .detail-overview-copy h1 {

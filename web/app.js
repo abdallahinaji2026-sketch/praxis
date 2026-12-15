@@ -541,6 +541,19 @@ function renderMarketCard(market) {
         : "—"
     )
   );
+  if (hasPrice) {
+    const probabilityTrack = document.createElement("span");
+    probabilityTrack.className = "market-card-probability-track";
+    probabilityTrack.setAttribute("role", "meter");
+    probabilityTrack.setAttribute("aria-label", "Market estimate");
+    probabilityTrack.setAttribute("aria-valuemin", "0");
+    probabilityTrack.setAttribute("aria-valuemax", "100");
+    probabilityTrack.setAttribute("aria-valuenow", String(basisPoints / 100));
+    const probabilityFill = document.createElement("span");
+    probabilityFill.style.width = `${basisPoints / 100}%`;
+    probabilityTrack.append(probabilityFill);
+    probability.append(probabilityTrack);
+  }
 
   const prices = document.createElement("div");
   prices.className = `market-card-prices${hasPrice ? "" : " has-no-price"}`;
@@ -563,8 +576,20 @@ function renderMarketCard(market) {
 
   const meta = document.createElement("div");
   meta.className = "market-meta";
+  const volume = market.pricing?.volume24hCents;
   meta.append(
-    createTextElement("span", "market-close", `Closes ${formatCloseTime(market.closeTime)}`),
+    createTextElement(
+      "span",
+      "market-close",
+      `Closes ${formatCloseTime(market.closeTime)}`
+    ),
+    createTextElement(
+      "span",
+      "market-volume",
+      volume === null || volume === undefined
+        ? "24h volume unavailable"
+        : `24h volume ${formatPlayCents(volume)}`
+    ),
     createTextElement("span", "market-card-link-hint", "View market →")
   );
 
