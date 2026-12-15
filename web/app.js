@@ -3017,6 +3017,7 @@ function renderDetailFrame(user) {
             </div>
             <aside class="detail-side-column">
               <section class="detail-panel order-ticket-panel" aria-labelledby="detail-ticket-title">
+                <p class="eyebrow order-ticket-eyebrow">Order ticket</p>
                 <h2 id="detail-ticket-title">Place a limit order</h2>
                 <p class="order-ticket-intro">Review the quote before placing. Buys use a PLAY budget; sells use whole shares.</p>
                 <div class="order-ticket-controls">
@@ -3045,10 +3046,10 @@ function renderDetailFrame(user) {
                     </span>
                   </label>
                   <div class="order-ticket-chips" aria-label="Quick PLAY budgets">
-                    <button type="button" data-budget="10.00">10 PLAY</button>
-                    <button type="button" data-budget="50.00">50 PLAY</button>
-                    <button type="button" data-budget="100.00">100 PLAY</button>
-                    <button type="button" data-budget="500.00">500 PLAY</button>
+                    <button type="button" data-budget="10.00" aria-pressed="false">10 PLAY</button>
+                    <button type="button" data-budget="50.00" aria-pressed="false">50 PLAY</button>
+                    <button type="button" data-budget="100.00" aria-pressed="false">100 PLAY</button>
+                    <button type="button" data-budget="500.00" aria-pressed="false">500 PLAY</button>
                   </div>
                   <p class="order-ticket-hint">The budget caps the cash reserved, including the fee buffer at your limit.</p>
                 </div>
@@ -3343,9 +3344,12 @@ function handleTicketBudgetClick(event) {
   invalidateTicketQuote();
 }
 
-function appendTicketSummary(container, label, value) {
+function appendTicketSummary(container, label, value, isTotal = false) {
   const row = document.createElement("div");
   row.className = "order-ticket-summary-row";
+  if (isTotal) {
+    row.classList.add("is-total");
+  }
   row.append(
     createTextElement("dt", "", label),
     createTextElement("dd", "", value)
@@ -3398,6 +3402,13 @@ function renderDetailOrderTicket() {
     ".order-ticket-chips button[data-budget]"
   )) {
     button.disabled = !open || editingLocked || ticket.side !== "buy";
+    const selected =
+      ticket.side === "buy" && ticket.budgetPlay === button.dataset.budget;
+    button.classList.toggle(
+      "is-selected",
+      selected
+    );
+    button.setAttribute("aria-pressed", String(selected));
   }
   for (const button of document.querySelectorAll(
     "#detail-price-shortcuts button[data-price-outcome]"
@@ -3421,6 +3432,10 @@ function renderDetailOrderTicket() {
     : ticket.quote
       ? "Refresh quote"
       : "Get quote";
+  quoteButton.classList.toggle(
+    "is-refresh",
+    Boolean(ticket.quote) && !ticket.quoteLoading
+  );
 
   const status = document.querySelector("#detail-ticket-status");
   status.textContent =
@@ -3493,13 +3508,15 @@ function renderDetailOrderTicket() {
     quote.side === "buy" ? "Estimated immediate cost" : "Estimated immediate proceeds",
     quote.side === "buy"
       ? formatPlayCents((-netCash).toString())
-      : formatSignedPlayCents(netCash.toString())
+      : formatSignedPlayCents(netCash.toString()),
+    true
   );
   if (quote.side === "buy") {
     appendTicketSummary(
       rows,
       "Cash reserved at your limit, including fee buffer",
-      formatPlayCents(quote.totals.requiredAvailableCents)
+      formatPlayCents(quote.totals.requiredAvailableCents),
+      true
     );
     appendTicketSummary(
       rows,

@@ -5,7 +5,7 @@ Scope: `web/` UI only (plain JS/CSS, no frameworks). Backend, money, auth, permi
 
 ## Library evaluation
 
-Checked against upstream metadata and downloaded npm packages (raw + gzip measured locally). **Adopted runtime libraries: none.** Animations use native CSS transitions/keyframes (and optional WAAPI), so the animation dependency budget stays at zero.
+**Approved implementation decisions:** adopt no UI or animation libraries; use plain JavaScript and CSS only. All listed component/gallery sites are visual references only, and their patterns are rebuilt in local CSS rather than copied. The listed animation, graphics, and video tools are evaluation-only and are not shipped.
 
 | Item | What it is | Plain-JS fit | License | Size | Decision | Reason |
 |---|---|---|---|---|---|---|
@@ -29,7 +29,16 @@ Checked against upstream metadata and downloaded npm packages (raw + gzip measur
 | `ManimCommunity/manim` | Python mathematical animation engine | None — Python/Cairo/LaTeX | MIT | n/a — Python package, not browser JS | skip (marketing check only) | Requires a Python video toolchain; out of scope for this repo. |
 | `remotion-dev/skills` | Agent skill docs/scripts for Remotion video work | None — markdown skills/scripts | No detected license; Remotion itself uses custom individual/company terms | ~788 kB repo (docs/scripts) | skip (marketing check only) | Not app code; unlicensed skill repo + custom Remotion terms make it unsuitable to vendor. |
 
-Baseline page weight: CSS **44,699 B raw / 7,644 B gzip**; JS modules **185,709 B raw / 37,110 B gzip**.
+### Measured app asset sizes
+
+Measured from the actual files with gzip compression (`mtime=0`). The JavaScript total is the sum of the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`), each compressed independently.
+
+| Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
+|---|---:|---:|---:|---:|
+| `main` at `b541eea` | 42,219 B | 7,583 B | 180,432 B | 36,870 B |
+| Current working tree, including the in-progress order-ticket pass | 66,544 B | 10,642 B | 191,570 B | 38,140 B |
+
+These are measured source-asset sizes, not a claim about transfer size after server or proxy compression.
 
 ## One-page design plan
 
@@ -50,7 +59,7 @@ Baseline page weight: CSS **44,699 B raw / 7,644 B gzip**; JS modules **185,709 
 8. **Admin**: calm console layout with section cards, scroll-contained tables, consistent form controls and queues; mobile stacks cleanly.
 9. **Error/loading states** across pages unified with the same tokens.
 
-**Motion.** Native CSS only: 120 ms press/hover feedback, 180–220 ms panel/quote reveal and 6–8 px fade-up on initial content, restrained skeleton pulse. No number tweening, no blocking overlays, no delayed content. `prefers-reduced-motion: reduce` disables transforms/animations/smooth scroll while leaving all state changes instantaneous and readable.
+**Motion.** CSS transitions only: restrained press/hover feedback and skeleton treatment. No number tweening, blocking overlays, or delayed content. `prefers-reduced-motion: reduce` disables transitions/animations and smooth scroll while leaving all state changes instantaneous and readable.
 
 **Accessibility & behavior invariants.** Semantic buttons for Yes/No prices, ≥44 px touch targets on phone, visible labels alongside colour, contrast ≥4.5:1 for body text, keyboard reachable controls, `aria-live`/alert regions preserved. Backend, money, auth, permissions, migrations, and settlement untouched. Confirm-before-order, quote refresh, stale-quote disable, idempotency, and error handling stay unchanged.
 

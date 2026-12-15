@@ -1763,10 +1763,25 @@ select.admin-control {
 
 .order-ticket-panel {
   border-color: rgba(255, 255, 255, 0.125);
+  background:
+    linear-gradient(180deg, rgba(102, 227, 180, 0.03), transparent 8rem),
+    var(--surface);
+}
+
+.order-ticket-eyebrow {
+  margin: 0 0 0.42rem;
+  color: var(--accent);
+  font-size: 0.62rem;
+}
+
+.order-ticket-panel > h2 {
+  margin-bottom: 0.45rem;
+  font-size: 1.02rem;
+  letter-spacing: -0.015em;
 }
 
 .order-ticket-intro {
-  margin: 0 0 0.9rem;
+  margin: 0 0 0.95rem;
   color: var(--muted);
   font-size: 0.75rem;
   line-height: 1.5;
@@ -1789,20 +1804,20 @@ select.admin-control {
 }
 
 .order-ticket-toggle button {
-  min-height: 36px;
-  padding: 0.35rem 0.4rem;
+  min-height: 44px;
+  padding: 0.4rem 0.4rem;
   border: 0;
   border-radius: 9px;
   background: transparent;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-weight: 600;
   letter-spacing: 0.035em;
   line-height: 1;
   transition:
-    background-color 150ms var(--ease),
-    color 150ms var(--ease),
-    box-shadow 150ms var(--ease);
+    background-color 140ms var(--ease),
+    color 140ms var(--ease),
+    box-shadow 140ms var(--ease);
 }
 
 .order-ticket-toggle button:hover:not(:disabled) {
@@ -1860,15 +1875,16 @@ select.admin-control {
 
 .order-ticket-field input {
   width: 100%;
-  min-height: 46px;
-  padding: 0.55rem 0.8rem;
+  min-height: 48px;
+  padding: 0.6rem 0.85rem;
   border: 1px solid var(--border-strong);
   border-radius: 12px;
   background: var(--bg-elevated);
   color: var(--text);
-  font-size: 1rem;
+  font-size: 1.02rem;
   font-weight: 600;
   line-height: 1.2;
+  font-variant-numeric: tabular-nums;
 }
 
 .order-ticket-input-wrap input {
@@ -1914,24 +1930,25 @@ select.admin-control {
 }
 
 .order-ticket-chips button {
-  min-height: 34px;
-  padding: 0.3rem 0.2rem;
+  min-height: 44px;
+  padding: 0.35rem 0.2rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--text-secondary);
-  font-size: 0.68rem;
-  font-weight: 550;
+  font-size: 0.7rem;
+  font-weight: 600;
   line-height: 1;
   white-space: nowrap;
   transition:
-    background-color 150ms var(--ease),
-    border-color 150ms var(--ease),
-    color 150ms var(--ease);
+    background-color 140ms var(--ease),
+    border-color 140ms var(--ease),
+    color 140ms var(--ease);
 }
 
-.order-ticket-chips button:hover:not(:disabled) {
-  border-color: rgba(102, 227, 180, 0.34);
+.order-ticket-chips button:hover:not(:disabled),
+.order-ticket-chips button.is-selected {
+  border-color: rgba(102, 227, 180, 0.4);
   background: var(--accent-soft);
   color: var(--accent);
 }
@@ -1950,8 +1967,19 @@ select.admin-control {
 .order-ticket-quote-button,
 .order-ticket-submit {
   width: 100%;
-  min-height: 46px;
-  margin-top: 0.9rem;
+  min-height: 48px;
+  margin-top: 1rem;
+}
+
+.order-ticket-quote-button.is-refresh:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-raised);
+  color: var(--text);
+}
+
+.order-ticket-quote-button.is-refresh:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: var(--surface-2);
 }
 
 .order-ticket-status {
@@ -1970,18 +1998,20 @@ select.admin-control {
 }
 
 .order-ticket-preview {
-  margin-top: 0.95rem;
-  padding-top: 0.9rem;
-  border-top: 1px solid var(--border);
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elevated);
 }
 
 .order-ticket-preview h3 {
-  margin: 0 0 0.45rem;
-  font-size: 0.72rem;
+  margin: 0 0 0.6rem;
+  font-size: 0.63rem;
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 
 .order-ticket-summary {
@@ -1995,9 +2025,9 @@ select.admin-control {
   align-items: baseline;
   justify-content: space-between;
   gap: 0.9rem;
-  padding: 0.44rem 0;
+  padding: 0.48rem 0;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  font-size: 0.72rem;
+  font-size: 0.73rem;
   line-height: 1.4;
 }
 
@@ -2017,8 +2047,31 @@ select.admin-control {
   overflow-wrap: anywhere;
 }
 
+.order-ticket-summary-row.is-total {
+  margin-top: 0.2rem;
+  padding-top: 0.65rem;
+  border-top: 1px dashed var(--border-strong);
+}
+
+.order-ticket-summary-row.is-total dt {
+  color: var(--text-secondary);
+  font-weight: 550;
+}
+
+.order-ticket-summary-row.is-total dd {
+  font-size: 0.94rem;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
 .order-ticket-preview .detail-stale-warning {
-  margin: 0.7rem 0 0;
+  margin: 0.75rem 0 0;
+  border-left: 2px solid var(--danger);
+  font-weight: 550;
+}
+
+.order-ticket-preview .order-ticket-submit {
+  margin-top: 0.85rem;
 }
 
 .detail-user-order-list {
