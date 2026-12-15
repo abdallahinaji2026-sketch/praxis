@@ -2435,15 +2435,38 @@ select.admin-control {
 }
 
 .kyc-status-card {
+  position: relative;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.45rem 1rem;
+  overflow: hidden;
   margin: 1.25rem 0 1rem;
   padding: 1.3rem 1.4rem;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
+}
+
+.kyc-status-card::before {
+  position: absolute;
+  inset: 1rem auto 1rem 0;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  content: "";
+}
+
+.kyc-status-card[data-status="pending"]::before {
+  background: var(--ivory);
+}
+
+.kyc-status-card[data-status="verified"]::before {
+  background: var(--accent);
+}
+
+.kyc-status-card[data-status="rejected"]::before {
+  background: var(--danger);
 }
 
 .kyc-status-card h2 {

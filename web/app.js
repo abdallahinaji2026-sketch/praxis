@@ -1116,6 +1116,7 @@ function renderKycContent() {
 
   const statusCard = document.createElement("section");
   statusCard.className = "kyc-status-card";
+  statusCard.dataset.status = status;
   statusCard.setAttribute("aria-labelledby", "kyc-status-title");
   statusCard.append(
     createTextElement("h2", "", "Your KYC status"),
