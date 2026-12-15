@@ -11,6 +11,7 @@ import {
 } from "../src/market.js";
 import { createOpenMarket } from "../src/lifecycle.js";
 import { quoteOrder, QUOTE_VERSION, type QuoteResult } from "../src/quote.js";
+import { reconcile } from "../src/reconcile.js";
 import { buildServer } from "../src/server.js";
 import { createFundedUsers, snapshotMarket } from "./m2-helpers.js";
 import { MARKET_CREATOR_BOT_ID } from "./m3-helpers.js";
@@ -82,7 +83,8 @@ async function place(
   side: "buy" | "sell",
   outcome: "YES" | "NO",
   priceCents: number,
-  quantity: bigint
+  quantity: bigint,
+  expectedBookVersion?: string
 ): Promise<{ order: OrderView; trades: TradeView[] }> {
   const placed = await placeOrder(appPool, {
     actorId: userId,
@@ -92,6 +94,7 @@ async function place(
     outcome,
     priceCents,
     quantity,
+    expectedBookVersion,
   });
   return placed.result;
 }
@@ -337,6 +340,127 @@ describe("M5 quote", () => {
     expect(executed.order.remainingQuantity).not.toBe(
       quote.totals.unfilledQuantity
     );
+  });
+
+  it("rejects a stale confirmed book version and replays a successful order once", async () => {
+    const users = await createFundedUsers(ownerPool, appPool, 3, 1_000_000n);
+    const [maker, taker, other] = users;
+    const marketId = await makeMarket("confirmed-version");
+    const makerOrder = await place(
+      maker!.userId,
+      marketId,
+      "buy",
+      "NO",
+      30,
+      5n
+    );
+    const quote = await quoteOrder(appPool, {
+      marketId,
+      actorId: taker!.userId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 70,
+      quantity: "5",
+    });
+
+    await place(other!.userId, marketId, "buy", "NO", 20, 1n);
+    const beforeStaleAttempt = await fullSnapshot(
+      marketId,
+      users.map((user) => user!.userId)
+    );
+    await expect(
+      placeOrder(appPool, {
+        actorId: taker!.userId,
+        idempotencyKey: randomUUID(),
+        marketId,
+        side: "buy",
+        outcome: "YES",
+        priceCents: 70,
+        quantity: 5n,
+        expectedBookVersion: quote.bookVersion,
+      })
+    ).rejects.toMatchObject({ code: "quote_stale", httpStatus: 409 });
+    const afterStaleAttempt = await fullSnapshot(
+      marketId,
+      users.map((user) => user!.userId)
+    );
+    expect(afterStaleAttempt).toEqual(beforeStaleAttempt);
+
+    const freshQuote = await quoteOrder(appPool, {
+      marketId,
+      actorId: taker!.userId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 70,
+      quantity: "5",
+    });
+    const idempotencyKey = randomUUID();
+    const request = {
+      actorId: taker!.userId,
+      idempotencyKey,
+      marketId,
+      side: "buy" as const,
+      outcome: "YES" as const,
+      priceCents: 70,
+      quantity: 5n,
+      expectedBookVersion: freshQuote.bookVersion,
+    };
+    const first = await placeOrder(appPool, request);
+    const afterFirst = await fullSnapshot(
+      marketId,
+      users.map((user) => user!.userId)
+    );
+    const replay = await placeOrder(appPool, request);
+    expect(first.replayed).toBe(false);
+    expect(replay.replayed).toBe(true);
+    expect(replay.result).toEqual(first.result);
+    expect(
+      await fullSnapshot(
+        marketId,
+        users.map((user) => user!.userId)
+      )
+    ).toEqual(afterFirst);
+    expect(makerOrder.order.status).toBe("open");
+  });
+
+  it("allows only one concurrent order to consume the same confirmed book version", async () => {
+    const users = await createFundedUsers(ownerPool, appPool, 2, 1_000_000n);
+    const marketId = await makeMarket("concurrent-confirmation");
+    const quote = await quoteOrder(appPool, {
+      marketId,
+      actorId: users[0]!.userId,
+      side: "buy",
+      outcome: "YES",
+      priceCents: 50,
+      quantity: "1",
+    });
+    const results = await Promise.allSettled(
+      users.map((user) =>
+        placeOrder(appPool, {
+          actorId: user!.userId,
+          idempotencyKey: randomUUID(),
+          marketId,
+          side: "buy",
+          outcome: "YES",
+          priceCents: 50,
+          quantity: 1n,
+          expectedBookVersion: quote.bookVersion,
+        })
+      )
+    );
+
+    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+    const rejected = results.find((result) => result.status === "rejected");
+    expect(rejected).toMatchObject({
+      status: "rejected",
+      reason: { code: "quote_stale", httpStatus: 409 },
+    });
+    const orderCount = await ownerPool.query<{ count: number }>(
+      `SELECT count(*)::int AS count FROM orders WHERE market_id = $1`,
+      [marketId]
+    );
+    expect(orderCount.rows[0]?.count).toBe(1);
+    expect((await reconcile(appPool)).ok).toBe(true);
   });
 
   it("quotes the sell side with share reservation", async () => {

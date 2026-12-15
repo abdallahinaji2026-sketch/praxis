@@ -954,6 +954,88 @@ export async function updateSelfProfile(
   return profileView(row);
 }
 
+export interface KycSubmission {
+  residencyCountry: string;
+  residencyRegion?: string | null;
+}
+
+export async function submitKyc(
+  db: Pool,
+  userId: string,
+  input: KycSubmission
+): Promise<UserProfile> {
+  if (!isUuid(userId)) {
+    throw new ValidationError("userId must be a UUID");
+  }
+  const residencyCountry = normalizeCountryCode(
+    input.residencyCountry,
+    "residencyCountry"
+  );
+  const residencyRegion = normalizeRegionCode(
+    input.residencyRegion,
+    residencyCountry,
+    "residencyRegion"
+  );
+
+  const client = await db.connect();
+  let committed = false;
+  try {
+    await client.query("BEGIN");
+    const current = await client.query<{ kyc_status: KycStatus }>(
+      `SELECT kyc_status
+         FROM user_profiles
+        WHERE user_id = $1
+        FOR UPDATE`,
+      [userId]
+    );
+    const currentProfile = current.rows[0];
+    if (!currentProfile) {
+      throw new ActorNotFoundError();
+    }
+    if (
+      currentProfile.kyc_status === "pending" ||
+      currentProfile.kyc_status === "verified"
+    ) {
+      throw new LedgerError(
+        "A KYC submission is already pending or verified",
+        "kyc_submission_not_allowed",
+        409
+      );
+    }
+
+    const result = await client.query<ProfileRow>(
+      `UPDATE user_profiles
+          SET residency_country = $2,
+              residency_region = $3,
+              kyc_status = 'pending',
+              kyc_verified_at = NULL
+        WHERE user_id = $1
+        RETURNING user_id, residency_country, residency_region, kyc_status,
+                  kyc_verified_at, date_of_birth, withdrawal_status,
+                  daily_trade_limit_cents, created_at, updated_at`,
+      [userId, residencyCountry, residencyRegion]
+    );
+    const row = result.rows[0];
+    if (!row) {
+      throw new ActorNotFoundError();
+    }
+    await client.query("COMMIT");
+    committed = true;
+    return profileView(row);
+  } catch (error) {
+    if (!committed) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        // Keep the original failure.
+      }
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
 export interface ComplianceUpdate {
   actorId: string;
   userId: string;

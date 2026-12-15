@@ -10,6 +10,7 @@ import {
   loadOrCreateDemoCredentials,
   runM6DemoSeed,
 } from "../scripts/seed-m6-demo.js";
+import { closeProposeFinalize } from "./m3-helpers.js";
 import {
   cleanupTestDatabase,
   resetAndMigrate,
@@ -185,11 +186,13 @@ describe("M6 local demo seed", () => {
       expect(spec.fallback_source_url).toMatch(/^https:\/\//);
     }
 
-    const book = await getOrderBook(appPool, firstMarket!.marketId);
-    expect(book.bids.YES.length).toBeGreaterThan(0);
-    expect(book.bids.NO.length).toBeGreaterThan(0);
-    expect(book.asks.YES.length).toBeGreaterThan(0);
-    expect(book.asks.NO.length).toBeGreaterThan(0);
+    for (const market of first.markets) {
+      const book = await getOrderBook(appPool, market.marketId);
+      expect(book.bids.YES.length).toBeGreaterThan(0);
+      expect(book.bids.NO.length).toBeGreaterThan(0);
+      expect(book.asks.YES.length).toBeGreaterThan(0);
+      expect(book.asks.NO.length).toBeGreaterThan(0);
+    }
     const history = await getMarketHistory(appPool, firstMarket!.marketId, {
       outcome: "YES",
       bucket: "1h",
@@ -267,6 +270,45 @@ describe("M6 local demo seed", () => {
     });
     expect(savedCredentials).toEqual(
       await loadOrCreateDemoCredentials(credentialsPath, {})
+    );
+
+    const journey = await closeProposeFinalize(appPool, firstMarket!.marketId, {
+      actorId: first.accounts.resolver.id,
+      outcome: "YES",
+    });
+    expect(journey).toMatchObject({
+      status: "resolved",
+      resolution: "YES",
+      settlement: { settlementPriceCents: 100 },
+    });
+    const lifecycle = await appPool.query<{
+      status: string;
+      resolution: string | null;
+      public_events: string[];
+    }>(
+      `SELECT m.status, s.resolution,
+              ARRAY(
+                SELECT event_type::text
+                  FROM public_log_entries e
+                 WHERE e.market_id = m.id
+                 ORDER BY e.sequence
+              ) AS public_events
+         FROM markets m
+         JOIN settlements s ON s.market_id = m.id
+        WHERE m.id = $1`,
+      [firstMarket!.marketId]
+    );
+    expect(lifecycle.rows[0]).toMatchObject({
+      status: "resolved",
+      resolution: "YES",
+    });
+    expect(lifecycle.rows[0]?.public_events).toEqual(
+      expect.arrayContaining([
+        "market_closed",
+        "resolution_proposed",
+        "market_resolved",
+        "settlement_completed",
+      ])
     );
   });
 });

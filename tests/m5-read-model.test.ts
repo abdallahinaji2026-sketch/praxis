@@ -199,6 +199,112 @@ describe("M5 market read model", () => {
     expect(detail.publicLog.entryCount).toBeGreaterThanOrEqual(1);
   });
 
+  it("searches visible market questions and symbols without revealing hidden local markets", async () => {
+    const user = await createUser(appPool);
+    const visibleQuestion = await makeMarket({
+      label: "orionsignalquestion",
+      categories: ["culture"],
+      spec: { question: "Will the public OrionSignal event happen?" },
+    });
+    const visibleSymbol = await makeMarket({
+      label: "orionsignal",
+      categories: ["culture"],
+      spec: { question: "Does the second visible test market pass?" },
+    });
+    const hiddenLocal = await makeMarket({
+      label: "hiddenorionsignal",
+      categories: ["culture"],
+      visibility: "local",
+      countryCode: "CA",
+      spec: { question: "Will HiddenOnlyZZ and OrionSignal appear?" },
+    });
+
+    const page = await listMarkets(appPool, {
+      userId: user.userId,
+      search: "  ORIONSIGNAL ",
+      category: "culture",
+      sort: "symbol",
+      limit: 100,
+    });
+    const visibleIds = page.markets.map((market) => market.marketId);
+    expect(page.filters.search).toBe("ORIONSIGNAL");
+    expect(visibleIds).toContain(visibleQuestion);
+    expect(visibleIds).toContain(visibleSymbol);
+    expect(visibleIds).not.toContain(hiddenLocal);
+    expect(
+      page.markets.some((market) => market.question?.includes("HiddenOnlyZZ"))
+    ).toBe(false);
+
+    const hiddenOnly = await listMarkets(appPool, {
+      userId: user.userId,
+      search: "HiddenOnlyZZ",
+      category: "culture",
+      limit: 100,
+    });
+    expect(hiddenOnly.markets).toEqual([]);
+
+    const firstPage = await listMarkets(appPool, {
+      userId: user.userId,
+      search: "orionsignal",
+      category: "culture",
+      sort: "symbol",
+      limit: 1,
+    });
+    expect(firstPage.nextCursor).not.toBeNull();
+    await expect(
+      listMarkets(appPool, {
+        userId: user.userId,
+        search: "second",
+        category: "culture",
+        sort: "symbol",
+        limit: 1,
+        cursor: firstPage.nextCursor,
+      })
+    ).rejects.toMatchObject({ code: "invalid_cursor", httpStatus: 400 });
+    await expect(
+      listMarkets(appPool, {
+        userId: user.userId,
+        search: "x".repeat(101),
+        category: "culture",
+      })
+    ).rejects.toMatchObject({ code: "validation_error" });
+
+    const tokenValue = await issueTestToken(appPool, user.userId);
+    const app = server({});
+    try {
+      const response = await app.inject({
+        method: "GET",
+        url: "/v1/markets?search=OrionSignal&category=culture&limit=100",
+        headers: {
+          ...bearerHeaders(tokenValue),
+          "x-praxis-country": "US",
+          "x-praxis-region": "NV",
+        },
+      });
+      expect(response.statusCode).toBe(200);
+      const responseMarkets = response.json().markets as Array<{
+        marketId: string;
+        question: string | null;
+      }>;
+      expect(responseMarkets.map((market) => market.marketId)).toContain(
+        visibleQuestion
+      );
+      expect(responseMarkets.map((market) => market.marketId)).toContain(
+        visibleSymbol
+      );
+      expect(responseMarkets.map((market) => market.marketId)).not.toContain(
+        hiddenLocal
+      );
+      expect(
+        responseMarkets.some((market) =>
+          market.question?.includes("HiddenOnlyZZ")
+        )
+      ).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("derives the implied probability from the effective-book midpoint", async () => {
     const users = await createFundedUsers(ownerPool, appPool, 2, 1_000_000n);
     const marketId = await makeMarket({

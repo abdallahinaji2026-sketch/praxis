@@ -18,6 +18,7 @@ import {
   MarketNotOpenError,
   OrderNotCancellableError,
   OrderNotFoundError,
+  StaleOrderQuoteError,
 } from "./marketErrors.js";
 import { runIdempotentOperation, translateM2DatabaseError, type OperationContext } from "./operations.js";
 import { InsufficientSharesError, postShareWithin } from "./shareLedger.js";
@@ -115,6 +116,7 @@ export interface PlaceOrderInput {
   outcome: Outcome;
   priceCents: number;
   quantity: bigint;
+  expectedBookVersion?: string;
   /** Trusted server-derived country; never accepted from an order body. */
   locationCountry?: string | null;
   /** Trusted server-derived state/region; never accepted from an order body. */
@@ -306,6 +308,23 @@ function assertQuantity(value: bigint): bigint {
   }
   if (value > 9_223_372_036_854_775_807n) {
     throw new ValidationError("quantity is outside the signed 64-bit range");
+  }
+  return value;
+}
+
+function assertBookVersion(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (
+    typeof value !== "string" ||
+    value.length > 19 ||
+    !/^(0|[1-9]\d*)$/.test(value) ||
+    BigInt(value) > 9_223_372_036_854_775_807n
+  ) {
+    throw new ValidationError(
+      "expectedBookVersion must be a non-negative signed 64-bit integer string"
+    );
   }
   return value;
 }
@@ -1395,6 +1414,7 @@ export async function placeOrder(
   assertIdempotencyKey(input.idempotencyKey);
   const priceCents = assertPrice(input.priceCents);
   const quantity = assertQuantity(input.quantity);
+  const expectedBookVersion = assertBookVersion(input.expectedBookVersion);
   if (input.side !== "buy" && input.side !== "sell") {
     throw new ValidationError("side must be buy or sell");
   }
@@ -1415,10 +1435,24 @@ export async function placeOrder(
         outcome: input.outcome,
         priceCents: priceCents.toString(),
         quantity: quantity.toString(),
+        ...(expectedBookVersion === undefined
+          ? {}
+          : { expectedBookVersion }),
       },
     },
     async (context) => {
       const market = await loadMarketForWrite(context.client, marketId);
+      if (expectedBookVersion !== undefined) {
+        const book = await context.client.query<{ version: string }>(
+          `SELECT COALESCE(version, 0)::text AS version
+             FROM market_book_state
+            WHERE market_id = $1`,
+          [marketId]
+        );
+        if ((book.rows[0]?.version ?? "0") !== expectedBookVersion) {
+          throw new StaleOrderQuoteError();
+        }
+      }
       if (market.status !== "open") {
         throw new MarketNotOpenError(market.status);
       }

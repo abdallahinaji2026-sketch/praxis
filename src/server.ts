@@ -1,5 +1,6 @@
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import { readFile } from "node:fs/promises";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -65,6 +66,7 @@ import {
   revokeSession,
   rotateSession,
   signup,
+  submitKyc,
   updateKyc,
   updateSelfProfile,
   type AuthSession,
@@ -86,6 +88,7 @@ import {
 } from "./readModel.js";
 import { getMarketHistory, type HistoryBucket } from "./history.js";
 import { quoteOrder } from "./quote.js";
+import { getUserPortfolioPositions } from "./portfolio.js";
 import { utcDayRange } from "./faucetPolicy.js";
 import { MarketNotFoundError } from "./marketErrors.js";
 import {
@@ -98,14 +101,18 @@ import {
 import {
   ADMIN_ROLE_MATRIX,
   getAdminDisputes,
+  getFinalizationQueue,
+  getKycQueue,
   getAdminMarkets,
   getMarketAudit,
   getResolutionQueue,
   getSanctions,
   getUserRestrictions,
+  requireComplianceQueueRole,
   requireAdminRole,
   type AdminMarketSort,
 } from "./adminReads.js";
+import { getAdminRoles } from "./m3Context.js";
 
 const SYSTEM_USER_ID = "00000000-0000-0000-0000-000000000001";
 const SYSTEM_FAUCET_ACCOUNT_ID = "00000000-0000-0000-0000-000000000002";
@@ -219,9 +226,12 @@ function assertCookieMutation(request: FastifyRequest, auth: AuthConfig): void {
 
   const csrfCookie = cookieValue(request, CSRF_COOKIE_NAME);
   const csrfHeader = request.headers[CSRF_HEADER_NAME];
+  const path = request.url.split("?", 1)[0];
   const bindingToken =
-    cookieValue(request, SESSION_COOKIE_NAME) ??
-    cookieValue(request, PRE_AUTH_COOKIE_NAME);
+    path === "/v1/auth/signup" || path === "/v1/auth/login"
+      ? cookieValue(request, PRE_AUTH_COOKIE_NAME)
+      : cookieValue(request, SESSION_COOKIE_NAME) ??
+        cookieValue(request, PRE_AUTH_COOKIE_NAME);
   const expectedCsrf = bindingToken
     ? csrfTokenForSession(bindingToken)
     : undefined;
@@ -669,6 +679,61 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return authenticateRequest(pool, authorizationFromRequest(request));
   }
 
+  async function sendWebPage(reply: FastifyReply): Promise<FastifyReply> {
+    const html = await readFile(new URL("../web/index.html", import.meta.url), "utf8");
+    return reply
+      .header("cache-control", "no-store")
+      .header(
+        "content-security-policy",
+        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+      )
+      .header("referrer-policy", "same-origin")
+      .header("x-content-type-options", "nosniff")
+      .type("text/html; charset=utf-8")
+      .send(html);
+  }
+
+  async function sendWebAsset(
+    reply: FastifyReply,
+    fileName:
+      | "app.css"
+      | "app.js"
+      | "order-ticket.js"
+      | "public-log-verifier.js"
+      | "favicon.svg",
+    contentType: string
+  ): Promise<FastifyReply> {
+    const contents = await readFile(new URL(`../web/${fileName}`, import.meta.url), "utf8");
+    return reply
+      .header("cache-control", "no-store")
+      .header("x-content-type-options", "nosniff")
+      .type(contentType)
+      .send(contents);
+  }
+
+  async function serveProtectedWebPage(
+    request: FastifyRequest,
+    reply: FastifyReply
+  ): Promise<FastifyReply> {
+    const requestedPath = request.url.split("?", 1)[0] || "/";
+    const loginUrl = `/login?next=${encodeURIComponent(requestedPath)}`;
+    if (!cookieValue(request, SESSION_COOKIE_NAME)) {
+      return reply.redirect(loginUrl);
+    }
+
+    try {
+      await requireActor(request);
+    } catch (error) {
+      if (error instanceof LedgerError && error.httpStatus === 401) {
+        clearSessionCookies(reply);
+        return reply.redirect(loginUrl);
+      }
+      throw error;
+    }
+
+    return sendWebPage(reply);
+  }
+
   /**
    * Location is taken only from headers named in server configuration. The
    * client can never supply these through a request body or query string.
@@ -749,6 +814,31 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   }
 
   app.get("/health", async () => ({ status: "ok", currency: "PLAY" }));
+
+  app.get("/login", async (_request, reply) => sendWebPage(reply));
+  app.get("/signup", async (_request, reply) => sendWebPage(reply));
+  app.get("/assets/app.css", async (_request, reply) =>
+    sendWebAsset(reply, "app.css", "text/css; charset=utf-8")
+  );
+  app.get("/assets/app.js", async (_request, reply) =>
+    sendWebAsset(reply, "app.js", "text/javascript; charset=utf-8")
+  );
+  app.get("/assets/order-ticket.js", async (_request, reply) =>
+    sendWebAsset(reply, "order-ticket.js", "text/javascript; charset=utf-8")
+  );
+  app.get("/assets/public-log-verifier.js", async (_request, reply) =>
+    sendWebAsset(reply, "public-log-verifier.js", "text/javascript; charset=utf-8")
+  );
+  app.get("/assets/favicon.svg", async (_request, reply) =>
+    sendWebAsset(reply, "favicon.svg", "image/svg+xml")
+  );
+  app.get("/", serveProtectedWebPage);
+  app.get("/markets/:marketId", serveProtectedWebPage);
+  app.get("/markets/:marketId/log", serveProtectedWebPage);
+  app.get("/portfolio", serveProtectedWebPage);
+  app.get("/kyc", serveProtectedWebPage);
+  app.get("/log", serveProtectedWebPage);
+  app.get("/admin", serveProtectedWebPage);
 
   // -------------------------------------------------------------------------
   // Authentication and self-service identity
@@ -1037,6 +1127,16 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     return getProfile(pool, actor.userId);
   });
 
+  app.get("/v1/me/admin-roles", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Admin roles are scoped to the authenticated user");
+    }
+    return { roles: await getAdminRoles(pool, actor.userId) };
+  });
+
   app.get("/v1/me/positions", async (request) => {
     consumeRead(request);
     const actor = await requireActor(request);
@@ -1055,6 +1155,20 @@ export function buildServer(options: ServerOptions): FastifyInstance {
             : Number(queryString(query.limit, "limit")),
         cursor: cursorFrom(query.cursor) ?? null,
       }
+    );
+  });
+
+  app.get("/v1/me/portfolio", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    const query = request.query as Record<string, unknown>;
+    if (query.userId !== undefined) {
+      throw new ValidationError("Portfolio data is scoped to the authenticated user");
+    }
+    return getUserPortfolioPositions(
+      pool,
+      actor.userId,
+      await visibleMarketIdsFor(actor, request)
     );
   });
 
@@ -1099,6 +1213,23 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           : body.dateOfBirth === null
             ? null
             : requiredString(body.dateOfBirth, "dateOfBirth"),
+    });
+  });
+
+  app.patch("/v1/me/kyc", async (request) => {
+    const actor = await requireActor(request);
+    const body = bodyObject(request.body);
+    return submitKyc(pool, actor.userId, {
+      residencyCountry: requiredString(
+        body.residencyCountry,
+        "residencyCountry"
+      ),
+      residencyRegion:
+        body.residencyRegion === undefined
+          ? undefined
+          : body.residencyRegion === null
+            ? null
+            : requiredString(body.residencyRegion, "residencyRegion"),
     });
   });
 
@@ -1213,6 +1344,32 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   // Admin read APIs (M5)
   // -------------------------------------------------------------------------
 
+  app.get("/v1/admin/kyc-queue", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireComplianceQueueRole(pool, actor.userId);
+    const query = request.query as Record<string, unknown>;
+    return getKycQueue(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
+  app.get("/v1/admin/finalization-queue", async (request) => {
+    const actor = await requireActor(request);
+    consumeActor(adminActorLimiter, actor);
+    await requireAdminRole(
+      pool,
+      actor.userId,
+      ADMIN_ROLE_MATRIX.finalizationQueue
+    );
+    const query = request.query as Record<string, unknown>;
+    return getFinalizationQueue(pool, {
+      limit: queryString(query.limit, "limit") ?? undefined,
+      cursor: cursorFrom(query.cursor) ?? null,
+    });
+  });
+
   app.get("/v1/admin/markets", async (request) => {
     const actor = await requireActor(request);
     consumeActor(adminActorLimiter, actor);
@@ -1312,6 +1469,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         query.category === undefined
           ? null
           : normalizeSlug(query.category, "category"),
+      search: queryString(query.search, "search"),
       tags: parseListCsv(query.tags, "tags"),
       tagMode: tagModeFrom(query.tagMode),
       productType: productTypeFilterFrom(query.productType),
@@ -1863,6 +2021,10 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       outcome: outcomeFrom(body.outcome),
       priceCents: parsePriceCents(body.priceCents),
       quantity: parsePositiveInteger(body.quantity, "quantity"),
+      expectedBookVersion:
+        body.expectedBookVersion === undefined
+          ? undefined
+          : requiredString(body.expectedBookVersion, "expectedBookVersion"),
       locationCountry: location.country,
       locationRegion: location.region,
     });

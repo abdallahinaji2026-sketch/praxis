@@ -84,6 +84,7 @@ export interface MarketListResponse {
   filters: {
     status: MarketStatus[];
     category: string | null;
+    search: string | null;
     tags: string[];
     tagMode: "any" | "all";
     productType: ProductType | null;
@@ -98,6 +99,7 @@ export interface ListMarketsOptions {
   locationRegion?: string | null;
   statuses?: MarketStatus[];
   category?: string | null;
+  search?: string | null;
   tags?: string[];
   tagMode?: "any" | "all";
   productType?: ProductType | null;
@@ -309,6 +311,10 @@ export async function listMarkets(
   if (statuses.length === 0) {
     throw new ValidationError("status must contain at least one status");
   }
+  const search = input.search?.trim() ?? "";
+  if (search.length > 100) {
+    throw new ValidationError("search may contain at most 100 characters");
+  }
   if (statuses.includes("draft")) {
     throw new ValidationError("draft markets are never visible in the catalogue");
   }
@@ -333,6 +339,7 @@ export async function listMarkets(
   const hash = filterHash({
     status: statuses,
     category,
+    search,
     tags,
     tagMode,
     productType: input.productType ?? null,
@@ -358,6 +365,14 @@ export async function listMarkets(
   where[1] = where[1].replace("$country", countryParam);
   const statusesParam = add(statuses);
   where[2] = where[2].replace("$statuses", statusesParam);
+
+  if (search !== "") {
+    const searchParam = add(search);
+    where.push(
+      `(strpos(lower(coalesce(s.question, '')), lower(${searchParam})) > 0
+         OR strpos(lower(m.symbol), lower(${searchParam})) > 0)`
+    );
+  }
 
   if (input.productType !== undefined && input.productType !== null) {
     where.push(`s.product_type = ${add(input.productType)}::product_type`);
@@ -642,6 +657,7 @@ export async function listMarkets(
     filters: {
       status: statuses,
       category,
+      search: search === "" ? null : search,
       tags,
       tagMode,
       productType: input.productType ?? null,

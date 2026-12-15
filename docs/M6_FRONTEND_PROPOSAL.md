@@ -90,6 +90,7 @@ Use the same dark theme as the supplied mockups, but make authentication the fir
 ### Market list (`/`)
 
 - Use the supplied market-list design as a visual reference: clear market questions, prominent probability, YES/NO prices, close time, category filters, search, and sort.
+- Search uses the existing `GET /v1/markets` route, matching the question or symbol after the server's visibility filter; cursor state is bound to the search text.
 - Remove the market images, hot-topic/activity ticker, and one-click order placement from cards. Market cards navigate to market detail; placing an order requires the full quote and confirmation.
 - Show an empty state when no visible markets match, loading placeholders while fetching, and a recoverable error with retry. Do not reveal hidden-market names or IDs in counts, error text, search suggestions, or filters.
 
@@ -97,7 +98,7 @@ Use the same dark theme as the supplied mockups, but make authentication the fir
 
 - Match the supplied market-page layout: a large probability number and YES/NO price bar; a status strip; a responsive chart and order book; an order ticket; and rules/source information.
 - Use the server's probability when available. If there is no usable market price, show `—`/“No price yet,” not a made-up 50%. Label probability as a market price/estimate, not a guaranteed forecast.
-- The order ticket supports Buy/Sell and YES/NO at a limit price. Buys use a PLAY budget and quick-amount chips (`+10`, `+50`, `+100`, `+500` PLAY); sells use whole-share quantity because they reserve shares rather than cash. Display quoted whole shares, average price, fee, total cost/proceeds, and the maximum payout or loss where supported. Require explicit confirmation of the current quote; refresh it if the book changes. The UI must not call this a “Market” order.
+- The order ticket supports Buy/Sell and YES/NO at a limit price. Buys use a PLAY budget and quick-amount chips (10, 50, 100, and 500 PLAY); sells use whole-share quantity because they reserve shares rather than cash. Display quoted whole shares, average price, fees, immediate cost/proceeds, gross payout if all shares win, and required cash reserve including the fee buffer. Require explicit confirmation of the current quote; refresh it if the book changes, and send its book version so the server rejects a stale confirmation atomically. Until the portfolio step, show the user's open orders on market detail so they can cancel them there. The UI must not call this a “Market” order.
 - Show order-book depth and executed-trade history from the existing APIs. Poll at a bounded interval, allow only one in-flight request per resource, pause or slow polling in a background tab, and respect server throttling/`Retry-After`. No scrolling live ticker.
 - Show the market rules, primary and fallback sources, scheduled close time, proposal evidence, and resolution/VOID times from lifecycle data. Give timestamps a clear timezone.
 - Show **Dispute this proposal** only to a logged-in user with a current nonzero position in that market, while a proposal exists and the server's dispute window is open. Explain the deadline and that the reason is included in the public lifecycle log. The server/database must independently check current holdings and reject ineligible or late disputes; client-side hiding alone is not authorization.
@@ -131,7 +132,7 @@ Show available and reserved PLAY, each market/outcome position, open sell reserv
 
 Provide a minimal role-protected console using the existing lifecycle operations:
 
-- **Propose resolution:** enter YES/NO/VOID, evidence URL, notes, and the required VOID price where applicable.
+- **Propose resolution:** enter YES/NO/VOID, evidence URL, and notes. For VOID, explain that the existing server derives the settlement price from the market's configured cancellation policy; do not accept a user-selected price.
 - **Review dispute:** list open disputes; reject with reasoning or uphold with a selected outcome and reasoning.
 - **Emergency VOID:** enter a reason, show the selected market and consequences, and require explicit confirmation before calling the existing operation.
 
@@ -204,10 +205,10 @@ Each substep has a concrete command or browser action so it can be reviewed on i
 | 2c | Budget-based limit quote and the requested signup/top-up faucet policy. | Run `npm test`; quote a fixed PLAY budget, then exercise below/at/above threshold and same-day top-up attempts. |
 | 2d | Database-produced log `hashInput` and browser field-by-field verifier. | Run `npm test`; open a seeded market log, click **Verify chain consistency**, then run mismatch tests for each displayed field. |
 | 2e | Automatic finalization/settlement of undisputed proposals after the dispute window, with deadline locking, retries, and per-market failure isolation. | Run `npm test -- tests/m3-lifecycle.test.ts`; verify no early finalization, an open dispute blocks it, a deadline dispute is rejected consistently, tick/manual races settle once, failures do not block other markets, VOID settles, and `reconcile()` passes. |
-| 3 | Login/signup and protected application shell. | Open `/` in a private browser window, confirm redirect to login, then sign up and land on the market list. |
+| 3 | Login/signup and protected application shell. | Open `/` in a private browser window, confirm redirect to login, sign up, and land in the protected shell. Step 4a adds the market list. |
 | 4a | Responsive market list, filters, search, empty/loading/error states. | Sign in as the seeded trader, open `/`, filter/search visible markets, and check the phone viewport. |
 | 4b | Market detail reads: probability, bounded chart ranges, order book, sources, status strip, and lifecycle states. | Open each seeded market and confirm the no-trades, closed, disputed, resolved, and VOID views; confirm no `All` range or market images. |
-| 4c | Limit-only order ticket, budget chips, exact quote confirmation, and cancel flow. | On an open seeded market, select YES/NO, choose a budget chip, review fee/shares, confirm a limit order, and cancel it from the portfolio. |
+| 4c | Limit-only order ticket, budget chips, exact quote confirmation, stale-quote rejection, and cancel flow. | On an open seeded market, select YES/NO, choose a budget chip, review fee/shares, confirm a limit order, then cancel it from **Your open orders** on market detail. |
 | 4d | Position-gated dispute action and lifecycle/status refresh. | As a trader holding shares, open the dispute during the demo window; sign in as a user with no position and confirm the button is absent. |
 | 5 | Portfolio and public-log verifier. | Open `/portfolio`, compare fee-inclusive position/PnL values to API test fixtures, and verify a redacted participant log entry in the browser. |
 | 6 | Admin lifecycle screens and complete browser journey. | Sign in separately as creator/resolver/reviewer, propose and decide a resolution or VOID, and run the Playwright lifecycle suite. |

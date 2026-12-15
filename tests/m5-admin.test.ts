@@ -165,6 +165,13 @@ describe("M5 admin reads", () => {
       ],
       audit: ["market_creator", "resolver", "dispute_reviewer", "system"],
       resolutionQueue: ["resolver", "dispute_reviewer", "system"],
+      finalizationQueue: [
+        "market_creator",
+        "resolver",
+        "dispute_reviewer",
+        "compliance",
+        "system",
+      ],
       disputes: ["dispute_reviewer", "system"],
       restrictions: ["compliance", "system"],
       sanctions: ["compliance", "system"],
@@ -188,6 +195,7 @@ describe("M5 admin reads", () => {
       ["markets", ADMIN_ROLE_MATRIX.markets],
       ["audit", ADMIN_ROLE_MATRIX.audit],
       ["resolutionQueue", ADMIN_ROLE_MATRIX.resolutionQueue],
+      ["finalizationQueue", ADMIN_ROLE_MATRIX.finalizationQueue],
       ["disputes", ADMIN_ROLE_MATRIX.disputes],
       ["restrictions", ADMIN_ROLE_MATRIX.restrictions],
       ["sanctions", ADMIN_ROLE_MATRIX.sanctions],
@@ -255,6 +263,16 @@ describe("M5 admin reads", () => {
           url: "/v1/admin/resolution-queue",
           allowed: "dispute_reviewer",
           denied: "market_creator",
+        },
+        {
+          url: "/v1/admin/finalization-queue",
+          allowed: "compliance",
+          denied: "none",
+        },
+        {
+          url: "/v1/admin/kyc-queue",
+          allowed: "compliance",
+          denied: "resolver",
         },
         {
           url: "/v1/admin/disputes",
