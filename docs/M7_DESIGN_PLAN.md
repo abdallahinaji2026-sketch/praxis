@@ -1,6 +1,6 @@
 # M7 Design Plan — Quiet Terminal
 
-Branch: `m7-design` (from merged `main` at `b541eea`). This branch is not to be merged.
+Branch: `m7-design` (from merged `main` at `b541eea`). Do not merge as part of this work.
 Scope: `web/` UI only (plain JS/CSS, no frameworks). Keep the existing CLOB-only trading architecture; do not add an AMM. Backend, money, auth, permissions, migrations, and settlement stay untouched.
 
 ## Library evaluation
@@ -33,14 +33,15 @@ The license and size columns below describe applicability to PRAXIS, not upstrea
 
 ### Measured app asset sizes
 
-Measured from the tracked `main` files and the current `m7-design` files using Python `gzip.compress` (level 9, `mtime=0`). JavaScript totals sum the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`); each module is compressed independently before summing.
+Measured from the tracked `main` files and the current `m7-design` working tree using Python `gzip.compress` (level 9, `mtime=0`). JavaScript totals sum the three separately served modules (`app.js`, `order-ticket.js`, and `public-log-verifier.js`); each module is compressed independently before summing.
 
 | Revision | CSS raw | CSS gzip | JavaScript modules raw | JavaScript modules gzip |
 |---|---:|---:|---:|---:|
 | `main` at `b541eea` | 42,219 B | 7,583 B | 180,432 B | 36,870 B |
 | `m7-design` after all screen commits | 75,230 B | 11,441 B | 195,945 B | 38,990 B |
 | `m7-design` after UI refinements (`90df206`) | 78,765 B | 11,988 B | 207,133 B | 41,352 B |
-| Change from `main` | +36,546 B | +4,405 B | +26,701 B | +4,482 B |
+| `m7-design` with order-book and portfolio refinements | 79,805 B | 12,140 B | 214,134 B | 43,008 B |
+| Change from `main` | +37,586 B | +4,557 B | +33,702 B | +6,138 B |
 
 CSS and JavaScript sizes are source-asset measurements, not transfer sizes after server or proxy compression. Each JavaScript module is gzip-measured independently before summing.
 
@@ -81,6 +82,30 @@ CSS and JavaScript sizes are source-asset measurements, not transfer sizes after
 
 **Validation results.** After the priority UI refinements, `node --check web/app.js`, `npm run typecheck`, and `git diff --check` passed. Playwright verification against an isolated mock API confirmed that search, category, sort, and open/history filters update and restore from the URL; the history filter showed resolved results, and back navigation restored the selected filter. No horizontal overflow was measured at 390 px or 1440 px. The screenshots use mock market data and do not represent a database-backed journey.
 
-Latest validation: `npm run typecheck` passed; `npm test` passed 195 tests; `npm run test:fuzz` passed 195 tests; and `npm run test:scale` passed 1 test. `.gitattributes` enforces LF for the verifier source, served verifier, and related tests; the shell test compares generated and served verifier text after newline normalization.
+### Order-book and portfolio additions
 
-`tests/m7-signup-settlement.test.ts` covers an HTTP-level cookie-auth journey through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It runs in the existing unique `praxis_test_*` database harness; test-only roles and data are created there. This uses Fastify `server.inject` and the scheduler, not a real browser: the repository has no Playwright test harness. No production backend, money, auth, permissions, migration, or settlement logic was changed.
+- The market detail book renders cumulative depth bars for existing bid/ask levels; open orders retain the existing cancel endpoint and now have specific accessible cancel names. No API or trading behavior changed.
+- Portfolio now offers a client-side CSV download for available/reserved balances, positions, and open orders, with formula-safe text fields. Its summary reports open-position count and exact aggregate realized PnL; unrealized PnL remains labeled as an estimate.
+- A Brier score is intentionally not shown: the current API does not expose a user's forecast history. Scoring market prices or fills as personal forecasts would be misleading, and adding forecast storage would cross the UI-only scope.
+- Real-browser screenshots are in `docs/design/m7/`: `browser-order-book-open-orders-390.png`, `browser-order-book-open-orders-1440.png`, `browser-portfolio-export-390.png`, `browser-portfolio-export-1440.png`, `browser-public-verifier-390.png`, and `browser-public-verifier-1440.png`.
+
+### Browser journey, accessibility, and demo setup
+
+The Playwright Chromium journey (`npm run test:e2e`) exercises signup/session, KYC submission, market search/filtering, order quote/review/placement, open-order cancellation, portfolio CSV download, market resolution, settled portfolio state, and public-log verification in a real browser. It creates a unique `praxis_test_*` database, applies migrations and test fixtures, starts an in-process server on an available localhost port, and drops only that test database during cleanup. It does not write to `praxis` or `praxis_old`. Signup passwords are random, held in memory, and never printed; Playwright failure screenshots and traces are disabled.
+
+On Windows, start the dedicated Postgres service, install the browser once, then run:
+
+```powershell
+docker compose up -d db
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+Set `$env:UPDATE_M7_SCREENSHOTS = "1"` before `npm run test:e2e` to regenerate the six browser screenshots. The browser test checks no horizontal overflow on the market list, market detail, portfolio, and public verifier at 390 px and 1440 px; it checks keyboard focus visibility, the 2 px focus outline, accessible cumulative-depth labels, and the named cancel action. Download assertions verify the portfolio CSV contents.
+
+This is the safe end-to-end demo path for this scope: fixtures contain clearly disclosed fictional PLAY balances and use the isolated test database. The legacy `npm run demo:m6:seed` is not used here because it is restricted to the `praxis` database; do not run it for this isolated verification.
+
+`.gitattributes` enforces LF for the verifier source, served verifier, and related tests; the shell test compares generated and served verifier text after newline normalization.
+
+`tests/m7-signup-settlement.test.ts` complements the browser journey with an HTTP-level cookie-auth flow through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It uses Fastify `server.inject` and the scheduler in the unique `praxis_test_*` database harness. The M7 additions are client-side UI, browser-test infrastructure, documentation, and screenshots; no production backend, money, auth, permissions, migration, or settlement logic was changed.

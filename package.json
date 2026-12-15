@@ -16,7 +16,8 @@
     "test:fuzz": "node scripts/run-vitest.mjs fuzz",
     "test:scale": "node scripts/run-vitest.mjs scale",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "playwright test --config=playwright.config.mjs"
   },
   "dependencies": {
     "@node-rs/argon2": "^2.2.2",
@@ -24,6 +25,7 @@
     "pg": "^8.16.3"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.0",
     "@types/node": "^24.10.0",
     "@types/pg": "^8.15.6",
     "fast-check": "^4.3.0",

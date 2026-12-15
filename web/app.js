@@ -1139,10 +1139,13 @@ function renderPortfolioPage(user) {
             <h1>Portfolio</h1>
             <p class="market-intro-copy">Positions and PnL are calculated from your own fills. PnL is shown in PLAY and has no cash value.</p>
           </div>
-          <button id="portfolio-refresh" class="secondary-button" type="button">Refresh</button>
+          <div class="portfolio-heading-actions">
+            <button id="portfolio-export" class="secondary-button" type="button" disabled>Download CSV</button>
+            <button id="portfolio-refresh" class="secondary-button" type="button">Refresh</button>
+          </div>
         </div>
         <p id="portfolio-notice" class="portfolio-notice" role="status" aria-live="polite"></p>
-        <section class="portfolio-summary-grid" id="portfolio-summary" aria-label="PLAY balance"></section>
+        <section class="portfolio-summary-grid" id="portfolio-summary" aria-label="Portfolio balances and performance"></section>
         <section class="portfolio-section" aria-labelledby="portfolio-positions-title">
           <h2 id="portfolio-positions-title">Positions and PnL</h2>
           <div id="portfolio-positions" class="portfolio-card-grid" aria-live="polite" aria-busy="true"></div>
@@ -1163,6 +1166,9 @@ function renderPortfolioPage(user) {
       portfolioState.notice = "";
       void loadPortfolio();
     });
+  document
+    .querySelector("#portfolio-export")
+    .addEventListener("click", downloadPortfolioCsv);
   void loadPortfolio();
 }
 
@@ -1481,6 +1487,34 @@ function renderPortfolioSummary() {
     );
     container.append(card);
   }
+  const positions = portfolioState.positions;
+  const openPositionCount = positions
+    ? positions.filter((position) => BigInt(position.shares) > 0n).length
+    : null;
+  const stats = [
+    [
+      "Open positions",
+      openPositionCount === null ? "Unavailable" : String(openPositionCount),
+      "Markets with shares currently held.",
+    ],
+    [
+      "Realized PnL",
+      positions
+        ? formatExactPlayCents(sumRealizedPnl(positions))
+        : "Unavailable",
+      "Settled proceeds and closed trades, in PLAY.",
+    ],
+  ];
+  for (const [label, value, note] of stats) {
+    const card = document.createElement("article");
+    card.className = "portfolio-summary-card";
+    card.append(
+      createTextElement("p", "eyebrow", label),
+      createTextElement("strong", "detail-mono", value),
+      createTextElement("p", "portfolio-summary-note", note)
+    );
+    container.append(card);
+  }
   if (portfolioState.walletError) {
     const error = createTextElement(
       "p",
@@ -1490,6 +1524,183 @@ function renderPortfolioSummary() {
     error.setAttribute("role", "status");
     container.append(error);
   }
+}
+
+function greatestCommonDivisor(left, right) {
+  let a = left < 0n ? -left : left;
+  let b = right < 0n ? -right : right;
+  while (b !== 0n) {
+    [a, b] = [b, a % b];
+  }
+  return a === 0n ? 1n : a;
+}
+
+function sumRealizedPnl(positions) {
+  let numerator = 0n;
+  let denominator = 1n;
+  for (const position of positions) {
+    const value = position.realizedPnlCents;
+    const nextDenominator = BigInt(value.denominator);
+    if (nextDenominator <= 0n) {
+      return { numerator: "0", denominator: "0" };
+    }
+    const nextNumerator =
+      numerator * nextDenominator +
+      BigInt(value.numerator) * denominator;
+    const combinedDenominator = denominator * nextDenominator;
+    const divisor = greatestCommonDivisor(
+      nextNumerator,
+      combinedDenominator
+    );
+    numerator = nextNumerator / divisor;
+    denominator = combinedDenominator / divisor;
+  }
+  return {
+    numerator: numerator.toString(),
+    denominator: denominator.toString(),
+  };
+}
+
+function csvCell(value, spreadsheetText = false) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (
+    spreadsheetText &&
+    /^[\u0000-\u0020\uFEFF]*[=+\-@]/.test(text)
+  ) {
+    text = `'${text}`;
+  }
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function downloadPortfolioCsv() {
+  if (
+    portfolioState.loading ||
+    !portfolioState.wallet ||
+    !portfolioState.positions ||
+    !portfolioState.orders
+  ) {
+    return;
+  }
+  const columns = [
+    "record_type",
+    "market_id",
+    "symbol",
+    "question",
+    "status",
+    "outcome",
+    "shares",
+    "cost_basis_numerator",
+    "cost_basis_denominator",
+    "realized_pnl_numerator",
+    "realized_pnl_denominator",
+    "unrealized_pnl_numerator",
+    "unrealized_pnl_denominator",
+    "fees_paid_cents",
+    "side",
+    "price_cents",
+    "remaining_quantity",
+    "reserved_cents",
+    "reserved_shares",
+    "available_cents",
+    "reserved_wallet_cents",
+  ];
+  const rows = [
+    columns,
+    [
+      "balance",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      portfolioState.wallet.availableCents,
+      portfolioState.wallet.reservedCents,
+    ],
+    ...portfolioState.positions.map((position) => [
+      "position",
+      position.marketId,
+      position.symbol,
+      position.question,
+      position.status,
+      position.outcome,
+      position.shares,
+      position.costBasisCents.numerator,
+      position.costBasisCents.denominator,
+      position.realizedPnlCents.numerator,
+      position.realizedPnlCents.denominator,
+      position.unrealizedPnlCents?.numerator,
+      position.unrealizedPnlCents?.denominator,
+      position.feesPaidCents,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]),
+    ...portfolioState.orders.orders.map((order) => [
+      "open_order",
+      order.marketId,
+      "",
+      "",
+      order.status,
+      order.outcome,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      order.side,
+      order.priceCents,
+      order.remainingQuantity,
+      order.reservedCents,
+      order.reservedShares,
+      "",
+      "",
+    ]),
+  ];
+  const csv = rows
+    .map((row, rowIndex) =>
+      columns
+        .map((_, columnIndex) =>
+          csvCell(
+            row[columnIndex],
+            rowIndex > 0 && (columnIndex === 2 || columnIndex === 3)
+          )
+        )
+        .join(",")
+    )
+    .join("\r\n");
+  const url = URL.createObjectURL(
+    new Blob([csv], { type: "text/csv;charset=utf-8" })
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `praxis-portfolio-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  portfolioState.notice = "Portfolio CSV downloaded.";
+  document.querySelector("#portfolio-notice").textContent =
+    portfolioState.notice;
 }
 
 function renderPortfolioPositions() {
@@ -1678,6 +1889,11 @@ function renderPortfolioOrders() {
 
 function renderPortfolio() {
   document.querySelector("#portfolio-notice").textContent = portfolioState.notice;
+  document.querySelector("#portfolio-export").disabled =
+    portfolioState.loading ||
+    portfolioState.wallet === null ||
+    portfolioState.positions === null ||
+    portfolioState.orders === null;
   renderPortfolioSummary();
   renderPortfolioPositions();
   renderPortfolioOrders();
@@ -3958,6 +4174,10 @@ function renderDetailOpenOrders() {
       );
       cancel.type = "button";
       cancel.dataset.cancelOrder = order.id;
+      cancel.setAttribute(
+        "aria-label",
+        `Cancel ${order.side} ${order.outcome} order at ${formatCents(order.priceCents)}`
+      );
       cancel.disabled =
         marketDetailState.ticket.cancelingOrderId !== null ||
         marketDetailState.ticket.submitLoading;
@@ -4605,25 +4825,40 @@ function renderOrderBookSide(outcome, bids, asks) {
   table.className = "detail-data-table";
   const head = document.createElement("thead");
   const headRow = document.createElement("tr");
-  for (const label of ["Side", "Price", "Shares"]) {
+  for (const label of ["Side", "Price", "Shares", "Depth"]) {
     headRow.append(createTextElement("th", "", label));
   }
   head.append(headRow);
   table.append(head);
   const body = document.createElement("tbody");
-  const entries = [
+  const rawEntries = [
     ...asks.map((level) => ({ ...level, label: "Ask" })),
     ...bids.map((level) => ({ ...level, label: "Bid" })),
   ];
+  const cumulativeBySide = new Map([
+    ["Ask", 0n],
+    ["Bid", 0n],
+  ]);
+  let maxCumulative = 0n;
+  const entries = rawEntries.map((entry) => {
+    const cumulative =
+      (cumulativeBySide.get(entry.label) ?? 0n) + BigInt(entry.quantity);
+    cumulativeBySide.set(entry.label, cumulative);
+    if (cumulative > maxCumulative) {
+      maxCumulative = cumulative;
+    }
+    return { ...entry, cumulative };
+  });
   if (entries.length === 0) {
     const row = document.createElement("tr");
     const cell = createTextElement("td", "detail-empty-cell", "No resting orders");
-    cell.colSpan = 3;
+    cell.colSpan = 4;
     row.append(cell);
     body.append(row);
   } else {
     for (const entry of entries) {
       const row = document.createElement("tr");
+      row.dataset.bookSide = entry.label.toLowerCase();
       row.append(
         createTextElement(
           "td",
@@ -4633,6 +4868,31 @@ function renderOrderBookSide(outcome, bids, asks) {
         createTextElement("td", "detail-mono", formatCents(entry.priceCents)),
         createTextElement("td", "detail-mono", formatInteger(entry.quantity))
       );
+      const depthCell = document.createElement("td");
+      depthCell.className = "detail-depth-cell";
+      const depthBar = document.createElement("span");
+      depthBar.className = `detail-depth-bar book-depth-${entry.label.toLowerCase()}`;
+      depthBar.setAttribute("role", "img");
+      depthBar.setAttribute(
+        "aria-label",
+        `${entry.label} cumulative depth: ${formatInteger(entry.cumulative.toString())} shares`
+      );
+      depthBar.dataset.cumulativeDepth = entry.cumulative.toString();
+      const depthFill = document.createElement("span");
+      depthFill.style.width =
+        maxCumulative === 0n
+          ? "0%"
+          : `${Number((entry.cumulative * 100n) / maxCumulative)}%`;
+      depthBar.append(depthFill);
+      depthCell.append(
+        createTextElement(
+          "span",
+          "detail-depth-value",
+          formatInteger(entry.cumulative.toString())
+        )
+      );
+      depthCell.append(depthBar);
+      row.append(depthCell);
       body.append(row);
     }
   }
