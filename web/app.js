@@ -496,25 +496,17 @@ function renderMarketCard(market) {
   link.href = `/markets/${encodeURIComponent(market.marketId)}`;
   link.setAttribute("aria-label", `${market.question || market.symbol}. Open market details`);
 
-  const details = document.createElement("div");
-  details.className = "market-card-details";
-  const status = createTextElement(
-    "span",
-    `market-status status-${market.status}`,
-    market.status
-  );
-  const title = createTextElement(
-    "h2",
-    "market-question",
-    market.question || market.symbol
-  );
-  const meta = document.createElement("div");
-  meta.className = "market-meta";
-  meta.append(
-    createTextElement("span", "market-close", `Closes ${formatCloseTime(market.closeTime)}`)
+  const top = document.createElement("div");
+  top.className = "market-card-top";
+  top.append(
+    createTextElement(
+      "span",
+      `market-status status-${market.status}`,
+      market.status
+    )
   );
   if (market.categories.length > 0) {
-    meta.append(
+    top.append(
       createTextElement(
         "span",
         "market-category-name",
@@ -522,7 +514,12 @@ function renderMarketCard(market) {
       )
     );
   }
-  details.append(status, title, meta);
+
+  const title = createTextElement(
+    "h2",
+    "market-question",
+    market.question || market.symbol
+  );
 
   const probability = document.createElement("div");
   probability.className = "market-card-probability";
@@ -549,15 +546,29 @@ function renderMarketCard(market) {
   prices.className = `market-card-prices${hasPrice ? "" : " has-no-price"}`;
   if (hasPrice) {
     const yesCents = Math.round(basisPoints / 100);
-    prices.append(
-      createTextElement("span", "yes-price", `YES ${yesCents}¢`),
-      createTextElement("span", "no-price", `NO ${100 - yesCents}¢`)
+    const yes = createTextElement("span", "yes-price");
+    yes.append(
+      createTextElement("span", "card-price-label", "YES"),
+      createTextElement("strong", "", `${yesCents}¢`)
     );
+    const no = createTextElement("span", "no-price");
+    no.append(
+      createTextElement("span", "card-price-label", "NO"),
+      createTextElement("strong", "", `${100 - yesCents}¢`)
+    );
+    prices.append(yes, no);
   } else {
     prices.append(createTextElement("span", "no-price-message", "No price yet"));
   }
 
-  link.append(details, probability, prices);
+  const meta = document.createElement("div");
+  meta.className = "market-meta";
+  meta.append(
+    createTextElement("span", "market-close", `Closes ${formatCloseTime(market.closeTime)}`),
+    createTextElement("span", "market-card-link-hint", "View market →")
+  );
+
+  link.append(top, title, probability, prices, meta);
   return link;
 }
 
@@ -726,7 +737,12 @@ async function loadWallet() {
 
 function setMarketSearch(value) {
   marketState.search = value.trim().slice(0, 100);
-  document.querySelector("#market-search-input").value = marketState.search;
+  for (const selector of ["#market-search-input", "#market-search-mobile-input"]) {
+    const input = document.querySelector(selector);
+    if (input && input.value !== marketState.search) {
+      input.value = marketState.search;
+    }
+  }
   void loadMarkets();
 }
 
@@ -752,7 +768,7 @@ function renderMarketList(user) {
             <span class="brand-mark" aria-hidden="true">P</span>
             <span>PRAXIS</span>
           </a>
-          <form id="market-search" class="market-search" role="search">
+          <form id="market-search" class="market-search market-search-header" role="search">
             <label class="sr-only" for="market-search-input">Search markets</label>
             <input id="market-search-input" type="search" placeholder="Search markets" autocomplete="off">
             <button type="submit" class="search-button">Search</button>
@@ -782,6 +798,11 @@ function renderMarketList(user) {
             <h1>All markets</h1>
             <p class="market-intro-copy">Questions, prices, and close times from the market catalogue.</p>
           </div>
+          <form id="market-search-mobile" class="market-search market-search-mobile" role="search">
+            <label class="sr-only" for="market-search-mobile-input">Search markets</label>
+            <input id="market-search-mobile-input" type="search" placeholder="Search markets" autocomplete="off">
+            <button type="submit" class="search-button">Search</button>
+          </form>
           <label class="sort-control" for="market-sort">
             <span>Sort by</span>
             <select id="market-sort">
@@ -802,16 +823,26 @@ function renderMarketList(user) {
 
   document.querySelector("#account-handle").textContent = user.handle;
   document.querySelector("#logout").addEventListener("click", () => void logout());
-  document.querySelector("#market-search").addEventListener("submit", (event) => {
-    event.preventDefault();
-    setMarketSearch(document.querySelector("#market-search-input").value);
-  });
   let searchTimer;
-  document.querySelector("#market-search-input").addEventListener("input", (event) => {
-    clearTimeout(searchTimer);
-    const input = event.currentTarget;
-    searchTimer = setTimeout(() => setMarketSearch(input.value), 250);
-  });
+  for (const [formSelector, inputSelector] of [
+    ["#market-search", "#market-search-input"],
+    ["#market-search-mobile", "#market-search-mobile-input"],
+  ]) {
+    const form = document.querySelector(formSelector);
+    const input = document.querySelector(inputSelector);
+    if (!form || !input) {
+      continue;
+    }
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      clearTimeout(searchTimer);
+      setMarketSearch(input.value);
+    });
+    input.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => setMarketSearch(input.value), 250);
+    });
+  }
   document.querySelector("#category-filters").addEventListener("click", (event) => {
     const button = event.target.closest("button[data-category]");
     if (!button) {
