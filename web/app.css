@@ -2866,6 +2866,7 @@ select.admin-control {
   gap: 0.45rem;
   padding: 1.05rem 1.15rem;
   border: 1px solid var(--border);
+  border-left: 2px solid rgba(102, 227, 180, 0.3);
   border-radius: 16px;
   background: var(--surface);
 }
