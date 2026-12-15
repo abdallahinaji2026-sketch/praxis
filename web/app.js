@@ -1460,15 +1460,24 @@ function renderPortfolioSummary() {
   container.replaceChildren();
   const wallet = portfolioState.wallet;
   const balances = [
-    ["Available PLAY", wallet ? formatPlayCents(wallet.availableCents) : "Unavailable"],
-    ["Reserved PLAY", wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable"],
+    [
+      "Available PLAY",
+      wallet ? formatPlayCents(wallet.availableCents) : "Unavailable",
+      "Free to allocate to new orders.",
+    ],
+    [
+      "Reserved PLAY",
+      wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable",
+      "Held against your open orders.",
+    ],
   ];
-  for (const [label, value] of balances) {
+  for (const [label, value, note] of balances) {
     const card = document.createElement("article");
     card.className = "portfolio-summary-card";
     card.append(
       createTextElement("p", "eyebrow", label),
-      createTextElement("strong", "detail-mono", value)
+      createTextElement("strong", "detail-mono", value),
+      createTextElement("p", "portfolio-summary-note", note)
     );
     container.append(card);
   }
@@ -1553,14 +1562,14 @@ function renderPortfolioPositions() {
     if (position.unrealizedPnlCents === null) {
       portfolioMetric(
         metrics,
-        "Unrealized PnL",
+        "Unrealized PnL · estimate",
         "Unavailable — no reliable mark",
         "unavailable"
       );
     } else {
       portfolioPnlMetric(
         metrics,
-        "Unrealized PnL",
+        "Unrealized PnL · estimate",
         position.unrealizedPnlCents
       );
     }

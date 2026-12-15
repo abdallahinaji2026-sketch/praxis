@@ -2636,6 +2636,13 @@ select.admin-control {
   line-height: 1.1;
 }
 
+.portfolio-summary-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+
 .portfolio-summary-card:first-child strong {
   color: var(--accent);
 }
