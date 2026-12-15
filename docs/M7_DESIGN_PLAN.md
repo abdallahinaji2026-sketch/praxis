@@ -1,7 +1,7 @@
 # M7 Design Plan — Quiet Terminal
 
 Branch: `m7-design` (from merged `main` at `b541eea`). This branch is not to be merged.
-Scope: `web/` UI only (plain JS/CSS, no frameworks). Backend, money, auth, permissions, migrations, and settlement stay untouched.
+Scope: `web/` UI only (plain JS/CSS, no frameworks). Backend, money, auth, permissions, migrations, and settlement stay untouched; the selected AMM+CLOB direction is not implemented without backend authorization.
 
 ## Library evaluation
 
@@ -39,9 +39,10 @@ Measured from the tracked `main` files and the current `m7-design` files using P
 |---|---:|---:|---:|---:|
 | `main` at `b541eea` | 42,219 B | 7,583 B | 180,432 B | 36,870 B |
 | `m7-design` after all screen commits | 75,230 B | 11,441 B | 195,945 B | 38,990 B |
-| Change from `main` | +33,011 B | +3,858 B | +15,513 B | +2,120 B |
+| `m7-design` after UI refinements (`90df206`) | 78,765 B | 11,988 B | 207,133 B | 41,352 B |
+| Change from `main` | +36,546 B | +4,405 B | +26,701 B | +4,482 B |
 
-CSS and JavaScript sizes are source-asset measurements, not transfer sizes after server or proxy compression.
+CSS and JavaScript sizes are source-asset measurements, not transfer sizes after server or proxy compression. Each JavaScript module is gzip-measured independently before summing.
 
 ## One-page design plan
 
@@ -52,12 +53,12 @@ CSS and JavaScript sizes are source-asset measurements, not transfer sizes after
 **Shell & responsive.** Sticky top bar collapses to two compact rows at ≤760 px: wordmark + balance/logout, then horizontally scrollable nav pills; all existing element IDs and logout IDs stay intact. Mobile-first checks at 390 px, desktop at 1440 px; no page-level horizontal overflow, wide tables scroll inside their own panel. The "PLAY MONEY — no cash value" badge becomes a compact quiet pill.
 
 **Screens / order of work.**
-1. **Market detail** (first): full-width probability hero with oversized percentage, question, category/meta, and large Yes / No price buttons that prefill the ticket (side + outcome + limit price, quote invalidated — still requires Get quote → review → confirm). Signature resolution status strip directly below hero: status dot/pill, dispute state, plain-language summary, public-log link, accent rail. Below: two-column data grid; left = price history, order book, trades; right sticky rail = order ticket, open orders, rules, timeline. On phone the ticket moves directly under the chart via CSS ordering.
-2. **Market list**: editorial page header, search field, horizontal category filter rail, sort control, rich market cards (status, question, big estimate, YES/NO split price row, close metadata) in a responsive 1/2/3-column grid; skeletons and empty/error states restyled.
+1. **Market detail** (first): full-width probability hero with oversized percentage, question, category/meta, and Yes / No price buttons that prefill at the effective best ask (or clearly labeled estimate fallback; quote invalidated — still requires Get quote → review → confirm). Signature resolution status strip directly below hero: status, dispute state, plain-language summary, close time, primary resolution source, dispute window/deadline, public-log link, accent rail. Below: two-column data grid; left = price history, order book, trades; right = order ticket, open orders, rules, timeline. On phone, trade entry opens in a native bottom-sheet dialog from a fixed action bar.
+2. **Market list**: editorial page header, search field, horizontal category filter rail, sort control, rich market cards (status, question, big estimate, YES/NO split price row, YES top-of-book bid/ask and spread, 24h probability-point change when available, close metadata) in a responsive 1/2/3-column grid; skeletons and empty/error states restyled. Historical series remain on market detail; the list does not issue one history request per card.
 3. **Order ticket** (dedicated pass): segmented Buy/Sell and YES/NO controls, crisp amount inputs with unit affixes, quick-amount chips (10/50/100/500 PLAY), primary Get quote, receipt-style quote review, prominent stale-quote / book-changed warnings, full-width confirm button. Confirm-before-order and fresh-quote check remain exactly as implemented; states never hidden or delayed by animation.
 4. **Login + signup**: split editorial layout on desktop (headline + example market card with probability bar), form card; single column on phone; grant note and password hint highlighted calmly.
 5. **KYC**: narrow centered column, 3-step status rail (Not submitted → Pending → Verified), status card, clean form fields, visible notices/errors.
-6. **Portfolio**: balance hero cards (available/reserved), position cards with tidy metric grids and PnL emphasis, open-order rows with safe cancel action, refresh/load-more.
+6. **Portfolio**: balance hero cards (available/reserved) with explicit allocation/reservation explanations, position cards with tidy metric grids and estimated-PnL labels, open-order rows with safe cancel action, refresh/load-more.
 7. **Public log**: ledger-style entries with sequence pill, event title, actor, payload disclosure blocks, hash canonical inputs; verification controls and honesty caveat prominent.
 8. **Admin**: calm console layout with section cards, scroll-contained tables, consistent form controls and queues; mobile stacks cleanly.
 9. **Error/loading states** across pages unified with the same tokens.
@@ -68,6 +69,16 @@ CSS and JavaScript sizes are source-asset measurements, not transfer sizes after
 
 **Delivery & verification.** Branch `m7-design` (not merged). Each screen has a separate commit and 1440 px + 390 px screenshots under `docs/design/m7/`. Source-asset size measurements above compare `main` at `b541eea` with the completed screen commits.
 
-**Validation results.** `npm run typecheck` passed and `npm run test:scale` passed. `npm test` and `npm run test:fuzz` each passed 193 tests and failed one assertion in `tests/m6-web-shell.test.ts`: the served `web/public-log-verifier.js` contains CRLF line endings while TypeScript transpilation in the test produces LF. No test or verifier changes were made for this unrelated line-ending mismatch. In isolated Playwright against a disposable `praxis_test_*` database, signup and KYC submission succeeded. The full signup-to-settlement journey was not completed; the browser run stopped with KYC pending. The new account remained unprivileged, no seeded admin login was used, and no direct lifecycle endpoint was called. Admin screenshots therefore remain the unassigned-role state; role-authorized actions were not tested. Demo passwords were not printed.
+### Priority usability refinements
 
-The admin screenshots capture the role-unassigned state for the disposable visual account. No admin role or permission was provisioned or changed, so role-authorized admin controls were not exercised.
+- The resolution strip exposes close time, primary source, and the configured dispute window or active proposal deadline. Existing rules and lifecycle panels remain available for the full details.
+- Outcome shortcuts distinguish a best available ask from an estimate and prefill only; the user must still request and review a fresh quote before placing an order.
+- On phone, the ticket is opened from a fixed trade action bar in a native dialog sheet. It remains keyboard dismissible and does not animate or delay quote/confirm actions.
+- Market cards show available YES top-of-book bid/ask, spread, and 24h probability-point movement without adding per-card history requests. The detail page remains the source for full price history.
+- Market-list search, category, supported sort, and open/history status filters sync to the URL and restore on browser navigation. The history filter uses existing resolved/voided catalogue statuses. Cards stretch their content rows so footers align across a desktop grid. The existing catalogue API supports `recent`, `closing_soon`, `volume_24h`, and `symbol`; liquidity and “most contested” sorting are not exposed without backend changes.
+- Portfolio balances explain what is available versus reserved, and unrealized PnL is explicitly marked as an estimate.
+- Follow-up screenshots: `priority-market-detail-1440.png`, `priority-market-detail-390.png`, `priority-order-sheet-390.png`, `priority-market-list-1440.png`, `priority-market-list-390.png`, `priority-portfolio-1440.png`, and `priority-portfolio-390.png` in `docs/design/m7/`.
+
+**Validation results.** After the priority UI refinements, `node --check web/app.js`, `npm run typecheck`, and `git diff --check` passed. Playwright verification against an isolated mock API confirmed that search, category, sort, and open/history filters update and restore from the URL; the history filter showed resolved results, and back navigation restored the selected filter. No horizontal overflow was measured at 390 px or 1440 px. The screenshots use mock market data and do not represent a database-backed journey.
+
+Earlier M7 suites reported `npm run test:scale` passing, while `npm test` and `npm run test:fuzz` each passed 193 tests and failed one assertion in `tests/m6-web-shell.test.ts` due to CRLF/LF differences in the served verifier. The latest fast-suite attempt was interrupted after that same test file reported one failure; it did not produce a final summary. Fuzz and scale were not reached. The earlier isolated browser run completed signup and KYC submission but stopped with KYC pending, so the full signup-to-settlement journey remains untested. No admin role or permission was provisioned or changed, and role-authorized admin actions were not tested. Demo passwords were not printed.
