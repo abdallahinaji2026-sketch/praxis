@@ -12,6 +12,8 @@
     "demo:m3": "tsx scripts/demo-m3.ts",
     "demo:m4": "tsx scripts/demo-m4.ts",
     "demo:m6:seed": "tsx scripts/seed-m6-demo.ts",
+    "demo:m6:fresh": "tsx scripts/demo-m6.ts fresh",
+    "demo:m6:clean": "tsx scripts/demo-m6.ts clean",
     "test": "node scripts/run-vitest.mjs fast",
     "test:fuzz": "node scripts/run-vitest.mjs fuzz",
     "test:scale": "node scripts/run-vitest.mjs scale",

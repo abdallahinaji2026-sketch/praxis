@@ -104,14 +104,23 @@ npm run test:e2e
 
 Set `$env:UPDATE_M7_SCREENSHOTS = "1"` before `npm run test:e2e` to regenerate the six browser screenshots. The browser test checks no horizontal overflow on the market list, market detail, portfolio, and public verifier at 390 px and 1440 px; it checks keyboard focus visibility, the 2 px focus outline, accessible cumulative-depth labels, and the named cancel action. Download assertions verify the portfolio CSV contents.
 
-This is the safe end-to-end demo path for this scope: fixtures contain clearly disclosed fictional PLAY balances and use the isolated test database. The legacy `npm run demo:m6:seed` is not used here because it is restricted to the `praxis` database; do not run it for this isolated verification.
+For an interactive local demo, set a free port and run `npm run demo:m6:fresh`; it creates a uniquely named `praxis_test_*` database, migrates it, seeds realistic markets and demo accounts, then serves the app until Ctrl+C. It prints only the URL and seeded handles. Passwords are written to the ignored `.m6-demo-credentials.json` file and are never printed. Stop the server, then run `npm run demo:m6:clean` to drop only the database recorded in the ignored `.m6-demo-state.json`. Both commands restrict database connections to loopback and never connect to `praxis` or `praxis_old`.
+
+```powershell
+$env:M6_DEMO_PORT = "3211"
+npm run demo:m6:fresh
+# Press Ctrl+C to stop the server, then:
+npm run demo:m6:clean
+```
+
+The browser journey remains the safe automated path: fixtures disclose fictional PLAY balances and use their own isolated test database. The legacy `npm run demo:m6:seed` is not used here because it is restricted to the `praxis` database; do not run it for this isolated verification.
 
 `.gitattributes` enforces LF for the verifier source, served verifier, and related tests; the shell test compares generated and served verifier text after newline normalization.
 
-`tests/m7-signup-settlement.test.ts` complements the browser journey with an HTTP-level cookie-auth flow through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It uses Fastify `server.inject` and the scheduler in the unique `praxis_test_*` database harness. The M7 additions are client-side UI, browser-test infrastructure, documentation, and screenshots; no production backend, money, auth, permissions, migration, or settlement logic was changed.
+`tests/m7-signup-settlement.test.ts` complements the browser journey with an HTTP-level cookie-auth flow through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It uses Fastify `server.inject` and the scheduler in the unique `praxis_test_*` database harness. M7 additions are client-side UI, isolated demo/test tooling, documentation, and screenshots; no production backend, money, auth, permissions, migration, or settlement logic was changed.
 
 ### Final release verification
 
 On code commit `d28cff1`, all checks passed: `npm run typecheck`; `npm test` (195 tests); `npm run test:fuzz` (195 tests); `npm run test:scale` (1 test); and `npm run test:e2e` (1 browser journey, including settled portfolio verification). The browser run also verified zero horizontal overflow at 390 px and 1440 px on the market list, market detail, portfolio, and public verifier; keyboard focus styling and accessible labels passed. Desktop and phone screenshots were visually inspected. No test failures.
 
-Not tested: a persistent, manually browsable local demo server. The isolated browser journey is the safe reproducible demo/test path; the existing M6 seed command was not run because it targets the `praxis` database. A Brier score is not available without user forecast-history data.
+The interactive demo was started on `http://localhost:3211`; `/health` returned `PLAY`, the homepage returned 200, and a headless Chromium login with the seeded trader rendered all three sample markets and the play-money disclosure. The server is being left running for manual testing. Not yet tested: `npm run demo:m6:clean` (run it after stopping the server). A Brier score is not available without user forecast-history data.
