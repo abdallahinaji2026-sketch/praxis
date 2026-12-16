@@ -168,6 +168,30 @@ describe("signup-to-settlement HTTP journey", () => {
         "x-auth-transport": "cookie",
       });
 
+      const signupWallet = await server.inject({
+        method: "GET",
+        url: "/v1/me/wallet",
+        headers: { cookie: userCookie },
+      });
+      expect(signupWallet.statusCode).toBe(200);
+      expect(signupWallet.json()).toMatchObject({
+        availableCents: "100000",
+        reservedCents: "0",
+        faucet: {
+          canRequest: false,
+          grantAmountCents: "10000",
+        },
+      });
+      const initialActivity = await server.inject({
+        method: "GET",
+        url: "/v1/me/activity",
+        headers: { cookie: userCookie },
+      });
+      expect(initialActivity.statusCode).toBe(200);
+      expect(initialActivity.json().items).toContainEqual(
+        expect.objectContaining({ kind: "grant", amountCents: "100000" })
+      );
+
       const kycSubmission = await server.inject({
         method: "PATCH",
         url: "/v1/me/kyc",
@@ -245,6 +269,17 @@ describe("signup-to-settlement HTTP journey", () => {
         },
       });
       expect(order.statusCode).toBe(201);
+      const tradeActivity = await server.inject({
+        method: "GET",
+        url: "/v1/me/activity",
+        headers: { cookie: userCookie },
+      });
+      expect(tradeActivity.json().items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: "order", label: "Order placed" }),
+          expect.objectContaining({ kind: "fill", label: "Buy YES filled" }),
+        ])
+      );
 
       const creatorToken = await issueTestToken(appPool, marketCreator.userId);
       const closed = await server.inject({
@@ -334,6 +369,19 @@ describe("signup-to-settlement HTTP journey", () => {
       expect(
         BigInt((wallet.json() as { availableCents: string }).availableCents)
       ).toBeGreaterThan(100_000n);
+      const settledActivity = await server.inject({
+        method: "GET",
+        url: "/v1/me/activity",
+        headers: { cookie: userCookie },
+      });
+      expect(settledActivity.json().items).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "settlement",
+            label: "Market settled YES",
+          }),
+        ])
+      );
     } finally {
       await server.close();
     }

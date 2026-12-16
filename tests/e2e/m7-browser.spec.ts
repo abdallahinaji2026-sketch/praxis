@@ -281,8 +281,25 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   await page.getByLabel("Handle").fill(handle);
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page.locator("#auth-status")).toContainText(
+    "1,000.00 PLAY was added"
+  );
+  await expect(page.locator("#auth-submit")).toHaveText("Continue to PRAXIS");
+  await captureScreenshot(page, "browser-play-grant-confirmation-390.png");
+  await page.locator("#auth-submit").click();
   await expect(page).toHaveURL(`${origin}/`);
   await expect(page.locator("#market-grid .market-card").first()).toBeVisible();
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    "1,000.00 PLAY"
+  );
+  await expect(page.locator("[data-play-wallet-reserved]")).toHaveText(
+    "0.00 PLAY"
+  );
+  await expect(page.locator("[data-get-more-play]")).toBeDisabled();
+  await expect(page.locator("#play-faucet-status")).toContainText(
+    /below 50\.00 PLAY/i
+  );
+  await captureScreenshot(page, "browser-play-wallet-signup-390.png");
   const meResponse = await page.request.get(`${origin}/v1/me`);
   expect(meResponse.status()).toBe(200);
   const signupBody = (await meResponse.json()) as { user: { id: string } };
@@ -291,6 +308,9 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   await expect(
     page.getByRole("heading", { name: "Identity status" })
   ).toBeVisible();
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    "1,000.00 PLAY"
+  );
   await page.getByLabel("Country code").fill("US");
   await page.getByLabel("Region or state (if applicable)").fill("NV");
   await page.getByRole("button", { name: "Submit for review" }).click();
@@ -363,6 +383,20 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   }
   await page.getByRole("button", { name: "Refresh status" }).click();
   await expect(page.locator(".kyc-status-value")).toHaveText("Verified");
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    "1,000.00 PLAY"
+  );
+
+  await page.goto(`${origin}/help`);
+  await expect(page.locator("#help-header .play-wallet-header")).toBeVisible();
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    "1,000.00 PLAY"
+  );
+  await page.goto(`${origin}/admin`);
+  await expect(page.locator(".admin-page .play-wallet-header")).toBeVisible();
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    "1,000.00 PLAY"
+  );
 
   await page.goto(`${origin}/`);
   const search = page.locator("#market-search-mobile-input");
@@ -423,6 +457,12 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   await expect(page.locator("#detail-ticket-status")).toContainText(
     "Order accepted"
   );
+  await expect(page.locator("[data-play-wallet-available]")).toContainText(
+    "PLAY"
+  );
+  await expect(page.locator("[data-play-wallet-reserved]")).not.toHaveText(
+    "0.00 PLAY"
+  );
 
   const cancelOrder = page.locator(
     "#detail-open-orders-content button[data-cancel-order]"
@@ -434,6 +474,7 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   ).toHaveCount(3);
   await page.locator("#detail-ticket-close").click();
   await expectNoHorizontalOverflow(page);
+  await captureScreenshot(page, "browser-play-wallet-order-390.png");
   await captureScreenshot(page, "browser-order-book-open-orders-390.png");
 
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -445,6 +486,12 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   await expect(page.locator("#detail-open-orders-content")).toContainText(
     "You have no open orders in this market."
   );
+  await expect(page.locator("[data-play-wallet-reserved]")).toHaveText(
+    "0.00 PLAY"
+  );
+  const availableAfterCancel = await page
+    .locator("[data-play-wallet-available]")
+    .textContent();
   await page.getByRole("link", { name: "Portfolio" }).click();
   await expect(
     page.getByRole("heading", { name: "Portfolio" })
@@ -486,6 +533,12 @@ test("signup through a real browser, trade, portfolio export, and public verifie
     "true"
   );
   await expect(page.locator("#portfolio-privacy-note")).toBeVisible();
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    "Hidden"
+  );
+  await expect(page.locator("[data-play-wallet-reserved]")).toHaveText(
+    "Hidden"
+  );
   await expect(
     page
       .locator("#portfolio-summary .portfolio-summary-card")
@@ -578,6 +631,9 @@ test("signup through a real browser, trade, portfolio export, and public verifie
     "false"
   );
   await expect(page.locator("#portfolio-privacy-note")).toBeHidden();
+  await expect(page.locator("[data-play-wallet-available]")).toHaveText(
+    availableBeforeHide ?? ""
+  );
   await expect(
     page
       .locator("#portfolio-summary .portfolio-summary-card")
@@ -665,6 +721,19 @@ test("signup through a real browser, trade, portfolio export, and public verifie
     .locator("dd")
   ).toHaveText("0");
   await expect(settledPosition).toContainText("Market status: resolved.");
+  const availableAfterSettlement = await page
+    .locator("[data-play-wallet-available]")
+    .textContent();
+  expect(BigInt((availableAfterSettlement ?? "").replace(/\D/g, ""))).toBeGreaterThan(
+    BigInt((availableAfterCancel ?? "").replace(/\D/g, ""))
+  );
+  await expect(page.locator("#portfolio-activity")).toContainText("PLAY grant");
+  await expect(page.locator("#portfolio-activity")).toContainText("Order placed");
+  await expect(page.locator("#portfolio-activity")).toContainText("filled");
+  await expect(page.locator("#portfolio-activity")).toContainText(
+    "Market settled YES"
+  );
+  await captureScreenshot(page, "browser-play-wallet-settled-390.png");
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${origin}/markets/${marketId}/log`);

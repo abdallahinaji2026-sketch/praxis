@@ -1,7 +1,7 @@
 # M7 Design Plan — Quiet Terminal
 
 Branch: `m7-design` (from merged `main` at `b541eea`). Do not merge as part of this work.
-Scope: `web/` UI only (plain JS/CSS, no frameworks). Keep the existing CLOB-only trading architecture; do not add an AMM. Backend, money, auth, permissions, migrations, and settlement stay untouched.
+Original design scope: `web/` UI only (plain JS/CSS, no frameworks). The PLAY wallet usability follow-up below adds read-only account views; it keeps the existing ledger, funding policy, CLOB-only trading architecture, auth, permissions, and settlement behavior, and adds no schema migration or AMM.
 
 ## Library evaluation
 
@@ -117,7 +117,7 @@ The browser journey remains the safe automated path: fixtures disclose fictional
 
 `.gitattributes` enforces LF for the verifier source, served verifier, and related tests; the shell test compares generated and served verifier text after newline normalization.
 
-`tests/m7-signup-settlement.test.ts` complements the browser journey with an HTTP-level cookie-auth flow through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It uses Fastify `server.inject` and the scheduler in the unique `praxis_test_*` database harness. M7 additions are client-side UI, isolated demo/test tooling, documentation, and screenshots; no production backend, money, auth, permissions, migration, or settlement logic was changed.
+`tests/m7-signup-settlement.test.ts` complements the browser journey with an HTTP-level cookie-auth flow through signup, KYC approval, a YES/NO trade, market close, resolution proposal, scheduled settlement, and the user's settled portfolio and payout. It uses Fastify `server.inject` and the scheduler in the unique `praxis_test_*` database harness.
 
 ### Final release verification
 
@@ -142,5 +142,12 @@ A Playwright audit of all screens at 1440 px and 390 px checked contrast, touch-
 - Raised phone touch targets on the most-used controls: header nav 38 px, logout/search/filter chips 40 px, chart range buttons 38 px, back/verify/cancel controls and source links 36–40 px.
 - Portfolio position metrics now use two columns at 390 px, shortening the phone page; the four summary hero cards stay single-column so large values do not wrap.
 - Added `--ease-out: cubic-bezier(0.16, 1, 0.3, 1)` for the 220 ms entrance reveal; all other transitions stay on `--ease`. No animation library was added, and `prefers-reduced-motion` still disables transitions, animations and transforms.
+
+### PLAY wallet usability follow-up
+
+- The signed-in header now shows ledger-backed available and reserved PLAY on market, detail, portfolio, KYC, admin, help, and authenticated public-log pages. It refreshes after account actions and polls while the page is visible.
+- Signup displays the server-returned PLAY grant before continuing to the app, without storing it in browser storage. Portfolio activity reads grants and settlements from the cash ledger, orders from order events, and fills from executed trade legs; it does not calculate or store another balance.
+- “Get more PLAY” posts only to the existing ledger faucet endpoint. `/v1/me/wallet` now explains eligibility using the existing daily grant, deposit permission, and under-50-PLAY total-balance rules; rate-limit responses surface their retry time.
+- The database-backed HTTP and Chromium journeys verify signup grant, KYC, buy/cancel reserved-balance changes, and a resolved settlement balance change. Generated screenshots include `docs/design/m7/browser-play-grant-confirmation-390.png`, `browser-play-wallet-signup-390.png`, `browser-play-wallet-order-390.png`, and `browser-play-wallet-settled-390.png`.
 
 Final asset sizes after `ed91fc3`: CSS 81,621 B raw / 12,441 B gzip; JavaScript modules 214,461 B raw / 43,121 B gzip; `web/index.html` 907 B. Re-verified after the pass: `npm run typecheck`; `npm test` (195 passed); `npm run test:fuzz` (195 passed); `npm run test:scale` (1 passed); `npm run test:e2e` (1 browser journey passed). All 24 screenshot captures reported zero horizontal overflow, zero page errors and zero unexpected HTTP errors; screenshots in `docs/m7-screenshots/` were refreshed for the changed phone layouts.

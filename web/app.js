@@ -9,6 +9,15 @@ import { verifyPublicLogChain } from "./public-log-verifier.js";
 const app = document.querySelector("#app");
 const csrfCookieName = "__Host-praxis_csrf";
 let loginCsrfToken = "";
+const playWalletState = {
+  wallet: null,
+  error: "",
+  loading: false,
+  postingGrant: false,
+  grantMessage: "",
+  blockedUntil: null,
+  pollTimer: null,
+};
 const marketState = {
   user: null,
   markets: [],
@@ -23,8 +32,6 @@ const marketState = {
   error: "",
   moreError: "",
   categoryError: "",
-  availableCents: null,
-  walletError: "",
   requestId: 0,
   marketsController: null,
   popstateHandler: null,
@@ -91,6 +98,8 @@ const portfolioState = {
   positionsError: "",
   orders: null,
   ordersError: "",
+  activity: null,
+  activityError: "",
   notice: "",
   loading: true,
   cancelingOrderId: null,
@@ -554,6 +563,7 @@ async function hydrateHelpHeader() {
       </div>
     </header>`;
   document.querySelector("#help-account-handle").textContent = me.user.handle;
+  installPlayWalletHeader();
   document
     .querySelector("#help-logout")
     .addEventListener("click", () => void logout());
@@ -573,7 +583,7 @@ async function submitAuthForm(mode) {
       loginCsrfToken = csrf.csrfToken;
     }
     const endpoint = mode === "signup" ? "/v1/auth/signup" : "/v1/auth/login";
-    await requestJson(endpoint, {
+    const result = await requestJson(endpoint, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -585,6 +595,30 @@ async function submitAuthForm(mode) {
         password: values.get("password"),
       }),
     });
+    if (mode === "signup") {
+      const grantAmount =
+        typeof result.playGrant?.amountCents === "string" &&
+        /^\d+$/.test(result.playGrant.amountCents)
+          ? formatPlayCents(result.playGrant.amountCents)
+          : null;
+      const fields = form.querySelector(".form-fields");
+      const status = document.querySelector("#auth-status");
+      fields.hidden = true;
+      status.className = "play-grant-notice";
+      status.textContent = grantAmount
+        ? `Account created — ${grantAmount} was added to your practice balance.`
+        : "Account created. Continue to your account to check your PLAY balance.";
+      document.querySelector(".auth-switch").hidden = true;
+      button.disabled = false;
+      button.type = "button";
+      button.textContent = "Continue to PRAXIS";
+      button.addEventListener(
+        "click",
+        () => window.location.assign(safeNextPath()),
+        { once: true }
+      );
+      return;
+    }
     window.location.assign(safeNextPath());
   } catch (error) {
     setFormMessage(friendlyAuthError(error));
@@ -637,13 +671,18 @@ function renderPlaceholderShell(user, path) {
     </div>`;
   document.querySelector("#account-handle").textContent = user.handle;
   document.querySelector("#logout").addEventListener("click", () => void logout());
+  installPlayWalletHeader();
 }
 
 function formatPlayCents(value) {
   const cents = BigInt(value);
-  const whole = (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const fraction = (cents % 100n).toString().padStart(2, "0");
-  return `${whole}.${fraction} PLAY`;
+  const sign = cents < 0n ? "-" : "";
+  const absolute = cents < 0n ? -cents : cents;
+  const whole = (absolute / 100n)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const fraction = (absolute % 100n).toString().padStart(2, "0");
+  return `${sign}${whole}.${fraction} PLAY`;
 }
 
 function formatCloseTime(value) {
@@ -673,24 +712,197 @@ function createTextElement(tagName, className, text) {
   return element;
 }
 
-function renderWallet() {
-  const balance = document.querySelector("#available-balance");
-  const status = document.querySelector("#wallet-status");
-  if (!balance || !status) {
+function playWalletHeaderMarkup() {
+  return `
+    <div class="play-wallet-header" aria-label="PLAY wallet">
+      <div class="play-wallet-balances">
+        <div class="header-balance">
+          <span class="header-balance-label">Available</span>
+          <strong data-play-wallet-available>Loading…</strong>
+        </div>
+        <div class="header-balance">
+          <span class="header-balance-label">Reserved</span>
+          <strong data-play-wallet-reserved>Loading…</strong>
+        </div>
+      </div>
+      <div class="play-wallet-funding">
+        <button class="secondary-button" type="button" data-get-more-play aria-describedby="play-faucet-status">Get more PLAY</button>
+        <span id="play-faucet-status" class="play-faucet-status" role="status" aria-live="polite">Checking grant availability…</span>
+      </div>
+    </div>`;
+}
+
+function formatFundingTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "the next UTC day";
+  }
+  return `${new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "UTC",
+  }).format(date)} UTC`;
+}
+
+function renderPlayWalletHeader() {
+  const header = document.querySelector(".play-wallet-header");
+  if (!header) {
     return;
   }
-  if (marketState.walletError) {
-    balance.textContent = "Unavailable";
-    status.textContent = marketState.walletError;
+  const available = header.querySelector("[data-play-wallet-available]");
+  const reserved = header.querySelector("[data-play-wallet-reserved]");
+  const button = header.querySelector("[data-get-more-play]");
+  const status = header.querySelector("#play-faucet-status");
+  const wallet = playWalletState.wallet;
+  const balancesHidden =
+    window.location.pathname === "/portfolio" &&
+    portfolioState.balancesHidden;
+
+  if (playWalletState.error) {
+    available.textContent = "Unavailable";
+    reserved.textContent = "Unavailable";
+  } else if (wallet?.can_view_wallet) {
+    available.textContent = balancesHidden
+      ? "Hidden"
+      : formatPlayCents(wallet.availableCents);
+    reserved.textContent = balancesHidden
+      ? "Hidden"
+      : formatPlayCents(wallet.reservedCents);
+  } else {
+    available.textContent = "Loading…";
+    reserved.textContent = "Loading…";
+  }
+
+  const faucet = wallet?.faucet;
+  let explanation = "PLAY grant availability is unavailable.";
+  if (playWalletState.grantMessage) {
+    explanation = playWalletState.grantMessage;
+  } else if (
+    playWalletState.blockedUntil !== null &&
+    playWalletState.blockedUntil > Date.now()
+  ) {
+    explanation = `Try again at ${formatFundingTime(
+      playWalletState.blockedUntil
+    )}.`;
+  } else if (faucet?.canRequest) {
+    explanation = `One ${formatPlayCents(faucet.grantAmountCents)} grant per UTC day while total balance is below ${formatPlayCents(faucet.balanceLimitCents)}.`;
+  } else if (faucet?.unavailableReason) {
+    explanation = faucet.unavailableReason;
+    if (faucet.availableAt) {
+      explanation += ` Available again ${formatFundingTime(faucet.availableAt)}.`;
+    }
+  } else if (playWalletState.error) {
+    explanation = "Could not check PLAY grant availability.";
+  }
+
+  button.disabled =
+    playWalletState.loading ||
+    playWalletState.postingGrant ||
+    (playWalletState.blockedUntil !== null &&
+      playWalletState.blockedUntil > Date.now()) ||
+    !faucet?.canRequest ||
+    Boolean(playWalletState.error);
+  button.textContent = playWalletState.postingGrant
+    ? "Requesting…"
+    : "Get more PLAY";
+  status.textContent = explanation;
+}
+
+async function refreshPlayWalletHeader() {
+  if (!document.querySelector(".play-wallet-header") || playWalletState.loading) {
     return;
   }
-  if (marketState.availableCents === null) {
-    balance.textContent = "Loading…";
-    status.textContent = "";
+  playWalletState.loading = true;
+  renderPlayWalletHeader();
+  try {
+    playWalletState.wallet = await requestJson("/v1/me/wallet");
+    playWalletState.error = "";
+    playWalletState.grantMessage = "";
+    if (
+      playWalletState.blockedUntil !== null &&
+      playWalletState.blockedUntil <= Date.now()
+    ) {
+      playWalletState.blockedUntil = null;
+    }
+  } catch (error) {
+    playWalletState.wallet = null;
+    playWalletState.error = "Wallet unavailable";
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+    }
+  } finally {
+    playWalletState.loading = false;
+    renderPlayWalletHeader();
+  }
+}
+
+function installPlayWalletHeader() {
+  const actions = document.querySelector(
+    ".market-header-actions, .app-header-actions"
+  );
+  if (!actions) {
     return;
   }
-  balance.textContent = formatPlayCents(marketState.availableCents);
-  status.textContent = "Available balance";
+  if (!actions.querySelector(".play-wallet-header")) {
+    actions.insertAdjacentHTML("afterbegin", playWalletHeaderMarkup());
+    actions
+      .querySelector("[data-get-more-play]")
+      .addEventListener("click", () => void requestMorePlay());
+  }
+  renderPlayWalletHeader();
+  void refreshPlayWalletHeader();
+  if (playWalletState.pollTimer !== null) {
+    clearInterval(playWalletState.pollTimer);
+  }
+  playWalletState.pollTimer = setInterval(() => {
+    if (!document.hidden) {
+      void refreshPlayWalletHeader();
+    }
+  }, 15_000);
+}
+
+async function requestMorePlay() {
+  const faucet = playWalletState.wallet?.faucet;
+  if (!faucet?.canRequest || playWalletState.postingGrant) {
+    return;
+  }
+  playWalletState.postingGrant = true;
+  playWalletState.grantMessage = "";
+  renderPlayWalletHeader();
+  try {
+    await requestJson("/v1/ledger/faucet-grants", {
+      method: "POST",
+      headers: cookieMutationHeaders(crypto.randomUUID()),
+      body: JSON.stringify({ amountCents: faucet.grantAmountCents }),
+    });
+    await refreshPlayWalletHeader();
+    if (window.location.pathname === "/portfolio") {
+      await loadPortfolio();
+    }
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    playWalletState.grantMessage = error.message || "Could not request a PLAY grant.";
+    playWalletState.blockedUntil =
+      error.retryAfterMs !== null && error.retryAfterMs !== undefined
+        ? Date.now() + error.retryAfterMs
+        : null;
+    if (playWalletState.blockedUntil !== null) {
+      playWalletState.grantMessage = "";
+    }
+    await refreshPlayWalletHeader();
+  } finally {
+    playWalletState.postingGrant = false;
+    renderPlayWalletHeader();
+  }
 }
 
 function renderCategoryFilters() {
@@ -1018,23 +1230,6 @@ async function loadMarketCategories() {
   renderCategoryFilters();
 }
 
-async function loadWallet() {
-  try {
-    const wallet = await requestJson("/v1/me/wallet");
-    if (!wallet.can_view_wallet) {
-      marketState.availableCents = null;
-      marketState.walletError = "Balance unavailable";
-    } else {
-      marketState.availableCents = wallet.availableCents;
-      marketState.walletError = "";
-    }
-  } catch {
-    marketState.availableCents = null;
-    marketState.walletError = "Balance unavailable";
-  }
-  renderWallet();
-}
-
 function readMarketFiltersFromUrl() {
   const params = new URLSearchParams(window.location.search);
   const rawCategory = (params.get("category") ?? "").trim().toLowerCase();
@@ -1127,9 +1322,6 @@ function renderMarketList(user) {
   marketState.error = "";
   marketState.moreError = "";
   marketState.categoryError = "";
-  marketState.availableCents = null;
-  marketState.walletError = "";
-
   app.innerHTML = `
     <div class="market-page">
       <header class="market-header">
@@ -1152,11 +1344,6 @@ function renderMarketList(user) {
           </nav>
         </div>
         <div class="market-header-actions">
-          <div class="header-balance">
-            <span class="header-balance-label">Available</span>
-            <strong id="available-balance">Loading…</strong>
-            <span id="wallet-status" class="sr-only" role="status" aria-live="polite"></span>
-          </div>
           <p class="play-label">PLAY MONEY — no cash value</p>
           <span id="account-handle" class="account-handle"></span>
           <button id="logout" class="secondary-button" type="button">Log out</button>
@@ -1202,6 +1389,7 @@ function renderMarketList(user) {
 
   document.querySelector("#account-handle").textContent = user.handle;
   document.querySelector("#logout").addEventListener("click", () => void logout());
+  installPlayWalletHeader();
   if (marketState.popstateHandler) {
     window.removeEventListener("popstate", marketState.popstateHandler);
   }
@@ -1255,10 +1443,8 @@ function renderMarketList(user) {
       void loadMarkets();
     });
   renderCategoryFilters();
-  renderWallet();
   renderMarketResults();
   void loadMarketCategories();
-  void loadWallet();
   void loadMarkets();
 }
 
@@ -1391,9 +1577,16 @@ function renderPortfolioPage(user) {
           <h2 id="portfolio-orders-title">Open limit orders</h2>
           <div id="portfolio-orders" class="portfolio-card-grid" aria-live="polite" aria-busy="true"></div>
         </section>
+        <section class="portfolio-section" aria-labelledby="portfolio-activity-title">
+          <h2 id="portfolio-activity-title">PLAY activity</h2>
+          <ol id="portfolio-activity" class="play-activity-list" aria-live="polite" aria-busy="true"></ol>
+        </section>
       </main>
     </div>`;
   document.querySelector("#portfolio-account-handle").textContent = user.handle;
+  portfolioState.activity = null;
+  portfolioState.activityError = "";
+  installPlayWalletHeader();
   document
     .querySelector("#portfolio-logout")
     .addEventListener("click", () => void logout());
@@ -1421,6 +1614,7 @@ function togglePortfolioPrivacy() {
       ? "Balances hidden on screen. CSV export still includes full figures."
       : "Balances shown on screen.";
   }
+  renderPlayWalletHeader();
   renderPortfolio();
 }
 
@@ -1483,6 +1677,7 @@ function renderKycPage(user, profile) {
       </main>
     </div>`;
   document.querySelector("#kyc-account-handle").textContent = user.handle;
+  installPlayWalletHeader();
   document
     .querySelector("#kyc-logout")
     .addEventListener("click", () => void logout());
@@ -2193,6 +2388,73 @@ function renderPortfolioOrders() {
   }
 }
 
+function renderPortfolioActivity() {
+  const list = document.querySelector("#portfolio-activity");
+  if (!list) {
+    return;
+  }
+  list.replaceChildren();
+  list.setAttribute("aria-busy", String(portfolioState.activity === null));
+  if (portfolioState.activityError) {
+    list.append(
+      createTextElement("li", "play-activity-empty", portfolioState.activityError)
+    );
+    return;
+  }
+  if (portfolioState.activity === null) {
+    list.append(createTextElement("li", "play-activity-empty", "Loading PLAY activity…"));
+    return;
+  }
+  if (portfolioState.activity.length === 0) {
+    list.append(
+      createTextElement("li", "play-activity-empty", "No PLAY activity yet.")
+    );
+    return;
+  }
+  for (const item of portfolioState.activity) {
+    const row = document.createElement("li");
+    row.className = "play-activity-row";
+    const heading = document.createElement("div");
+    heading.className = "play-activity-heading";
+    heading.append(
+      createTextElement("strong", "", item.label),
+      createTextElement(
+        "span",
+        "play-activity-market",
+        item.marketSymbol ?? "Account"
+      )
+    );
+    const details = [];
+    if (item.quantity !== null) {
+      details.push(`${formatInteger(item.quantity)} shares`);
+    }
+    if (item.priceCents !== null) {
+      details.push(`${formatCents(item.priceCents)}`);
+    }
+    if (item.kind === "grant" && item.amountCents !== null) {
+      details.push(`+${formatPlayCents(item.amountCents)}`);
+    } else if (item.kind === "settlement" && item.amountCents !== null) {
+      details.push(`Payout ${formatPlayCents(item.amountCents)}`);
+    } else if (item.kind === "fill" && item.amountCents !== null) {
+      details.push(`Cash ${formatPlayCents(item.amountCents)}`);
+    }
+    const date = new Date(item.createdAt);
+    details.push(
+      Number.isNaN(date.getTime())
+        ? "Time unavailable"
+        : new Intl.DateTimeFormat(undefined, {
+            dateStyle: "medium",
+            timeStyle: "short",
+          }).format(date)
+    );
+    row.append(
+      heading,
+      createTextElement("span", "play-activity-details", details.join(" · "))
+    );
+    list.append(row);
+  }
+}
+
 function renderPortfolio() {
   document.querySelector("#portfolio-notice").textContent = portfolioState.notice;
   document.querySelector("#portfolio-export").disabled =
@@ -2204,17 +2466,19 @@ function renderPortfolio() {
   renderPortfolioSummary();
   renderPortfolioPositions();
   renderPortfolioOrders();
+  renderPortfolioActivity();
 }
 
 async function loadPortfolio() {
   portfolioState.loading = true;
   renderPortfolio();
-  const [wallet, positions, orders] = await Promise.allSettled([
+  const [wallet, positions, orders, activity] = await Promise.allSettled([
     requestJson("/v1/me/wallet"),
     requestJson("/v1/me/portfolio"),
     requestJson("/v1/me/open-orders?limit=500"),
+    requestJson("/v1/me/activity"),
   ]);
-  const results = [wallet, positions, orders];
+  const results = [wallet, positions, orders, activity];
   if (results.some((result) => result.status === "rejected" && result.reason?.status === 401)) {
     window.location.replace(
       `/login?next=${encodeURIComponent(window.location.pathname)}`
@@ -2224,9 +2488,13 @@ async function loadPortfolio() {
   if (wallet.status === "fulfilled") {
     portfolioState.wallet = wallet.value;
     portfolioState.walletError = "";
+    playWalletState.wallet = wallet.value;
+    playWalletState.error = "";
   } else {
     portfolioState.wallet = null;
     portfolioState.walletError = "PLAY balance is unavailable for this account.";
+    playWalletState.wallet = null;
+    playWalletState.error = "Wallet unavailable";
   }
   if (positions.status === "fulfilled") {
     portfolioState.positions = positions.value.positions;
@@ -2244,7 +2512,15 @@ async function loadPortfolio() {
     portfolioState.ordersError =
       "Could not load your open orders. Refresh to try again.";
   }
+  if (activity.status === "fulfilled") {
+    portfolioState.activity = activity.value.items;
+    portfolioState.activityError = "";
+  } else {
+    portfolioState.activity = null;
+    portfolioState.activityError = "Could not load PLAY activity. Refresh to try again.";
+  }
   portfolioState.loading = false;
+  renderPlayWalletHeader();
   renderPortfolio();
 }
 
@@ -2379,6 +2655,7 @@ function renderPublicLogPage(user, marketId) {
     </div>`;
   if (user) {
     document.querySelector("#public-log-account-handle").textContent = user.handle;
+    installPlayWalletHeader();
     document
       .querySelector("#public-log-logout")
       .addEventListener("click", () => void logout());
@@ -2738,6 +3015,7 @@ function renderAdminPage(user) {
       </main>
     </div>`;
   document.querySelector("#admin-account-handle").textContent = user.handle;
+  installPlayWalletHeader();
   document.querySelector("#admin-logout").addEventListener("click", () => void logout());
   document.querySelector("#admin-refresh").addEventListener("click", () => {
     adminState.kycDecisionAttempts.clear();
@@ -3762,11 +4040,6 @@ function renderDetailFrame(user) {
           </nav>
         </div>
         <div class="market-header-actions">
-          <div class="header-balance">
-            <span class="header-balance-label">Available</span>
-            <strong id="detail-available-balance">Loading…</strong>
-            <span id="detail-wallet-status" class="sr-only" role="status" aria-live="polite"></span>
-          </div>
           <p class="play-label">PLAY MONEY — no cash value</p>
           <span id="detail-account-handle" class="account-handle"></span>
           <button id="detail-logout" class="secondary-button" type="button">Log out</button>
@@ -3922,6 +4195,7 @@ function renderDetailFrame(user) {
     </div>`;
 
   document.querySelector("#detail-account-handle").textContent = user.handle;
+  installPlayWalletHeader();
   document
     .querySelector("#detail-logout")
     .addEventListener("click", () => void logout());
@@ -3996,21 +4270,13 @@ function renderDetailFrame(user) {
 
 function renderDetailHeaderWallet() {
   const wallet = marketDetailState.resources.wallet;
-  const balance = document.querySelector("#detail-available-balance");
-  const status = document.querySelector("#detail-wallet-status");
-  if (!balance || !status) {
-    return;
-  }
   if (wallet.data?.can_view_wallet) {
-    balance.textContent = formatPlayCents(wallet.data.availableCents);
-    status.textContent = wallet.error ? "Balance may be out of date" : "Available";
+    playWalletState.wallet = wallet.data;
+    playWalletState.error = "";
   } else if (wallet.error) {
-    balance.textContent = "Unavailable";
-    status.textContent = "Balance unavailable";
-  } else {
-    balance.textContent = "Loading…";
-    status.textContent = "";
+    playWalletState.error = "Wallet unavailable";
   }
+  renderPlayWalletHeader();
 }
 
 const HISTORY_RANGES = {
