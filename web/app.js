@@ -275,7 +275,7 @@ function renderAuth(mode, { ready = false, message = "" } = {}) {
         </a>
         <p class="play-label">PLAY MONEY — no cash value</p>
       </header>
-      <main class="auth-layout">
+      <main id="main-content" tabindex="-1" class="auth-layout">
         <section class="auth-intro" aria-labelledby="intro-title">
           <p class="eyebrow">A place to think in probabilities</p>
           <h1 id="intro-title">Practice markets with PLAY.</h1>
@@ -400,7 +400,7 @@ function renderPlaceholderShell(user, path) {
           <button id="logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="app-content">
+      <main id="main-content" tabindex="-1" class="app-content">
         <section class="welcome-card" aria-labelledby="welcome-title">
           <p class="eyebrow">${marketPage ? "Market" : "Practice account"}</p>
           <h1 id="welcome-title">${marketPage ? "Market details are a placeholder." : "Your account is ready."}</h1>
@@ -934,7 +934,7 @@ function renderMarketList(user) {
           <button id="logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main">
+      <main id="main-content" tabindex="-1" class="market-main">
         <div class="market-heading-row">
           <div>
             <p class="eyebrow">Explore</p>
@@ -1132,7 +1132,7 @@ function renderPortfolioPage(user) {
           <button id="portfolio-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main portfolio-main">
+      <main id="main-content" tabindex="-1" class="market-main portfolio-main">
         <div class="market-heading-row">
           <div>
             <p class="eyebrow">Practice account</p>
@@ -1200,7 +1200,7 @@ function renderKycPage(user, profile) {
           <button id="kyc-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main kyc-main">
+      <main id="main-content" tabindex="-1" class="market-main kyc-main">
         <p class="eyebrow">Residency verification</p>
         <h1>Identity status</h1>
         <p class="market-intro-copy">Submit your country and region for compliance review. This demo does not request identity documents or uploads.</p>
@@ -2047,7 +2047,7 @@ function renderPublicLogPage(user, marketId) {
           <button id="public-log-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main public-log-main">
+      <main id="main-content" tabindex="-1" class="market-main public-log-main">
         <a class="detail-back-link" href="/markets/${encodeURIComponent(marketId)}">← Market details</a>
         <p class="eyebrow">Public lifecycle record</p>
         <h1 id="public-log-title">Market log</h1>
@@ -2389,7 +2389,7 @@ function renderAdminPage(user) {
           <button id="admin-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main admin-main">
+      <main id="main-content" tabindex="-1" class="market-main admin-main">
         <p class="eyebrow">Existing lifecycle controls</p>
         <h1>Admin console</h1>
         <p class="admin-page-intro">Actions use the existing server-authorized lifecycle APIs. Review each market and its evidence before submitting.</p>
@@ -3433,7 +3433,7 @@ function renderDetailFrame(user) {
           <button id="detail-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="detail-main">
+      <main id="main-content" tabindex="-1" class="detail-main">
         <a class="detail-back-link" href="/">← All markets</a>
         <p id="detail-page-status" class="detail-page-status" role="status" aria-live="polite">Loading market…</p>
         <div id="detail-page-skeleton" class="detail-page-skeleton" aria-hidden="true"></div>
@@ -5653,7 +5653,7 @@ async function logout() {
 
 function renderPageError(message) {
   app.innerHTML = `
-    <main class="page-error" aria-labelledby="page-error-title">
+    <main id="main-content" tabindex="-1" class="page-error" aria-labelledby="page-error-title">
       <p class="eyebrow">Connection problem</p>
       <h1 id="page-error-title">We could not load your account.</h1>
       <p id="page-error-message"></p>

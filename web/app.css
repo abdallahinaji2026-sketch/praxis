@@ -32,6 +32,7 @@
   --radius-pill: 999px;
   --max-width: 1240px;
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
   /* Legacy token aliases kept so older inline references stay coherent. */
   --background: var(--bg);
   --card: var(--surface);
@@ -99,6 +100,37 @@ a:hover {
 :focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+.skip-link {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 100;
+  padding: 0.65rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: 10px;
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-decoration: none;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-160%);
+  transition:
+    opacity 160ms var(--ease),
+    transform 160ms var(--ease);
+}
+
+.skip-link:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: none;
+}
+
+#main-content:focus {
+  outline: none;
 }
 
 ::selection {
@@ -525,8 +557,8 @@ p {
 .field input:focus-visible,
 .admin-control:focus-visible {
   border-color: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 3px rgba(102, 227, 180, 0.16);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .field input:disabled,
@@ -800,7 +832,8 @@ select.admin-control {
 
 .market-search:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(102, 227, 180, 0.14);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .market-search input {
@@ -2103,7 +2136,8 @@ select.admin-control {
 
 .order-ticket-input-wrap:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(102, 227, 180, 0.14);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .order-ticket-field input {
@@ -2143,12 +2177,12 @@ select.admin-control {
 
 .order-ticket-field input:focus-visible {
   border-color: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 3px rgba(102, 227, 180, 0.14);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .order-ticket-input-wrap input:focus-visible {
-  box-shadow: none;
+  outline: none;
 }
 
 .order-ticket-field input:disabled {
@@ -2488,8 +2522,8 @@ select.admin-control {
 
 .detail-dispute-action textarea:focus-visible {
   border-color: var(--accent);
-  outline: none;
-  box-shadow: 0 0 0 3px rgba(102, 227, 180, 0.14);
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .detail-dispute-submit {
@@ -3465,7 +3499,7 @@ select.admin-control {
 .market-main > *,
 .detail-main > *,
 .auth-layout > * {
-  animation: m7-fade-up 220ms var(--ease) both;
+  animation: m7-fade-up 220ms var(--ease-out) both;
 }
 
 /* ---------- Responsive: tablet and phone ---------- */
@@ -3657,12 +3691,13 @@ select.admin-control {
   }
 
   .market-search-mobile input {
-    padding: 0.48rem 0;
+    min-height: 40px;
+    padding: 0.4rem 0;
     font-size: 0.85rem;
   }
 
   .market-search-mobile .search-button {
-    min-height: 38px;
+    min-height: 40px;
     padding: 0.4rem 0.95rem;
     font-size: 0.76rem;
   }
@@ -3685,7 +3720,10 @@ select.admin-control {
   }
 
   .market-header .app-nav a {
-    padding: 0.45rem 0.55rem;
+    display: inline-flex;
+    min-height: 38px;
+    align-items: center;
+    padding: 0.5rem 0.66rem;
     font-size: 0.75rem;
   }
 
@@ -3727,12 +3765,15 @@ select.admin-control {
   .market-header .secondary-button {
     grid-area: logout;
     justify-self: end;
-    min-height: 32px;
-    padding: 0.35rem 0.6rem;
+    min-height: 40px;
+    padding: 0.45rem 0.7rem;
     font-size: 0.72rem;
   }
 
   .wordmark {
+    display: inline-flex;
+    min-height: 40px;
+    align-items: center;
     font-size: 0.74rem;
   }
 
@@ -3882,6 +3923,50 @@ select.admin-control {
   .admin-form-actions .danger-button {
     flex: 1 1 auto;
   }
+
+  /* Phone touch targets: ≥38-40px hit areas on the controls used most. */
+  .filter-chip {
+    min-height: 40px;
+    padding: 0.5rem 0.85rem;
+  }
+
+  .detail-back-link {
+    min-height: 40px;
+  }
+
+  .detail-public-log-link {
+    display: inline-flex;
+    min-height: 40px;
+    align-items: center;
+    padding: 0.5rem 0.8rem;
+  }
+
+  .detail-range-controls button {
+    min-height: 38px;
+    padding: 0.4rem 0.62rem;
+  }
+
+  .detail-status-source a,
+  .detail-source-item a {
+    display: inline-flex;
+    min-height: 36px;
+    align-items: center;
+  }
+
+  .detail-cancel-order {
+    min-height: 40px;
+  }
+
+  .portfolio-market-link {
+    display: inline-flex;
+    min-height: 36px;
+    align-items: center;
+  }
+
+  .public-log-payload-details summary,
+  .public-log-hash-details summary {
+    min-height: 40px;
+  }
 }
 
 @media (max-width: 480px) {
@@ -4000,10 +4085,6 @@ select.admin-control {
     align-items: flex-start;
     flex-direction: column;
     gap: 0.35rem;
-  }
-
-  .portfolio-metrics {
-    grid-template-columns: minmax(0, 1fr);
   }
 
   .portfolio-order-card .secondary-button {
