@@ -132,3 +132,15 @@ Screens reviewed in a real headless Chromium at 1440 px and 390 px against the i
 Final asset sizes: CSS 80,030 B raw / 12,187 B gzip; JavaScript modules 214,173 B raw / 43,058 B gzip (vs `main` at `b541eea`: 42,219 / 7,583 and 180,432 / 36,870).
 
 Checks run in this session, all passing: `npm run typecheck`; `npm test` (195 tests); `npm run test:fuzz` (195 tests); `npm run test:scale` (1 test); `npm run test:e2e` (1 browser journey covering signup, KYC submission and approval, order quote/placement, portfolio export, market resolution, settled portfolio state, and public-log verification). Desktop and phone screenshots for every screen are stored in `docs/m7-screenshots/`. Not tested in this session: the `rejected` KYC state in a browser, `npm run demo:m6:clean`, and assistive-technology interaction beyond keyboard/focus checks. No animation library was added; motion remains CSS-only.
+
+### UX audit and easing pass (`ed91fc3`)
+
+A Playwright audit of all screens at 1440 px and 390 px checked contrast, touch-target sizes, form labels, heading order, live regions, keyboard focus and transition tokens. Result: zero contrast failures, zero unlabeled controls (the admin fields use implicit label wrapping), zero heading-order skips, and one `h1` per screen. Changes made:
+
+- Added a "Skip to content" link (first tab stop, focuses `<main id="main-content">`) and marked each screen's `<main>` as the skip target.
+- Unified keyboard focus: form inputs, search, order-ticket fields, dispute textarea and admin controls now use the same 2 px mint outline with 2 px offset as buttons and links, replacing the fainter glow-only treatment.
+- Raised phone touch targets on the most-used controls: header nav 38 px, logout/search/filter chips 40 px, chart range buttons 38 px, back/verify/cancel controls and source links 36–40 px.
+- Portfolio position metrics now use two columns at 390 px, shortening the phone page; the four summary hero cards stay single-column so large values do not wrap.
+- Added `--ease-out: cubic-bezier(0.16, 1, 0.3, 1)` for the 220 ms entrance reveal; all other transitions stay on `--ease`. No animation library was added, and `prefers-reduced-motion` still disables transitions, animations and transforms.
+
+Final asset sizes after `ed91fc3`: CSS 81,621 B raw / 12,441 B gzip; JavaScript modules 214,461 B raw / 43,121 B gzip; `web/index.html` 907 B. Re-verified after the pass: `npm run typecheck`; `npm test` (195 passed); `npm run test:fuzz` (195 passed); `npm run test:scale` (1 passed); `npm run test:e2e` (1 browser journey passed). All 24 screenshot captures reported zero horizontal overflow, zero page errors and zero unexpected HTTP errors; screenshots in `docs/m7-screenshots/` were refreshed for the changed phone layouts.
