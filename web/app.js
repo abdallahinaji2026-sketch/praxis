@@ -1246,6 +1246,7 @@ function renderKycContent() {
     {
       label: "Verified",
       complete: status === "verified",
+      current: status === "verified",
     },
   ];
   for (const stepData of steps) {

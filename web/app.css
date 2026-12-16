@@ -2562,6 +2562,17 @@ select.admin-control {
   color: var(--ivory);
 }
 
+.kyc-step.is-complete.is-current {
+  color: var(--text);
+}
+
+.kyc-step.is-complete.is-current::before {
+  border-color: var(--accent);
+  background: var(--accent);
+  content: "\2713";
+  color: var(--accent-ink);
+}
+
 .kyc-step.is-error {
   color: var(--danger);
 }
