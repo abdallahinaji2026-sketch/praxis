@@ -222,8 +222,54 @@ test.afterAll(async () => {
 
 test("signup through a real browser, trade, portfolio export, and public verifier", async ({
   page,
+  browser,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });
+
+  const anonymousContext = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+  });
+  try {
+    const anonymousPage = await anonymousContext.newPage();
+    await anonymousPage.goto(`${origin}/help`);
+    await expect(
+      anonymousPage.getByRole("heading", { name: "How PRAXIS works" })
+    ).toBeVisible();
+    await expect(
+      anonymousPage.getByRole("heading", { name: "Orders and quotes" })
+    ).toBeVisible();
+    await expect(anonymousPage.locator(".help-glossary")).toHaveCount(4);
+    await expect(anonymousPage.locator(".help-main")).toContainText(
+      "Public log"
+    );
+    await expect(anonymousPage.locator(".public-header")).toContainText(
+      "PLAY MONEY — no cash value"
+    );
+    await expect(
+      anonymousPage.locator(".public-header").getByRole("link", { name: "Log in" })
+    ).toBeVisible();
+    await expectNoHorizontalOverflow(anonymousPage);
+    await captureScreenshot(anonymousPage, "browser-help-anonymous-390.png");
+
+    await anonymousPage.goto(`${origin}/markets/${marketId}/log`);
+    await expect(
+      anonymousPage.locator("#public-log-entries .public-log-entry").first()
+    ).toBeVisible();
+    await expect(anonymousPage.locator("#public-log-gate")).toBeHidden();
+    await expect(anonymousPage.locator("#public-log-verify")).toBeEnabled();
+    await anonymousPage.locator("#public-log-verify").click();
+    await expect(anonymousPage.locator("#public-log-status")).toContainText(
+      /^Verified \d+ entries/
+    );
+    await expect(anonymousPage.locator(".public-header")).toContainText(
+      "PLAY MONEY — no cash value"
+    );
+    await expectNoHorizontalOverflow(anonymousPage);
+    await captureScreenshot(anonymousPage, "browser-public-log-anonymous-390.png");
+  } finally {
+    await anonymousContext.close();
+  }
+
   await page.goto(`${origin}/signup`);
   await expect(
     page.getByRole("heading", { name: "Create your account" })
@@ -258,6 +304,48 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   );
   const reviewerRequest = await request.newContext();
   try {
+    const rejection = await reviewerRequest.patch(
+      `${origin}/v1/admin/users/${signupBody.user.id}/kyc`,
+      {
+        headers: { authorization: `Bearer ${reviewerToken}` },
+        data: { kycStatus: "rejected" },
+      }
+    );
+    expect(rejection.status(), await rejection.text()).toBe(200);
+    await page.getByRole("button", { name: "Refresh status" }).click();
+    await expect(page.locator(".kyc-status-value")).toHaveText("Rejected");
+    await expect(page.locator(".kyc-status-card")).toHaveAttribute(
+      "data-status",
+      "rejected"
+    );
+    await expect(page.locator(".kyc-step.is-error")).toHaveAttribute(
+      "aria-current",
+      "step"
+    );
+    await expect(page.locator(".kyc-explanation")).toHaveText(
+      "Your previous submission was rejected. You may correct your residency details and submit again."
+    );
+    await expect(page.getByLabel("Country code")).toHaveValue("US");
+    await expect(page.getByLabel("Region or state (if applicable)")).toHaveValue(
+      "NV"
+    );
+    await expect(
+      page.getByRole("button", { name: "Submit for review" })
+    ).toBeEnabled();
+    await expectNoHorizontalOverflow(page);
+    await captureScreenshot(page, "browser-kyc-rejected-390.png");
+
+    await page.getByLabel("Region or state (if applicable)").fill("CA");
+    await page.getByRole("button", { name: "Submit for review" }).click();
+    await expect(page.locator(".kyc-status-value")).toHaveText(
+      "Pending compliance review"
+    );
+
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await expectNoHorizontalOverflow(page);
+    await captureScreenshot(page, "browser-kyc-rejected-1440.png");
+    await page.setViewportSize({ width: 390, height: 844 });
+
     const approval = await reviewerRequest.patch(
       `${origin}/v1/admin/users/${signupBody.user.id}/kyc`,
       {
@@ -265,7 +353,7 @@ test("signup through a real browser, trade, portfolio export, and public verifie
         data: {
           kycStatus: "verified",
           residencyCountry: "US",
-          residencyRegion: "NV",
+          residencyRegion: "CA",
         },
       }
     );
@@ -361,18 +449,111 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   await expect(
     page.getByRole("heading", { name: "Portfolio" })
   ).toBeVisible();
-  await expect(
-    page.locator(".portfolio-position-card").filter({
-      hasText: MARKET_QUESTION,
-    })
-  ).toBeVisible();
+  const mainPositionCard = page.locator(".portfolio-position-card").filter({
+    hasText: MARKET_QUESTION,
+  });
+  await expect(mainPositionCard).toBeVisible();
   await expect(page.locator("#portfolio-export")).toBeEnabled();
+  await expect(page.locator("#portfolio-positions")).toHaveAttribute(
+    "aria-busy",
+    "false"
+  );
+  await expect(page.locator("#portfolio-orders")).toHaveAttribute(
+    "aria-busy",
+    "false"
+  );
+
+  const availableBeforeHide = await page
+    .locator("#portfolio-summary .portfolio-summary-card")
+    .filter({ hasText: "Available PLAY" })
+    .locator("strong")
+    .textContent();
+  expect(availableBeforeHide).toMatch(/\d/);
+  const heldSharesText = await mainPositionCard
+    .locator(".portfolio-metric")
+    .filter({ hasText: "Shares" })
+    .locator("dd")
+    .textContent();
+  expect(heldSharesText).toMatch(/^[1-9]/);
+  const heldShares = (heldSharesText ?? "").replace(/,/g, "");
+
+  await page.locator("#portfolio-privacy-toggle").click();
+  await expect(page.locator("#portfolio-privacy-toggle")).toHaveText(
+    "Show balances"
+  );
+  await expect(page.locator("#portfolio-privacy-toggle")).toHaveAttribute(
+    "aria-pressed",
+    "true"
+  );
+  await expect(page.locator("#portfolio-privacy-note")).toBeVisible();
+  await expect(
+    page
+      .locator("#portfolio-summary .portfolio-summary-card")
+      .filter({ hasText: "Available PLAY" })
+      .locator("strong")
+  ).toHaveText("Hidden");
+  await expect(
+    page
+      .locator("#portfolio-summary .portfolio-summary-card")
+      .filter({ hasText: "Reserved PLAY" })
+      .locator("strong")
+  ).toHaveText("Hidden");
+  await expect(
+    page
+      .locator("#portfolio-summary .portfolio-summary-card")
+      .filter({ hasText: "Realized PnL" })
+      .locator("strong")
+  ).toHaveText("Hidden");
+  await expect(
+    mainPositionCard
+      .locator(".portfolio-metric")
+      .filter({ hasText: "Shares" })
+      .locator("dd")
+  ).toHaveText(heldSharesText ?? "");
+  await expect(
+    mainPositionCard
+      .locator(".portfolio-metric")
+      .filter({ hasText: "Cost basis" })
+      .locator("dd")
+  ).toHaveText("Hidden");
+  await expect(
+    mainPositionCard
+      .locator(".portfolio-metric")
+      .filter({ hasText: "Estimated taker fee to exit" })
+      .locator("dd")
+  ).toHaveText("Hidden");
+  await expect(
+    mainPositionCard
+      .locator(".portfolio-metric")
+      .filter({ hasText: "Fees paid" })
+      .locator("dd")
+  ).toHaveText(/Hidden|Unavailable/);
   await expectNoHorizontalOverflow(page);
-  await captureScreenshot(page, "browser-portfolio-export-390.png");
+  await captureScreenshot(page, "browser-portfolio-hidden-390.png");
+
+  await page.locator("#portfolio-refresh").click();
+  await expect(page.locator("#portfolio-positions")).toHaveAttribute(
+    "aria-busy",
+    "false"
+  );
+  await expect(page.locator("#portfolio-orders")).toHaveAttribute(
+    "aria-busy",
+    "false"
+  );
+  await expect(page.locator("#portfolio-privacy-toggle")).toHaveText(
+    "Show balances"
+  );
+  await expect(
+    page
+      .locator("#portfolio-summary .portfolio-summary-card")
+      .filter({ hasText: "Available PLAY" })
+      .locator("strong")
+  ).toHaveText("Hidden");
+  await expect(page.locator("#portfolio-privacy-note")).toBeVisible();
 
   await page.setViewportSize({ width: 1440, height: 1000 });
   await expectNoHorizontalOverflow(page);
-  await captureScreenshot(page, "browser-portfolio-export-1440.png");
+  await captureScreenshot(page, "browser-portfolio-hidden-1440.png");
   const downloadPromise = page.waitForEvent("download");
   await page.locator("#portfolio-export").click();
   const download = await downloadPromise;
@@ -384,6 +565,74 @@ test("signup through a real browser, trade, portfolio export, and public verifie
   const csv = await readFile(downloadPath, "utf8");
   expect(csv).toContain(MARKET_QUESTION);
   expect(csv).toContain("position");
+  expect(csv).not.toContain("Hidden");
+  expect(csv).toContain(`"${heldShares}"`);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.locator("#portfolio-privacy-toggle").click();
+  await expect(page.locator("#portfolio-privacy-toggle")).toHaveText(
+    "Hide balances"
+  );
+  await expect(page.locator("#portfolio-privacy-toggle")).toHaveAttribute(
+    "aria-pressed",
+    "false"
+  );
+  await expect(page.locator("#portfolio-privacy-note")).toBeHidden();
+  await expect(
+    page
+      .locator("#portfolio-summary .portfolio-summary-card")
+      .filter({ hasText: "Available PLAY" })
+      .locator("strong")
+  ).toHaveText(availableBeforeHide ?? "");
+  await expectNoHorizontalOverflow(page);
+  await captureScreenshot(page, "browser-portfolio-export-390.png");
+
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await expectNoHorizontalOverflow(page);
+  await captureScreenshot(page, "browser-portfolio-export-1440.png");
+  await page.setViewportSize({ width: 390, height: 844 });
+
+  const sellLink = mainPositionCard.locator(".portfolio-sell-link");
+  await expect(sellLink).toHaveAttribute(
+    "href",
+    `/markets/${marketId}?side=sell&outcome=YES`
+  );
+  await sellLink.click();
+  await expect(page).toHaveURL(
+    `${origin}/markets/${marketId}?side=sell&outcome=YES`
+  );
+  await expect(page.locator("#detail-ticket-dialog")).toBeVisible();
+  await expect(
+    page.locator("#detail-ticket-side button[data-side=sell]")
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(
+    page.locator("#detail-ticket-outcome button[data-outcome=YES]")
+  ).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("#detail-ticket-price")).toHaveValue("40");
+  await expect(page.locator("#detail-ticket-quantity")).toHaveValue(heldShares);
+  await expect(page.locator("#detail-quick-pick-status")).toContainText(
+    "Sell YES prefilled at best bid 40¢"
+  );
+  await expect(page.locator("#detail-ticket-status")).toContainText(
+    "Review the quote before placing"
+  );
+  await expect(page.locator("#detail-quote-preview")).toBeHidden();
+  await expectNoHorizontalOverflow(page);
+  await captureScreenshot(page, "browser-sell-prefill-390.png");
+  await page.locator("#detail-get-quote").click();
+  await expect(page.locator("#detail-quote-preview")).toBeVisible();
+  await expect(page.locator("#detail-quote-preview")).toContainText(
+    "Estimated immediate proceeds"
+  );
+  await expect(page.locator("#detail-place-order")).toBeVisible();
+  await expect(page.locator("#detail-ticket-price")).toHaveValue("40");
+  await expect(page.locator("#detail-ticket-quantity")).toHaveValue(heldShares);
+  await page.locator("#detail-ticket-close").click();
+  await expect(page.locator("#detail-ticket-dialog")).not.toBeVisible();
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await expectNoHorizontalOverflow(page);
+  await captureScreenshot(page, "browser-sell-prefill-1440.png");
+  await page.setViewportSize({ width: 390, height: 844 });
 
   await closeMarket(appPool!, {
     actorId: marketCreatorId,
