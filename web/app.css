@@ -2789,6 +2789,18 @@ select.admin-control {
   display: none;
 }
 
+.portfolio-privacy-note {
+  margin: 0 0 1rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--ivory);
+  border-radius: 11px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
 .portfolio-summary-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2918,6 +2930,15 @@ select.admin-control {
   letter-spacing: 0.01em;
 }
 
+.portfolio-card-actions {
+  display: flex;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.35rem 0.7rem;
+}
+
 .portfolio-market-link {
   flex-shrink: 0;
   color: var(--accent);
@@ -2929,6 +2950,29 @@ select.admin-control {
 
 .portfolio-market-link:hover {
   text-decoration: underline;
+}
+
+.portfolio-sell-link {
+  display: inline-flex;
+  min-height: 34px;
+  align-items: center;
+  padding: 0.28rem 0.65rem;
+  border: 1px solid rgba(102, 227, 180, 0.34);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background-color 150ms var(--ease),
+    border-color 150ms var(--ease);
+}
+
+.portfolio-sell-link:hover {
+  border-color: rgba(102, 227, 180, 0.52);
+  background: rgba(102, 227, 180, 0.18);
 }
 
 .portfolio-question {
@@ -4113,10 +4157,19 @@ select.admin-control {
     min-height: 40px;
   }
 
+  .portfolio-card-actions {
+    justify-content: flex-start;
+  }
+
   .portfolio-market-link {
     display: inline-flex;
-    min-height: 36px;
+    min-height: 40px;
     align-items: center;
+  }
+
+  .portfolio-sell-link {
+    min-height: 40px;
+    padding-inline: 0.78rem;
   }
 
   .help-actions .primary-button,

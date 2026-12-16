@@ -69,6 +69,7 @@ const marketDetailState = {
   },
   inFlight: false,
   refreshAgain: false,
+  queryPrefill: null,
   timer: null,
   controller: null,
   visibilityHandler: null,
@@ -95,6 +96,7 @@ const portfolioState = {
   cancelingOrderId: null,
   loadingMoreOrders: false,
   cancelAttempts: new Map(),
+  balancesHidden: false,
 };
 const publicLogState = {
   user: null,
@@ -1306,6 +1308,10 @@ function portfolioMetric(list, label, value, tone = "") {
 
 function portfolioPnlMetric(list, label, cents) {
   const formatted = formatExactPlayCents(cents);
+  if (portfolioState.balancesHidden && formatted !== "Unavailable") {
+    portfolioMetric(list, label, "Hidden", "neutral");
+    return;
+  }
   const numerator = BigInt(cents.numerator);
   const tone =
     formatted === "Unavailable"
@@ -1336,6 +1342,7 @@ function renderPortfolioPage(user) {
   portfolioState.cancelingOrderId = null;
   portfolioState.loadingMoreOrders = false;
   portfolioState.cancelAttempts = new Map();
+  portfolioState.balancesHidden = false;
 
   app.innerHTML = `
     <div class="market-page portfolio-page">
@@ -1367,11 +1374,14 @@ function renderPortfolioPage(user) {
             <p class="market-intro-copy">Positions and PnL are calculated from your own fills. PnL is shown in PLAY and has no cash value.</p>
           </div>
           <div class="portfolio-heading-actions">
+            <button id="portfolio-privacy-toggle" class="secondary-button" type="button" aria-pressed="false" aria-controls="portfolio-summary portfolio-positions portfolio-orders">Hide balances</button>
             <button id="portfolio-export" class="secondary-button" type="button" disabled>Download CSV</button>
             <button id="portfolio-refresh" class="secondary-button" type="button">Refresh</button>
           </div>
         </div>
         <p id="portfolio-notice" class="portfolio-notice" role="status" aria-live="polite"></p>
+        <p id="portfolio-privacy-note" class="portfolio-privacy-note" hidden>Balances hidden on screen. CSV export still includes your full figures.</p>
+        <p id="portfolio-privacy-status" class="sr-only" role="status" aria-live="polite"></p>
         <section class="portfolio-summary-grid" id="portfolio-summary" aria-label="Portfolio balances and performance"></section>
         <section class="portfolio-section" aria-labelledby="portfolio-positions-title">
           <h2 id="portfolio-positions-title">Positions and PnL</h2>
@@ -1394,9 +1404,46 @@ function renderPortfolioPage(user) {
       void loadPortfolio();
     });
   document
+    .querySelector("#portfolio-privacy-toggle")
+    .addEventListener("click", togglePortfolioPrivacy);
+  document
     .querySelector("#portfolio-export")
     .addEventListener("click", downloadPortfolioCsv);
+  updatePortfolioPrivacyUi();
   void loadPortfolio();
+}
+
+function togglePortfolioPrivacy() {
+  portfolioState.balancesHidden = !portfolioState.balancesHidden;
+  const status = document.querySelector("#portfolio-privacy-status");
+  if (status) {
+    status.textContent = portfolioState.balancesHidden
+      ? "Balances hidden on screen. CSV export still includes full figures."
+      : "Balances shown on screen.";
+  }
+  renderPortfolio();
+}
+
+function updatePortfolioPrivacyUi() {
+  const hidden = portfolioState.balancesHidden;
+  const button = document.querySelector("#portfolio-privacy-toggle");
+  if (button) {
+    button.setAttribute("aria-pressed", String(hidden));
+    button.textContent = hidden ? "Show balances" : "Hide balances";
+  }
+  const note = document.querySelector("#portfolio-privacy-note");
+  if (note) {
+    note.hidden = !hidden;
+  }
+}
+
+function privatePortfolioValue(value) {
+  if (!portfolioState.balancesHidden) {
+    return value;
+  }
+  return value === "Unavailable" || value === "Unavailable — no reliable mark"
+    ? value
+    : "Hidden";
 }
 
 function renderKycPage(user, profile) {
@@ -1697,12 +1744,16 @@ function renderPortfolioSummary() {
   const balances = [
     [
       "Available PLAY",
-      wallet ? formatPlayCents(wallet.availableCents) : "Unavailable",
+      privatePortfolioValue(
+        wallet ? formatPlayCents(wallet.availableCents) : "Unavailable"
+      ),
       "Free to allocate to new orders.",
     ],
     [
       "Reserved PLAY",
-      wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable",
+      privatePortfolioValue(
+        wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable"
+      ),
       "Held against your open orders.",
     ],
   ];
@@ -1728,9 +1779,11 @@ function renderPortfolioSummary() {
     ],
     [
       "Realized PnL",
-      positions
-        ? formatExactPlayCents(sumRealizedPnl(positions))
-        : "Unavailable",
+      privatePortfolioValue(
+        positions
+          ? formatExactPlayCents(sumRealizedPnl(positions))
+          : "Unavailable"
+      ),
       "Settled proceeds and closed trades, in PLAY.",
     ],
   ];
@@ -1980,9 +2033,25 @@ function renderPortfolioPositions() {
       "",
       `${position.symbol} · ${position.outcome}`
     );
+    const actions = document.createElement("div");
+    actions.className = "portfolio-card-actions";
+    if (position.status === "open" && BigInt(position.shares) > 0n) {
+      const sellLink = createTextElement(
+        "a",
+        "portfolio-sell-link",
+        "Sell at best bid"
+      );
+      sellLink.href = `/markets/${encodeURIComponent(position.marketId)}?side=sell&outcome=${encodeURIComponent(position.outcome)}`;
+      sellLink.setAttribute(
+        "aria-label",
+        `Sell ${position.outcome} for ${position.symbol} at best bid`
+      );
+      actions.append(sellLink);
+    }
     const link = createTextElement("a", "portfolio-market-link", "Market details");
     link.href = `/markets/${encodeURIComponent(position.marketId)}`;
-    heading.append(title, link);
+    actions.append(link);
+    heading.append(title, actions);
     card.append(
       heading,
       createTextElement("p", "portfolio-question", position.question ?? "Market question unavailable")
@@ -1990,7 +2059,11 @@ function renderPortfolioPositions() {
     const metrics = document.createElement("dl");
     metrics.className = "portfolio-metrics";
     portfolioMetric(metrics, "Shares", formatInteger(position.shares));
-    portfolioMetric(metrics, "Cost basis", formatExactPlayCents(position.costBasisCents));
+    portfolioMetric(
+      metrics,
+      "Cost basis",
+      privatePortfolioValue(formatExactPlayCents(position.costBasisCents))
+    );
     portfolioMetric(
       metrics,
       "Mark",
@@ -2003,7 +2076,7 @@ function renderPortfolioPositions() {
       portfolioMetric(
         metrics,
         "Unrealized PnL · estimate",
-        "Unavailable — no reliable mark",
+        privatePortfolioValue("Unavailable — no reliable mark"),
         "unavailable"
       );
     } else {
@@ -2016,14 +2089,16 @@ function renderPortfolioPositions() {
     portfolioMetric(
       metrics,
       "Estimated taker fee to exit",
-      position.estimatedExitFeeCents === null
-        ? "Unavailable"
-        : formatPlayCents(position.estimatedExitFeeCents)
+      privatePortfolioValue(
+        position.estimatedExitFeeCents === null
+          ? "Unavailable"
+          : formatPlayCents(position.estimatedExitFeeCents)
+      )
     );
     portfolioMetric(
       metrics,
       "Fees paid",
-      formatPlayCents(position.feesPaidCents)
+      privatePortfolioValue(formatPlayCents(position.feesPaidCents))
     );
     card.append(metrics);
     card.append(
@@ -2082,7 +2157,9 @@ function renderPortfolioOrders() {
       "p",
       "portfolio-order-reserve",
       order.side === "buy"
-        ? `Reserved ${formatPlayCents(order.reservedCents)}`
+        ? portfolioState.balancesHidden
+          ? "Reserved PLAY hidden"
+          : `Reserved ${formatPlayCents(order.reservedCents)}`
         : `Reserved ${formatInteger(order.reservedShares)} shares`
     );
     card.append(market, summary, reserve);
@@ -2123,6 +2200,7 @@ function renderPortfolio() {
     portfolioState.wallet === null ||
     portfolioState.positions === null ||
     portfolioState.orders === null;
+  updatePortfolioPrivacyUi();
   renderPortfolioSummary();
   renderPortfolioPositions();
   renderPortfolioOrders();
@@ -4078,6 +4156,75 @@ function detailPricePrefill(outcome) {
   };
 }
 
+function consumeDetailSellPrefill() {
+  const request = marketDetailState.queryPrefill;
+  if (!request) {
+    return null;
+  }
+  const detail = marketDetailState.resources.detail.data;
+  if (!detail) {
+    return null;
+  }
+  marketDetailState.queryPrefill = null;
+  const ticket = marketDetailState.ticket;
+  const outcome = request.outcome;
+  ticket.side = "sell";
+  ticket.outcome = outcome;
+  ticket.priceCents = "";
+  ticket.quantity = "";
+  ticket.quote = null;
+  ticket.quoteInput = null;
+  ticket.quoteError = "";
+  ticket.submitError = "";
+  ticket.quoteNotice = "";
+  if (detail.status !== "open") {
+    const message = `This market is ${detail.status}, so a sell order cannot be placed. No price was prefilled.`;
+    ticket.quoteNotice = message;
+    return { message, openTicket: false };
+  }
+  const positionsResource = marketDetailState.resources.positions;
+  const positions = positionsResource.data?.positions;
+  const held = Array.isArray(positions)
+    ? positions.find(
+        (position) =>
+          position.marketId === marketDetailState.marketId &&
+          position.outcome === outcome &&
+          typeof position.shares === "string" &&
+          /^\d+$/.test(position.shares) &&
+          BigInt(position.shares) > 0n
+      )
+    : null;
+  if (held) {
+    ticket.quantity = held.shares;
+  }
+  const bookSide = detail.pricing?.book?.[outcome.toLowerCase()];
+  const bestBid = bookSide?.bids?.[0]?.priceCents;
+  const hasBid =
+    Number.isInteger(bestBid) && bestBid >= 1 && bestBid <= 99;
+  if (hasBid) {
+    ticket.priceCents = String(bestBid);
+  }
+  let message = hasBid
+    ? `Sell ${outcome} prefilled at best bid ${bestBid}¢`
+    : `No bid is available for ${outcome} right now. No price was prefilled — set a limit price or wait for a bid.`;
+  if (held) {
+    const shareWord = BigInt(held.shares) === 1n ? "share" : "shares";
+    message += hasBid
+      ? ` for ${formatInteger(held.shares)} ${shareWord} you hold. Review the quote before placing.`
+      : ` You hold ${formatInteger(held.shares)} ${shareWord}.`;
+  } else if (positionsResource.error) {
+    message += hasBid
+      ? " Your held shares could not be loaded; enter a quantity manually."
+      : " Your held shares also could not be loaded.";
+  } else if (Array.isArray(positions)) {
+    message += hasBid
+      ? ` No ${outcome} shares found to sell; enter a quantity manually.`
+      : ` You have no ${outcome} shares to sell.`;
+  }
+  ticket.quoteNotice = message;
+  return { message, openTicket: true };
+}
+
 function handleDetailPriceShortcut(event) {
   const button = event.target.closest("button[data-price-outcome]");
   if (!button || button.disabled) {
@@ -5702,6 +5849,7 @@ function renderMarketDetail() {
   if (!marketDetailState.resources.detail.data) {
     return;
   }
+  const sellPrefill = consumeDetailSellPrefill();
   const staleNotice = document.querySelector("#detail-stale-notice");
   const detailResource = marketDetailState.resources.detail;
   staleNotice.hidden = !detailResource.error;
@@ -5714,11 +5862,21 @@ function renderMarketDetail() {
   renderDetailBook();
   renderDetailTrades();
   renderDetailOrderTicket();
+  if (sellPrefill) {
+    const quickPickStatus = document.querySelector("#detail-quick-pick-status");
+    if (quickPickStatus) {
+      quickPickStatus.dataset.emptyPrice = "false";
+      quickPickStatus.textContent = sellPrefill.message;
+    }
+  }
   renderDetailOpenOrders();
   renderDetailRules();
   renderDetailLifecycle();
   renderDetailHeaderWallet();
   syncDetailTicketLayout();
+  if (sellPrefill?.openTicket) {
+    openDetailTicketOnMobile(false);
+  }
 }
 
 async function refreshMarketDetail() {
@@ -5823,6 +5981,13 @@ function startMarketDetail(user, marketId) {
   marketDetailState.marketId = marketId;
   marketDetailState.user = user;
   marketDetailState.range = "7D";
+  const query = new URLSearchParams(window.location.search);
+  const querySide = query.get("side");
+  const queryOutcome = query.get("outcome");
+  marketDetailState.queryPrefill =
+    querySide === "sell" && (queryOutcome === "YES" || queryOutcome === "NO")
+      ? { side: "sell", outcome: queryOutcome }
+      : null;
   marketDetailState.resources = {
     detail: { data: null, error: null, updatedAt: null },
     lifecycle: { data: null, error: null, updatedAt: null },

@@ -381,6 +381,139 @@ describe("M6 protected web shell", () => {
     expect(resolveNext("?next=%2Fkyc%3Ffoo%3Dbar")).toBe("/");
   });
 
+  it("keeps portfolio privacy in memory and prefills sell orders only from a real best bid", async () => {
+    const functions = await readAppFunctions();
+    const privatePortfolioValue = functions.get("privatePortfolioValue");
+    const consumeDetailSellPrefill = functions.get("consumeDetailSellPrefill");
+    expect(privatePortfolioValue).toBeTruthy();
+    expect(consumeDetailSellPrefill).toBeTruthy();
+
+    const privacyProgram = `
+      const portfolioState = { balancesHidden: false };
+      ${privatePortfolioValue}
+      const shown = privatePortfolioValue("10.00 PLAY");
+      portfolioState.balancesHidden = true;
+      const hidden = [
+        privatePortfolioValue("10.00 PLAY"),
+        privatePortfolioValue("Unavailable"),
+        privatePortfolioValue("Unavailable — no reliable mark"),
+      ];
+      JSON.stringify({ shown, hidden });
+    `;
+    expect(JSON.parse(vm.runInNewContext(privacyProgram, {}))).toEqual({
+      shown: "10.00 PLAY",
+      hidden: ["Hidden", "Unavailable", "Unavailable — no reliable mark"],
+    });
+
+    const prefillProgram = `
+      const marketDetailState = {
+        marketId: "m-1",
+        queryPrefill: { side: "sell", outcome: "YES" },
+        ticket: {
+          side: "buy",
+          outcome: "YES",
+          priceCents: "",
+          quantity: "",
+          quote: null,
+          quoteInput: null,
+          quoteError: "",
+          submitError: "",
+          quoteNotice: "",
+        },
+        resources: {
+          detail: {
+            data: {
+              status: "open",
+              pricing: {
+                book: {
+                  yes: { bids: [{ priceCents: 42 }] },
+                  no: { bids: [] },
+                },
+              },
+            },
+          },
+          positions: {
+            data: {
+              positions: [{ marketId: "m-1", outcome: "YES", shares: "10" }],
+            },
+            error: null,
+          },
+        },
+      };
+      function formatInteger(value) {
+        return BigInt(value).toLocaleString();
+      }
+      ${consumeDetailSellPrefill}
+      const openResult = consumeDetailSellPrefill();
+      const ticketAfterOpen = { ...marketDetailState.ticket };
+      const secondCall = consumeDetailSellPrefill();
+      marketDetailState.queryPrefill = { side: "sell", outcome: "NO" };
+      marketDetailState.resources.detail.data = {
+        status: "open",
+        pricing: { book: { yes: { bids: [] }, no: { bids: [] } } },
+      };
+      marketDetailState.resources.positions.data = {
+        positions: [{ marketId: "m-1", outcome: "NO", shares: "5" }],
+      };
+      const noBidResult = consumeDetailSellPrefill();
+      const ticketAfterNoBid = { ...marketDetailState.ticket };
+      marketDetailState.queryPrefill = { side: "sell", outcome: "YES" };
+      marketDetailState.resources.detail.data = {
+        status: "closed",
+        pricing: { book: { yes: { bids: [{ priceCents: 42 }] } } },
+      };
+      const closedResult = consumeDetailSellPrefill();
+      const ticketAfterClosed = { ...marketDetailState.ticket };
+      JSON.stringify({
+        openResult,
+        ticketAfterOpen,
+        secondCall,
+        noBidResult,
+        ticketAfterNoBid,
+        closedResult,
+        ticketAfterClosed,
+      });
+    `;
+    const prefill = JSON.parse(vm.runInNewContext(prefillProgram, {}));
+    expect(prefill.openResult).toEqual({
+      message:
+        "Sell YES prefilled at best bid 42¢ for 10 shares you hold. Review the quote before placing.",
+      openTicket: true,
+    });
+    expect(prefill.ticketAfterOpen).toMatchObject({
+      side: "sell",
+      outcome: "YES",
+      priceCents: "42",
+      quantity: "10",
+    });
+    expect(prefill.secondCall).toBeNull();
+    expect(prefill.noBidResult.openTicket).toBe(true);
+    expect(prefill.noBidResult.message).toContain(
+      "No bid is available for NO right now"
+    );
+    expect(prefill.ticketAfterNoBid).toMatchObject({
+      side: "sell",
+      outcome: "NO",
+      priceCents: "",
+      quantity: "5",
+    });
+    expect(prefill.closedResult.openTicket).toBe(false);
+    expect(prefill.closedResult.message).toContain("cannot be placed");
+    expect(prefill.ticketAfterClosed).toMatchObject({
+      priceCents: "",
+      quantity: "",
+    });
+
+    const appSource = await readFile(
+      path.join(process.cwd(), "web", "app.js"),
+      "utf8"
+    );
+    expect(appSource).toContain('id="portfolio-privacy-toggle"');
+    expect(appSource).toContain("side=sell&outcome=");
+    expect(appSource).not.toContain("localStorage");
+    expect(appSource).not.toContain("sessionStorage");
+  });
+
   it("enables the admin close submit after selecting an open market", async () => {
     const functions = await readAppFunctions();
     const renderAdminClose = functions.get("renderAdminClose");
