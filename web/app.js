@@ -209,6 +209,7 @@ function safeNextPath() {
       target.pathname === "/portfolio" ||
       target.pathname === "/kyc" ||
       target.pathname === "/log" ||
+      target.pathname === "/help" ||
       target.pathname === "/admin" ||
       /^\/markets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/log$/i.test(
         target.pathname
@@ -322,7 +323,7 @@ function renderAuth(mode, { ready = false, message = "" } = {}) {
           <p class="auth-switch">${switchText}</p>
         </section>
       </main>
-      <footer class="auth-footer">For practice only</footer>
+      <footer class="auth-footer">For practice only · <a href="/help">Help and glossary</a></footer>
     </div>`;
 
   const form = document.querySelector("#auth-form");
@@ -331,6 +332,229 @@ function renderAuth(mode, { ready = false, message = "" } = {}) {
     void submitAuthForm(mode);
   });
   setFormMessage(message);
+}
+
+function publicHeaderMarkup({ activePath = "", nextPath = "/", id = "" } = {}) {
+  const nextQuery = nextPath === "/" ? "" : `?next=${encodeURIComponent(nextPath)}`;
+  const headerId = id ? ` id="${id}"` : "";
+  return `
+    <header${headerId} class="market-header detail-header public-header">
+      <div class="detail-header-main">
+        <a class="wordmark" href="/" aria-label="PRAXIS markets">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span>PRAXIS</span>
+        </a>
+        <nav class="app-nav" aria-label="Main navigation">
+          <a href="/">Markets</a>
+          <a href="/help"${activePath === "/help" ? ' aria-current="page"' : ""}>Help</a>
+        </nav>
+      </div>
+      <div class="market-header-actions">
+        <p class="play-label">PLAY MONEY — no cash value</p>
+        <span class="public-header-auth">
+          <a class="secondary-button" href="/login${nextQuery}">Log in</a>
+          <a class="primary-button" href="/signup${nextQuery}">Create account</a>
+        </span>
+      </div>
+    </header>`;
+}
+
+function renderHelpPage() {
+  const terms = [
+    [
+      "Markets and prices",
+      [
+        [
+          "Market",
+          "A yes-or-no question with clear rules, sources, and a close time. A market can be open, closed, proposed for resolution, resolved, or voided.",
+        ],
+        [
+          "Outcome",
+          "Every market has two outcomes, YES and NO. Their prices sit on the same 0–100¢ scale and add up to about 100¢.",
+        ],
+        [
+          "Market estimate",
+          "A probability implied by the order book midpoint or the last executed trade. It is an estimate, not a promise.",
+        ],
+        [
+          "Order book",
+          "The open limit orders for an outcome. Bids are prices buyers offer; asks are prices sellers request.",
+        ],
+        [
+          "Best bid and best ask",
+          "The highest bid and the lowest ask in the book. The spread is the gap between them.",
+        ],
+        [
+          "Price history",
+          "Executed prices over time. A single trade is shown as one point because a trend needs more trades.",
+        ],
+      ],
+    ],
+    [
+      "Orders and quotes",
+      [
+        [
+          "Limit order",
+          "An order to buy or sell shares at a price you choose, from 1¢ to 99¢. Orders can fill immediately, rest in the book, or do both.",
+        ],
+        [
+          "Buy order",
+          "Choose a limit price and a PLAY budget. The budget caps the PLAY reserved, including a fee buffer at your limit.",
+        ],
+        [
+          "Sell order",
+          "Choose a limit price and a whole number of shares. You cannot sell more shares than you hold.",
+        ],
+        [
+          "Quote",
+          "A preview of expected immediate fills, resting shares, fees, and reserved funds or shares for your current inputs. Review it before placing.",
+        ],
+        [
+          "Stale quote",
+          "If the order book changes after your quote, the quote is marked stale and must be refreshed before you place the order.",
+        ],
+        [
+          "Fees",
+          "A taker fee can apply to immediate fills. Quotes and the portfolio show estimated and paid fees in PLAY.",
+        ],
+        [
+          "Self-trade prevention",
+          "If your order would match your own resting order, the crossing order is cancelled instead.",
+        ],
+      ],
+    ],
+    [
+      "Positions, PnL, and settlement",
+      [
+        [
+          "Position",
+          "The shares you hold in one outcome of a market, shown on your portfolio with its cost basis and PnL.",
+        ],
+        [
+          "Cost basis",
+          "What your held shares cost in PLAY, including fees already paid.",
+        ],
+        [
+          "Mark",
+          "A reference price per share used for valuation. It is not a guaranteed exit price.",
+        ],
+        [
+          "Realized PnL",
+          "Profit or loss already locked in from closed trades and settled markets.",
+        ],
+        [
+          "Unrealized PnL estimate",
+          "Estimated profit or loss on shares you still hold, including the estimated taker fee to exit. It is not guaranteed proceeds.",
+        ],
+        [
+          "Balance privacy toggle",
+          "On the portfolio, Hide balances masks PLAY-denominated values on screen. The setting lives only in memory for this page view, and CSV export still includes your full figures.",
+        ],
+        [
+          "Resolution and settlement",
+          "When a market resolves, winning shares settle at 1.00 PLAY each and losing shares settle at 0. Voided markets follow the cancellation rule in the market rules.",
+        ],
+        [
+          "Dispute",
+          "A challenge to a proposed resolution during the dispute window. Trading is unavailable while a dispute is open.",
+        ],
+      ],
+    ],
+    [
+      "Identity and public records",
+      [
+        [
+          "Residency verification (KYC)",
+          "Submit your country and region for compliance review on the Identity page. A rejected submission can be corrected and submitted again.",
+        ],
+        [
+          "Public log",
+          "A market's lifecycle record, with entries chained by hashes so changes are detectable. Global market logs can be viewed and verified without logging in.",
+        ],
+        [
+          "Chain verification",
+          "The browser verifier checks that the entries you received are internally consistent with the head reported by the server. It cannot prove the operator never rewrote the database.",
+        ],
+      ],
+    ],
+  ];
+  const sections = terms
+    .map(
+      ([title, entries], index) => `
+        <section class="help-section" aria-labelledby="help-section-${index}">
+          <h2 id="help-section-${index}">${title}</h2>
+          <dl class="help-glossary">
+            ${entries
+              .map(
+                ([term, description]) =>
+                  `<div class="help-term"><dt>${term}</dt><dd>${description}</dd></div>`
+              )
+              .join("")}
+          </dl>
+        </section>`
+    )
+    .join("");
+  app.innerHTML = `
+    <div class="market-page help-page">
+      ${publicHeaderMarkup({ activePath: "/help", nextPath: "/help", id: "help-header" })}
+      <main id="main-content" tabindex="-1" class="market-main help-main">
+        <p class="eyebrow">Help and glossary</p>
+        <h1>How PRAXIS works</h1>
+        <p class="market-intro-copy">PRAXIS is a practice prediction market. Everything here uses PLAY, a play-money unit with no cash value. No real funds are deposited, wagered, or paid out.</p>
+        <aside class="help-callout">
+          <strong>PLAY only.</strong> Prices are shown in cents of PLAY: 1¢ equals 0.01 PLAY. A winning share settles at 1.00 PLAY and a losing share settles at 0. Orders use limit prices, and any fees are shown in PLAY before you confirm.
+        </aside>
+        ${sections}
+        <section class="help-section" aria-labelledby="help-next-title">
+          <h2 id="help-next-title">Next steps</h2>
+          <p class="help-copy">Log in to browse markets, review your portfolio, or check the public log of a global market.</p>
+          <div class="help-actions">
+            <a class="primary-button" href="/login">Log in</a>
+            <a class="secondary-button" href="/signup">Create an account</a>
+          </div>
+        </section>
+      </main>
+      <footer class="help-footer">For practice only · PLAY MONEY has no cash value.</footer>
+    </div>`;
+  void hydrateHelpHeader();
+}
+
+async function hydrateHelpHeader() {
+  let me;
+  try {
+    me = await requestJson("/v1/me");
+  } catch {
+    return;
+  }
+  const header = document.querySelector("#help-header");
+  if (!header) {
+    return;
+  }
+  header.outerHTML = `
+    <header id="help-header" class="market-header detail-header">
+      <div class="detail-header-main">
+        <a class="wordmark" href="/" aria-label="PRAXIS markets">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span>PRAXIS</span>
+        </a>
+        <nav class="app-nav" aria-label="Main navigation">
+          <a href="/">Markets</a>
+          <a href="/portfolio">Portfolio</a>
+          <a href="/kyc">Identity</a>
+          <a href="/admin">Admin</a>
+          <a href="/help" aria-current="page">Help</a>
+        </nav>
+      </div>
+      <div class="market-header-actions">
+        <p class="play-label">PLAY MONEY — no cash value</p>
+        <span id="help-account-handle" class="account-handle"></span>
+        <button id="help-logout" class="secondary-button" type="button">Log out</button>
+      </div>
+    </header>`;
+  document.querySelector("#help-account-handle").textContent = me.user.handle;
+  document
+    .querySelector("#help-logout")
+    .addEventListener("click", () => void logout());
 }
 
 async function submitAuthForm(mode) {
@@ -392,6 +616,7 @@ function renderPlaceholderShell(user, path) {
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
           <p class="play-label">PLAY MONEY — no cash value</p>
         </div>
@@ -921,6 +1146,7 @@ function renderMarketList(user) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1124,6 +1350,7 @@ function renderPortfolioPage(user) {
             <a href="/portfolio" aria-current="page">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1192,6 +1419,7 @@ function renderKycPage(user, profile) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc" aria-current="page">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -2039,6 +2267,7 @@ function renderPublicLogPage(user, marketId) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -2381,6 +2610,7 @@ function renderAdminPage(user) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin" aria-current="page">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -3420,6 +3650,7 @@ function renderDetailFrame(user) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -5623,7 +5854,7 @@ function startMarketDetail(user, marketId) {
 
 async function logout() {
   const button = document.querySelector(
-    "#logout, #detail-logout, #portfolio-logout, #kyc-logout, #admin-logout, #public-log-logout"
+    "#logout, #detail-logout, #portfolio-logout, #kyc-logout, #admin-logout, #public-log-logout, #help-logout"
   );
   button.disabled = true;
   button.textContent = "Logging out…";
@@ -5692,6 +5923,10 @@ async function initializeAuthPage(mode) {
 async function initializePage() {
   if (window.location.pathname === "/login" || window.location.pathname === "/signup") {
     await initializeAuthPage(window.location.pathname === "/signup" ? "signup" : "login");
+    return;
+  }
+  if (window.location.pathname === "/help") {
+    renderHelpPage();
     return;
   }
 

@@ -817,6 +817,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   app.get("/login", async (_request, reply) => sendWebPage(reply));
   app.get("/signup", async (_request, reply) => sendWebPage(reply));
+  app.get("/help", async (_request, reply) => sendWebPage(reply));
   app.get("/assets/app.css", async (_request, reply) =>
     sendWebAsset(reply, "app.css", "text/css; charset=utf-8")
   );

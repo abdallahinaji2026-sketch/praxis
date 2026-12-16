@@ -88,6 +88,24 @@ describe("M6 protected web shell", () => {
     }
   );
 
+  it("serves the public help page without redirecting", async () => {
+    const server = makeServer();
+    try {
+      const response = await server.inject({ method: "GET", url: "/help" });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers.location).toBeUndefined();
+      expect(response.headers["cache-control"]).toBe("no-store");
+      expect(response.headers["content-security-policy"]).toContain(
+        "default-src 'self'"
+      );
+      expect(response.headers["content-type"]).toContain("text/html");
+      expect(response.body).toContain("/assets/app.js");
+      expect(response.body).toContain("PLAY MONEY — no cash value");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("serves the authenticated shell only with a valid session cookie", async () => {
     const user = await createUser(appPool);
     const token = await issueTestToken(appPool, user.userId);
@@ -339,6 +357,7 @@ describe("M6 protected web shell", () => {
 
     expect(resolveNext("?next=%2Fkyc")).toBe("/kyc");
     expect(resolveNext("?next=%2Fportfolio")).toBe("/portfolio");
+    expect(resolveNext("?next=%2Fhelp")).toBe("/help");
     expect(resolveNext("?next=%2F%2Fevil.example")).toBe("/");
     expect(resolveNext("?next=%2Fkyc%3Ffoo%3Dbar")).toBe("/");
   });
@@ -454,6 +473,7 @@ describe("M6 protected web shell", () => {
       "kyc-logout",
       "admin-logout",
       "public-log-logout",
+      "help-logout",
     ];
     const program = `
       const csrfCookieName = "__Host-praxis_csrf";

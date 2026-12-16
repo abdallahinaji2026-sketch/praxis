@@ -618,6 +618,16 @@ select.admin-control {
   text-align: center;
 }
 
+.auth-footer a {
+  color: var(--muted);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.auth-footer a:hover {
+  color: var(--text);
+}
+
 /* ---------- App shell ---------- */
 
 .app-page,
@@ -724,6 +734,19 @@ select.admin-control {
   font-size: 0.75rem;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.public-header-auth {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.market-header .public-header-auth .secondary-button,
+.market-header .public-header-auth .primary-button {
+  min-height: 36px;
+  padding: 0.45rem 0.78rem;
+  font-size: 0.76rem;
 }
 
 .market-header .secondary-button,
@@ -3211,6 +3234,101 @@ select.admin-control {
   margin-top: 0.5rem;
 }
 
+/* ---------- Help and glossary ---------- */
+
+.market-main.help-main {
+  width: min(100% - 2rem, 920px);
+}
+
+.help-main h1 {
+  margin: 0 0 0.6rem;
+  font-size: clamp(1.9rem, 3.4vw, 2.6rem);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  line-height: 1.08;
+}
+
+.help-callout {
+  margin: 1.3rem 0 1.7rem;
+  padding: 0.9rem 1.05rem;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--accent);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  line-height: 1.6;
+}
+
+.help-callout strong {
+  color: var(--accent);
+}
+
+.help-section {
+  margin-top: 1.9rem;
+}
+
+.help-section h2 {
+  margin: 0 0 0.75rem;
+  font-size: 1.02rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.help-glossary {
+  display: grid;
+  gap: 0.7rem;
+  margin: 0;
+}
+
+.help-term {
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.help-term dt {
+  margin: 0 0 0.28rem;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.help-term dd {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.55;
+}
+
+.help-copy {
+  max-width: 42rem;
+  margin: 0 0 0.9rem;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  line-height: 1.6;
+}
+
+.help-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.help-actions .primary-button,
+.help-actions .secondary-button {
+  min-height: 44px;
+}
+
+.help-footer {
+  padding: 0 1rem 1.5rem;
+  color: var(--subtle);
+  font-size: 0.7rem;
+  text-align: center;
+}
+
 /* ---------- Admin ---------- */
 
 .market-main.admin-main {
@@ -3734,6 +3852,27 @@ select.admin-control {
     font-size: 0.58rem;
   }
 
+  .market-header.public-header {
+    grid-template-areas:
+      "brand play play"
+      "nav nav auth";
+  }
+
+  .market-header.public-header .public-header-auth {
+    grid-area: auth;
+    display: flex;
+    justify-self: end;
+    gap: 0.35rem;
+  }
+
+  .market-header.public-header .public-header-auth .secondary-button,
+  .market-header.public-header .public-header-auth .primary-button {
+    grid-area: auto;
+    min-height: 40px;
+    padding: 0.45rem 0.65rem;
+    font-size: 0.7rem;
+  }
+
   .market-header .play-long {
     display: none;
   }
@@ -3788,6 +3927,7 @@ select.admin-control {
   .detail-main,
   .market-main.kyc-main,
   .market-main.public-log-main,
+  .market-main.help-main,
   .market-main.admin-main {
     width: min(100% - 2rem, var(--max-width));
     padding-top: 1.4rem;
@@ -3961,6 +4101,11 @@ select.admin-control {
     display: inline-flex;
     min-height: 36px;
     align-items: center;
+  }
+
+  .help-actions .primary-button,
+  .help-actions .secondary-button {
+    flex: 1 1 auto;
   }
 
   .public-log-payload-details summary,
