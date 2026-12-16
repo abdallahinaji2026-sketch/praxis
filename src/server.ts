@@ -701,6 +701,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       | "app.js"
       | "order-ticket.js"
       | "public-log-verifier.js"
+      | "manifest.webmanifest"
       | "favicon.svg",
     contentType: string
   ): Promise<FastifyReply> {
@@ -830,6 +831,9 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   );
   app.get("/assets/public-log-verifier.js", async (_request, reply) =>
     sendWebAsset(reply, "public-log-verifier.js", "text/javascript; charset=utf-8")
+  );
+  app.get("/assets/manifest.webmanifest", async (_request, reply) =>
+    sendWebAsset(reply, "manifest.webmanifest", "application/manifest+json; charset=utf-8")
   );
   app.get("/assets/favicon.svg", async (_request, reply) =>
     sendWebAsset(reply, "favicon.svg", "image/svg+xml")

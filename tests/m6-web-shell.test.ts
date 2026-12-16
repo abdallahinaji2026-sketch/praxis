@@ -239,7 +239,7 @@ describe("M6 protected web shell", () => {
   it("serves public auth screens and same-origin assets without private data", async () => {
     const server = makeServer();
     try {
-      const [login, signup, script, ticketModule, verifierModule, style, icon] = await Promise.all([
+      const [login, signup, script, ticketModule, verifierModule, style, icon, manifest] = await Promise.all([
         server.inject({ method: "GET", url: "/login" }),
         server.inject({ method: "GET", url: "/signup" }),
         server.inject({ method: "GET", url: "/assets/app.js" }),
@@ -247,6 +247,7 @@ describe("M6 protected web shell", () => {
         server.inject({ method: "GET", url: "/assets/public-log-verifier.js" }),
         server.inject({ method: "GET", url: "/assets/app.css" }),
         server.inject({ method: "GET", url: "/assets/favicon.svg" }),
+        server.inject({ method: "GET", url: "/assets/manifest.webmanifest" }),
       ]);
       const verifierSource = await readFile(
         path.join(process.cwd(), "src", "publicLogVerifier.ts"),
@@ -266,14 +267,17 @@ describe("M6 protected web shell", () => {
       expect(verifierModule.statusCode).toBe(200);
       expect(style.statusCode).toBe(200);
       expect(icon.statusCode).toBe(200);
+      expect(manifest.statusCode).toBe(200);
       expect(login.headers["cache-control"]).toBe("no-store");
       expect(script.headers["cache-control"]).toBe("no-store");
       expect(ticketModule.headers["cache-control"]).toBe("no-store");
       expect(verifierModule.headers["cache-control"]).toBe("no-store");
       expect(style.headers["cache-control"]).toBe("no-store");
+      expect(manifest.headers["cache-control"]).toBe("no-store");
       expect(script.headers["content-type"]).toContain("text/javascript");
       expect(ticketModule.headers["content-type"]).toContain("text/javascript");
       expect(verifierModule.headers["content-type"]).toContain("text/javascript");
+      expect(manifest.headers["content-type"]).toContain("application/manifest+json");
       expect(ticketModule.body).toContain("parsePlayAmountCents");
       expect(normalizeLineEndings(verifierModule.body)).toBe(
         normalizeLineEndings(generatedVerifier)
@@ -281,6 +285,29 @@ describe("M6 protected web shell", () => {
       expect(script.body).toContain("./public-log-verifier.js");
       expect(style.headers["content-type"]).toContain("text/css");
       expect(login.body).toContain("PLAY MONEY — no cash value");
+      expect(login.body).toContain('rel="manifest" href="/assets/manifest.webmanifest"');
+      expect(login.body).toContain('name="description"');
+      expect(login.body).toContain('name="theme-color" content="#090a0c"');
+      expect(login.body).toContain('name="mobile-web-app-capable" content="yes"');
+      const manifestJson = JSON.parse(manifest.body);
+      expect(manifestJson).toMatchObject({
+        scope: "/",
+        display: "standalone",
+        theme_color: "#090a0c",
+        background_color: "#090a0c",
+      });
+      expect(manifestJson.icons).toContainEqual({
+        src: "/assets/favicon.svg",
+        sizes: "any",
+        type: "image/svg+xml",
+        purpose: "any",
+      });
+      expect(manifestJson.icons).toContainEqual({
+        src: "/assets/favicon.svg",
+        sizes: "any",
+        type: "image/svg+xml",
+        purpose: "maskable",
+      });
       expect(script.body).not.toContain("localStorage");
       expect(script.body).not.toContain("sessionStorage");
     } finally {
