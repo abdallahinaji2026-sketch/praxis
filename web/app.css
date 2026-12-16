@@ -3074,6 +3074,22 @@ select.admin-control {
   line-height: 1.45;
 }
 
+.public-log-gate {
+  margin: 0.85rem 0 0;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.5;
+}
+
+.public-log-gate .primary-button {
+  min-height: 44px;
+  margin-top: 0.7rem;
+}
+
 .public-log-entry-list {
   display: grid;
   gap: 0.8rem;

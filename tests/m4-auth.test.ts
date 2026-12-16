@@ -1940,6 +1940,66 @@ describe("M4 KYC and jurisdiction permissions", () => {
       expect(hiddenLog.statusCode).toBe(403);
       expect(hiddenLog.body).not.toContain("hashInput");
 
+      const anonymousGlobalSummary = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${globalMarket}/log/summary`,
+      });
+      expect(anonymousGlobalSummary.statusCode).toBe(200);
+      const summary = anonymousGlobalSummary.json() as {
+        marketId: string;
+        symbol: string;
+        question: string | null;
+        publicLog: {
+          url: string;
+          headSequence: string | null;
+          headHash: string | null;
+          entryCount: number;
+        };
+      };
+      expect(Object.keys(summary).sort()).toEqual([
+        "marketId",
+        "publicLog",
+        "question",
+        "symbol",
+      ]);
+      expect(Object.keys(summary.publicLog).sort()).toEqual([
+        "entryCount",
+        "headHash",
+        "headSequence",
+        "url",
+      ]);
+      expect(summary).toMatchObject({
+        marketId: globalMarket,
+        publicLog: { url: `/v1/markets/${globalMarket}/log` },
+      });
+      expect(summary.symbol).toMatch(/^m4_/);
+      expect(summary.publicLog.entryCount).toBeGreaterThanOrEqual(1);
+      expect(typeof summary.publicLog.headSequence).toBe("string");
+      expect(typeof summary.publicLog.headHash).toBe("string");
+
+      const anonymousLocalSummary = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${localMarket}/log/summary`,
+      });
+      expect(anonymousLocalSummary.statusCode).toBe(401);
+
+      const hiddenLocalSummary = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${localMarket}/log/summary`,
+        headers: bearerHeaders(token),
+      });
+      expect(hiddenLocalSummary.statusCode).toBe(403);
+      expect(hiddenLocalSummary.body).not.toContain("headHash");
+
+      const missingSummary = await server.inject({
+        method: "GET",
+        url: `/v1/markets/${missingMarketId}/log/summary`,
+      });
+      expect(missingSummary.statusCode).toBe(404);
+      expect(missingSummary.json()).toMatchObject({
+        error: "market_not_found",
+      });
+
       const hiddenLogVerification = await server.inject({
         method: "GET",
         url: `/v1/markets/${localMarket}/log/verify`,

@@ -99,7 +99,7 @@ const portfolioState = {
 const publicLogState = {
   user: null,
   marketId: "",
-  detail: null,
+  summary: null,
   entries: [],
   nextSequence: null,
   loading: true,
@@ -2249,14 +2249,13 @@ async function cancelPortfolioOrder(orderId) {
 function renderPublicLogPage(user, marketId) {
   publicLogState.user = user;
   publicLogState.marketId = marketId;
-  publicLogState.detail = null;
+  publicLogState.summary = null;
   publicLogState.entries = [];
   publicLogState.nextSequence = null;
   publicLogState.loading = true;
   publicLogState.verifying = false;
-  app.innerHTML = `
-    <div class="market-page public-log-page">
-      <header class="market-header detail-header">
+  const header = user
+    ? `<header class="market-header detail-header">
         <div class="detail-header-main">
           <a class="wordmark" href="/" aria-label="PRAXIS markets">
             <span class="brand-mark" aria-hidden="true">P</span>
@@ -2275,9 +2274,16 @@ function renderPublicLogPage(user, marketId) {
           <span id="public-log-account-handle" class="account-handle"></span>
           <button id="public-log-logout" class="secondary-button" type="button">Log out</button>
         </div>
-      </header>
+      </header>`
+    : publicHeaderMarkup({ nextPath: `/markets/${marketId}/log` });
+  const backLink = user
+    ? `<a class="detail-back-link" href="/markets/${encodeURIComponent(marketId)}">← Market details</a>`
+    : '<a class="detail-back-link" href="/">← Markets</a>';
+  app.innerHTML = `
+    <div class="market-page public-log-page">
+      ${header}
       <main id="main-content" tabindex="-1" class="market-main public-log-main">
-        <a class="detail-back-link" href="/markets/${encodeURIComponent(marketId)}">← Market details</a>
+        ${backLink}
         <p class="eyebrow">Public lifecycle record</p>
         <h1 id="public-log-title">Market log</h1>
         <p id="public-log-question" class="market-intro-copy"></p>
@@ -2289,13 +2295,16 @@ function renderPublicLogPage(user, marketId) {
           <button id="public-log-refresh" class="secondary-button" type="button">Refresh log</button>
           <p id="public-log-status" role="status" aria-live="polite">Loading public log…</p>
         </div>
+        <p id="public-log-gate" class="public-log-gate" hidden></p>
         <ol id="public-log-entries" class="public-log-entry-list" aria-busy="true"></ol>
       </main>
     </div>`;
-  document.querySelector("#public-log-account-handle").textContent = user.handle;
-  document
-    .querySelector("#public-log-logout")
-    .addEventListener("click", () => void logout());
+  if (user) {
+    document.querySelector("#public-log-account-handle").textContent = user.handle;
+    document
+      .querySelector("#public-log-logout")
+      .addEventListener("click", () => void logout());
+  }
   document
     .querySelector("#public-log-refresh")
     .addEventListener("click", () => void loadPublicLog());
@@ -2384,25 +2393,31 @@ async function loadPublicLog() {
   publicLogState.loading = true;
   const status = document.querySelector("#public-log-status");
   const verify = document.querySelector("#public-log-verify");
+  const gate = document.querySelector("#public-log-gate");
   if (status) {
     status.textContent = "Loading public log…";
   }
   if (verify) {
     verify.disabled = true;
   }
+  if (gate) {
+    gate.hidden = true;
+    gate.replaceChildren();
+  }
   renderPublicLogEntries();
   try {
-    const [detail, page] = await Promise.all([
-      requestJson(`/v1/markets/${encodeURIComponent(publicLogState.marketId)}`),
-      requestJson(`/v1/markets/${encodeURIComponent(publicLogState.marketId)}/log?limit=500`),
+    const marketId = encodeURIComponent(publicLogState.marketId);
+    const [summary, page] = await Promise.all([
+      requestJson(`/v1/markets/${marketId}/log/summary`),
+      requestJson(`/v1/markets/${marketId}/log?limit=500`),
     ]);
-    publicLogState.detail = detail;
+    publicLogState.summary = summary;
     publicLogState.entries = page.entries;
     publicLogState.nextSequence = page.nextSequence;
     document.querySelector("#public-log-title").textContent =
-      `${detail.symbol} public log`;
+      `${summary.symbol} public log`;
     document.querySelector("#public-log-question").textContent =
-      detail.question ?? "Market question unavailable";
+      summary.question ?? "Market question unavailable";
     if (page.nextSequence) {
       document.querySelector("#public-log-status").textContent =
         `Loaded ${page.entries.length} entries. More entries will be loaded before verification.`;
@@ -2412,14 +2427,29 @@ async function loadPublicLog() {
     }
     verify.disabled = false;
   } catch (error) {
-    if (error.status === 401) {
+    if (error.status === 401 && publicLogState.user) {
       window.location.replace(
         `/login?next=${encodeURIComponent(window.location.pathname)}`
       );
       return;
     }
+    if (error.status === 401) {
+      document.querySelector("#public-log-status").textContent =
+        "This market log is not public. Log in to check whether your account can view it.";
+      if (gate) {
+        const link = createTextElement("a", "primary-button", "Log in to view this log");
+        link.href = `/login?next=${encodeURIComponent(
+          `/markets/${publicLogState.marketId}/log`
+        )}`;
+        gate.append(link);
+        gate.hidden = false;
+      }
+      return;
+    }
     document.querySelector("#public-log-status").textContent =
-      "Could not load this market log. Refresh to try again.";
+      error.status === 403 || error.status === 404
+        ? "This market log is not available to your account."
+        : "Could not load this market log. Refresh to try again.";
   } finally {
     publicLogState.loading = false;
     renderPublicLogEntries();
@@ -2463,7 +2493,7 @@ function displayedLogEntries() {
 async function verifyDisplayedPublicLog() {
   const button = document.querySelector("#public-log-verify");
   const status = document.querySelector("#public-log-status");
-  if (publicLogState.verifying || !publicLogState.detail) {
+  if (publicLogState.verifying || !publicLogState.summary) {
     return;
   }
   publicLogState.verifying = true;
@@ -2483,11 +2513,11 @@ async function verifyDisplayedPublicLog() {
       renderPublicLogEntries();
     }
     const expectedHead =
-      publicLogState.detail.publicLog?.headSequence &&
-      publicLogState.detail.publicLog?.headHash
+      publicLogState.summary.publicLog?.headSequence &&
+      publicLogState.summary.publicLog?.headHash
         ? {
-            sequence: publicLogState.detail.publicLog.headSequence,
-            hash: publicLogState.detail.publicLog.headHash,
+            sequence: publicLogState.summary.publicLog.headSequence,
+            hash: publicLogState.summary.publicLog.headHash,
           }
         : undefined;
     const result = await verifyPublicLogChain(displayedLogEntries(), { expectedHead });
@@ -5930,14 +5960,28 @@ async function initializePage() {
     return;
   }
 
+  const logMatch = window.location.pathname.match(
+    /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/log$/i
+  );
+  if (logMatch) {
+    try {
+      const me = await requestJson("/v1/me");
+      renderPublicLogPage(me.user, logMatch[1]);
+    } catch (error) {
+      if (error.status === 401) {
+        renderPublicLogPage(null, logMatch[1]);
+      } else {
+        renderPageError("Check your connection and try again.");
+      }
+    }
+    return;
+  }
+
   try {
     const me = await requestJson("/v1/me");
     if (window.location.pathname === "/") {
       renderMarketList(me.user);
     } else {
-      const logMatch = window.location.pathname.match(
-        /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/log$/i
-      );
       if (window.location.pathname === "/portfolio") {
         renderPortfolioPage(me.user);
         return;
@@ -5948,10 +5992,6 @@ async function initializePage() {
       }
       if (window.location.pathname === "/admin") {
         renderAdminPage(me.user);
-        return;
-      }
-      if (logMatch) {
-        renderPublicLogPage(me.user, logMatch[1]);
         return;
       }
       const marketMatch = window.location.pathname.match(

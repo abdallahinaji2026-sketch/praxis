@@ -67,7 +67,6 @@ describe("M6 protected web shell", () => {
   it.each([
     "/",
     "/markets/00000000-0000-0000-0000-000000000001",
-    "/markets/00000000-0000-0000-0000-000000000001/log",
     "/portfolio",
     "/kyc",
     "/admin",
@@ -101,6 +100,26 @@ describe("M6 protected web shell", () => {
       expect(response.headers["content-type"]).toContain("text/html");
       expect(response.body).toContain("/assets/app.js");
       expect(response.body).toContain("PLAY MONEY — no cash value");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("serves the public log shell without redirecting", async () => {
+    const server = makeServer();
+    try {
+      const shell = await server.inject({
+        method: "GET",
+        url: "/markets/00000000-0000-0000-0000-000000000001/log",
+      });
+      expect(shell.statusCode).toBe(200);
+      expect(shell.headers.location).toBeUndefined();
+      expect(shell.headers["cache-control"]).toBe("no-store");
+      expect(shell.headers["content-security-policy"]).toContain(
+        "default-src 'self'"
+      );
+      expect(shell.headers["content-type"]).toContain("text/html");
+      expect(shell.body).toContain("/assets/app.js");
     } finally {
       await server.close();
     }

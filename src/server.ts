@@ -83,6 +83,7 @@ import {
   LIST_STATUSES,
   MARKET_SORTS,
   getMarketDetail,
+  getPublicLogSummary,
   listMarkets,
   type MarketSort,
 } from "./readModel.js";
@@ -835,7 +836,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   );
   app.get("/", serveProtectedWebPage);
   app.get("/markets/:marketId", serveProtectedWebPage);
-  app.get("/markets/:marketId/log", serveProtectedWebPage);
+  app.get("/markets/:marketId/log", async (_request, reply) => sendWebPage(reply));
   app.get("/portfolio", serveProtectedWebPage);
   app.get("/kyc", serveProtectedWebPage);
   app.get("/log", serveProtectedWebPage);
@@ -1637,6 +1638,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
           : Number(queryString(query.limit, "limit")),
       cursor: cursorFrom(query.cursor) ?? null,
     });
+  });
+
+  app.get("/v1/markets/:marketId/log/summary", async (request) => {
+    consumeRead(request);
+    const { marketId } = request.params as { marketId: string };
+    await requirePublicMarketView(request, marketId);
+    return getPublicLogSummary(pool, marketId);
   });
 
   app.get("/v1/markets/:marketId/log", async (request) => {
