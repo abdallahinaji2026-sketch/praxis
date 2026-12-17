@@ -1,0 +1,959 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRAXIS M7 design — before / after</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #090a0c;
+    --surface: #101216;
+    --surface-2: #15181d;
+    --border: #23272f;
+    --border-strong: #343a45;
+    --text: #f3f0e8;
+    --muted: #a5abb7;
+    --subtle: #7d8490;
+    --accent: #66e3b4;
+    --accent-soft: rgba(102, 227, 180, 0.12);
+    --warn: #f2c56b;
+    --font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--accent); }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem 1.25rem;
+    padding: 0.85rem clamp(1rem, 3vw, 2.25rem);
+    border-bottom: 1px solid var(--border);
+    background: rgba(9, 10, 12, 0.94);
+    backdrop-filter: blur(8px);
+  }
+  .brand {
+    display: flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    font-weight: 750;
+    letter-spacing: 0.04em;
+  }
+  .brand span {
+    color: var(--muted);
+    font-size: 0.78rem;
+    font-weight: 550;
+    letter-spacing: 0.02em;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem 0.9rem;
+    color: var(--muted);
+    font-size: 0.78rem;
+  }
+  .legend b { color: var(--text); font-weight: 600; }
+  .hero {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: clamp(1.5rem, 4vw, 3rem) clamp(1rem, 3vw, 2.25rem) 1.25rem;
+  }
+  .hero h1 {
+    margin: 0 0 0.5rem;
+    font-size: clamp(1.7rem, 4vw, 2.5rem);
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+  }
+  .hero p { margin: 0.4rem 0; color: var(--muted); max-width: 78ch; }
+  .hero code {
+    padding: 0.08em 0.35em;
+    border-radius: 4px;
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 0.9em;
+  }
+  .stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 1rem;
+  }
+  .stat {
+    padding: 0.45rem 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+  .stat b { color: var(--text); }
+  .nav {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0.25rem clamp(1rem, 3vw, 2.25rem) 1.5rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .nav a {
+    display: inline-flex;
+    gap: 0.4rem;
+    align-items: baseline;
+    padding: 0.35rem 0.65rem;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 0.76rem;
+    text-decoration: none;
+  }
+  .nav a:hover, .nav a:focus-visible {
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  .nav a span { color: var(--subtle); font-variant-numeric: tabular-nums; }
+  main {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 0 clamp(1rem, 3vw, 2.25rem) 4rem;
+  }
+  .screen {
+    padding: 2rem 0 2.5rem;
+    border-top: 1px solid var(--border);
+    scroll-margin-top: 4.5rem;
+  }
+  .screen-head { margin-bottom: 1rem; }
+  .eyebrow {
+    margin: 0 0 0.25rem;
+    color: var(--accent);
+    font-size: 0.7rem;
+    font-weight: 650;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+  .screen h2 {
+    margin: 0;
+    font-size: clamp(1.25rem, 2.4vw, 1.6rem);
+    letter-spacing: -0.01em;
+  }
+  .badge {
+    display: inline-block;
+    vertical-align: middle;
+    margin-left: 0.4rem;
+    padding: 0.12rem 0.5rem;
+    border: 1px solid rgba(102, 227, 180, 0.35);
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 0.66rem;
+    font-weight: 650;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .desc { margin: 0.35rem 0 0; color: var(--muted); max-width: 80ch; }
+  .width-block { margin-top: 1.25rem; }
+  .width-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 0.6rem;
+    margin-bottom: 0.55rem;
+  }
+  .width-heading h3 {
+    margin: 0;
+    font-size: 0.86rem;
+    letter-spacing: 0.02em;
+  }
+  .width-heading span { color: var(--subtle); font-size: 0.72rem; }
+  .compare {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+    align-items: start;
+  }
+  .compare.is-mobile {
+    grid-template-columns: repeat(2, minmax(0, 390px));
+    justify-content: start;
+  }
+  @media (max-width: 860px) {
+    .compare, .compare.is-mobile { grid-template-columns: minmax(0, 1fr); }
+  }
+  .shot {
+    margin: 0;
+    min-width: 0;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .shot figcaption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.5rem 0.7rem;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    font-size: 0.74rem;
+  }
+  .shot .side { font-weight: 650; color: var(--text); }
+  .shot.before .side { color: var(--muted); }
+  .shot.after .side { color: var(--accent); }
+  .shot figcaption a { color: var(--muted); text-decoration: none; font-size: 0.7rem; white-space: nowrap; }
+  .shot figcaption a:hover, .shot figcaption a:focus-visible { color: var(--accent); text-decoration: underline; }
+  .frame { display: block; background: #050607; }
+  .frame img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border: 0;
+  }
+  .is-mobile .frame img {
+    width: auto;
+    max-width: 100%;
+    margin: 0 auto;
+  }
+  .is-missing { border-style: dashed; }
+  .missing {
+    display: grid;
+    gap: 0.3rem;
+    place-content: center;
+    min-height: 220px;
+    padding: 1.25rem;
+    color: var(--muted);
+    text-align: center;
+    font-size: 0.8rem;
+  }
+  .missing strong { color: var(--warn); font-size: 0.82rem; }
+  footer {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 1.25rem clamp(1rem, 3vw, 2.25rem) 3rem;
+    border-top: 1px solid var(--border);
+    color: var(--subtle);
+    font-size: 0.76rem;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">PRAXIS <span>M7 design · before / after</span></div>
+  <div class="legend">
+    <span><b>Before</b> = main (b541eea)</span>
+    <span><b>After</b> = m7-design</span>
+    <span>Play money only</span>
+  </div>
+</header>
+<div class="hero">
+  <h1>Every screen, before and after</h1>
+  <p>Side-by-side screenshots of <code>main</code> (before) and <code>m7-design</code> (after) at 390px and 1440px, including loading, empty, error, and KYC pending/rejected states. Each screenshot is a full-page capture unless noted; click any image or “open full PNG” to view it at native size.</p>
+  <div class="stats">
+    <span class="stat"><b>20</b> screens</span>
+    <span class="stat"><b>33</b> before shots</span>
+    <span class="stat"><b>40</b> after shots</span>
+    <span class="stat"><b>390px</b> &amp; <b>1440px</b></span>
+  </div>
+</div>
+<nav class="nav" aria-label="Screens">
+  <a href="#screen-login"><span>01</span>Login</a>
+  <a href="#screen-signup"><span>02</span>Sign up</a>
+  <a href="#screen-market-list-anon"><span>03</span>Market list — anonymous</a>
+  <a href="#screen-help-anonymous"><span>04</span>Help — anonymous</a>
+  <a href="#screen-public-log-anonymous"><span>05</span>Public log — anonymous</a>
+  <a href="#screen-market-list"><span>06</span>Market list — signed in</a>
+  <a href="#screen-market-detail"><span>07</span>Market detail</a>
+  <a href="#screen-order-ticket"><span>08</span>Order ticket</a>
+  <a href="#screen-public-log"><span>09</span>Public log — signed in</a>
+  <a href="#screen-portfolio"><span>10</span>Portfolio</a>
+  <a href="#screen-empty-portfolio"><span>11</span>Portfolio — empty (fresh account)</a>
+  <a href="#screen-error-portfolio"><span>12</span>Portfolio — error state</a>
+  <a href="#screen-kyc"><span>13</span>KYC — verified</a>
+  <a href="#screen-kyc-pending"><span>14</span>KYC — pending</a>
+  <a href="#screen-kyc-rejected"><span>15</span>KYC — rejected</a>
+  <a href="#screen-admin"><span>16</span>Admin</a>
+  <a href="#screen-help"><span>17</span>Help — signed in</a>
+  <a href="#screen-loading-market-list"><span>18</span>Market list — loading</a>
+  <a href="#screen-empty-market-list"><span>19</span>Market list — empty search</a>
+  <a href="#screen-error-market-list"><span>20</span>Market list — error</a>
+</nav>
+<main>
+<section class="screen" id="screen-login">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 01</p>
+      <h2>Login</h2>
+      <p class="desc">Anonymous sign-in page.</p>
+    </div>
+    <div class="width-block" id="screen-login-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/login-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/login-390.png" target="_blank" rel="noopener"><img src="shots-before/login-390.png" alt="Login before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/login-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/login-390.png" target="_blank" rel="noopener"><img src="shots/login-390.png" alt="Login after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-login-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/login-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/login-1440.png" target="_blank" rel="noopener"><img src="shots-before/login-1440.png" alt="Login before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/login-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/login-1440.png" target="_blank" rel="noopener"><img src="shots/login-1440.png" alt="Login after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-signup">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 02</p>
+      <h2>Sign up</h2>
+      <p class="desc">Account creation with the 1,000 PLAY practice grant note.</p>
+    </div>
+    <div class="width-block" id="screen-signup-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/signup-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/signup-390.png" target="_blank" rel="noopener"><img src="shots-before/signup-390.png" alt="Sign up before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/signup-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/signup-390.png" target="_blank" rel="noopener"><img src="shots/signup-390.png" alt="Sign up after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-signup-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/signup-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/signup-1440.png" target="_blank" rel="noopener"><img src="shots-before/signup-1440.png" alt="Sign up before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/signup-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/signup-1440.png" target="_blank" rel="noopener"><img src="shots/signup-1440.png" alt="Sign up after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-market-list-anon">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 03</p>
+      <h2>Market list — anonymous</h2>
+      <p class="desc">What an anonymous visitor sees at /.</p>
+    </div>
+    <div class="width-block" id="screen-market-list-anon-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/market-list-anon-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/market-list-anon-390.png" target="_blank" rel="noopener"><img src="shots-before/market-list-anon-390.png" alt="Market list — anonymous before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/market-list-anon-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/market-list-anon-390.png" target="_blank" rel="noopener"><img src="shots/market-list-anon-390.png" alt="Market list — anonymous after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-market-list-anon-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/market-list-anon-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/market-list-anon-1440.png" target="_blank" rel="noopener"><img src="shots-before/market-list-anon-1440.png" alt="Market list — anonymous before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/market-list-anon-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/market-list-anon-1440.png" target="_blank" rel="noopener"><img src="shots/market-list-anon-1440.png" alt="Market list — anonymous after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-help-anonymous">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 04</p>
+      <h2>Help — anonymous <span class="badge">New in M7</span></h2>
+      <p class="desc">Public help and glossary page.</p>
+    </div>
+    <div class="width-block" id="screen-help-anonymous-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not present on main — /help was added in M7.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/help-anonymous-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/help-anonymous-390.png" target="_blank" rel="noopener"><img src="shots/help-anonymous-390.png" alt="Help — anonymous after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-help-anonymous-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not present on main — /help was added in M7.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/help-anonymous-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/help-anonymous-1440.png" target="_blank" rel="noopener"><img src="shots/help-anonymous-1440.png" alt="Help — anonymous after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-public-log-anonymous">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 05</p>
+      <h2>Public log — anonymous <span class="badge">New in M7</span></h2>
+      <p class="desc">Global market lifecycle log without login, with chain verification.</p>
+    </div>
+    <div class="width-block" id="screen-public-log-anonymous-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not present on main — the market log required login and is now public.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/public-log-anonymous-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/public-log-anonymous-390.png" target="_blank" rel="noopener"><img src="shots/public-log-anonymous-390.png" alt="Public log — anonymous after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-public-log-anonymous-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not present on main — the market log required login and is now public.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/public-log-anonymous-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/public-log-anonymous-1440.png" target="_blank" rel="noopener"><img src="shots/public-log-anonymous-1440.png" alt="Public log — anonymous after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-market-list">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 06</p>
+      <h2>Market list — signed in</h2>
+      <p class="desc">Signed-in catalogue with header PLAY wallet, filters, and market cards.</p>
+    </div>
+    <div class="width-block" id="screen-market-list-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/market-list-390.png" target="_blank" rel="noopener"><img src="shots-before/market-list-390.png" alt="Market list — signed in before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/market-list-390.png" target="_blank" rel="noopener"><img src="shots/market-list-390.png" alt="Market list — signed in after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-market-list-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/market-list-1440.png" target="_blank" rel="noopener"><img src="shots-before/market-list-1440.png" alt="Market list — signed in before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/market-list-1440.png" target="_blank" rel="noopener"><img src="shots/market-list-1440.png" alt="Market list — signed in after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-market-detail">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 07</p>
+      <h2>Market detail</h2>
+      <p class="desc">Market overview, pricing, order book, rules, resolution timeline, and order ticket.</p>
+    </div>
+    <div class="width-block" id="screen-market-detail-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/market-detail-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/market-detail-390.png" target="_blank" rel="noopener"><img src="shots-before/market-detail-390.png" alt="Market detail before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/market-detail-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/market-detail-390.png" target="_blank" rel="noopener"><img src="shots/market-detail-390.png" alt="Market detail after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-market-detail-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/market-detail-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/market-detail-1440.png" target="_blank" rel="noopener"><img src="shots-before/market-detail-1440.png" alt="Market detail before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/market-detail-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/market-detail-1440.png" target="_blank" rel="noopener"><img src="shots/market-detail-1440.png" alt="Market detail after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-order-ticket">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 08</p>
+      <h2>Order ticket</h2>
+      <p class="desc">Ticket after choosing Buy YES (mobile opens it as a dialog; desktop shows it in the side column).</p>
+    </div>
+    <div class="width-block" id="screen-order-ticket-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not captured on main — main had no mobile order-ticket dock; the ticket was inline in the page.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/order-ticket-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/order-ticket-390.png" target="_blank" rel="noopener"><img src="shots/order-ticket-390.png" alt="Order ticket after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-order-ticket-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/order-ticket-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/order-ticket-1440.png" target="_blank" rel="noopener"><img src="shots-before/order-ticket-1440.png" alt="Order ticket before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/order-ticket-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/order-ticket-1440.png" target="_blank" rel="noopener"><img src="shots/order-ticket-1440.png" alt="Order ticket after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-public-log">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 09</p>
+      <h2>Public log — signed in</h2>
+      <p class="desc">Market lifecycle log with chain verification.</p>
+    </div>
+    <div class="width-block" id="screen-public-log-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/public-log-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/public-log-390.png" target="_blank" rel="noopener"><img src="shots-before/public-log-390.png" alt="Public log — signed in before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/public-log-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/public-log-390.png" target="_blank" rel="noopener"><img src="shots/public-log-390.png" alt="Public log — signed in after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-public-log-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/public-log-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/public-log-1440.png" target="_blank" rel="noopener"><img src="shots-before/public-log-1440.png" alt="Public log — signed in before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/public-log-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/public-log-1440.png" target="_blank" rel="noopener"><img src="shots/public-log-1440.png" alt="Public log — signed in after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-portfolio">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 10</p>
+      <h2>Portfolio</h2>
+      <p class="desc">Balances, positions, open orders, and PLAY activity.</p>
+    </div>
+    <div class="width-block" id="screen-portfolio-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/portfolio-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/portfolio-390.png" target="_blank" rel="noopener"><img src="shots-before/portfolio-390.png" alt="Portfolio before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/portfolio-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/portfolio-390.png" target="_blank" rel="noopener"><img src="shots/portfolio-390.png" alt="Portfolio after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-portfolio-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/portfolio-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/portfolio-1440.png" target="_blank" rel="noopener"><img src="shots-before/portfolio-1440.png" alt="Portfolio before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/portfolio-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/portfolio-1440.png" target="_blank" rel="noopener"><img src="shots/portfolio-1440.png" alt="Portfolio after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-empty-portfolio">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 11</p>
+      <h2>Portfolio — empty (fresh account)</h2>
+      <p class="desc">New account with only the signup PLAY grant.</p>
+    </div>
+    <div class="width-block" id="screen-empty-portfolio-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/empty-portfolio-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/empty-portfolio-390.png" target="_blank" rel="noopener"><img src="shots-before/empty-portfolio-390.png" alt="Portfolio — empty (fresh account) before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/empty-portfolio-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/empty-portfolio-390.png" target="_blank" rel="noopener"><img src="shots/empty-portfolio-390.png" alt="Portfolio — empty (fresh account) after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-empty-portfolio-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/empty-portfolio-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/empty-portfolio-1440.png" target="_blank" rel="noopener"><img src="shots-before/empty-portfolio-1440.png" alt="Portfolio — empty (fresh account) before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/empty-portfolio-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/empty-portfolio-1440.png" target="_blank" rel="noopener"><img src="shots/empty-portfolio-1440.png" alt="Portfolio — empty (fresh account) after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-error-portfolio">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 12</p>
+      <h2>Portfolio — error state</h2>
+      <p class="desc">Positions request fails while balances, open orders, and activity still render.</p>
+    </div>
+    <div class="width-block" id="screen-error-portfolio-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/error-portfolio-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/error-portfolio-390.png" target="_blank" rel="noopener"><img src="shots-before/error-portfolio-390.png" alt="Portfolio — error state before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/error-portfolio-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/error-portfolio-390.png" target="_blank" rel="noopener"><img src="shots/error-portfolio-390.png" alt="Portfolio — error state after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-error-portfolio-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/error-portfolio-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/error-portfolio-1440.png" target="_blank" rel="noopener"><img src="shots-before/error-portfolio-1440.png" alt="Portfolio — error state before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/error-portfolio-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/error-portfolio-1440.png" target="_blank" rel="noopener"><img src="shots/error-portfolio-1440.png" alt="Portfolio — error state after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-kyc">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 13</p>
+      <h2>KYC — verified</h2>
+      <p class="desc">Verified seeded account with residency progress stepper.</p>
+    </div>
+    <div class="width-block" id="screen-kyc-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/kyc-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/kyc-390.png" target="_blank" rel="noopener"><img src="shots-before/kyc-390.png" alt="KYC — verified before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/kyc-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/kyc-390.png" target="_blank" rel="noopener"><img src="shots/kyc-390.png" alt="KYC — verified after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-kyc-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/kyc-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/kyc-1440.png" target="_blank" rel="noopener"><img src="shots-before/kyc-1440.png" alt="KYC — verified before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/kyc-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/kyc-1440.png" target="_blank" rel="noopener"><img src="shots/kyc-1440.png" alt="KYC — verified after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-kyc-pending">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 14</p>
+      <h2>KYC — pending</h2>
+      <p class="desc">Fresh account after submitting country and region.</p>
+    </div>
+    <div class="width-block" id="screen-kyc-pending-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/kyc-pending-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/kyc-pending-390.png" target="_blank" rel="noopener"><img src="shots-before/kyc-pending-390.png" alt="KYC — pending before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/kyc-pending-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/kyc-pending-390.png" target="_blank" rel="noopener"><img src="shots/kyc-pending-390.png" alt="KYC — pending after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-kyc-pending-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/kyc-pending-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/kyc-pending-1440.png" target="_blank" rel="noopener"><img src="shots-before/kyc-pending-1440.png" alt="KYC — pending before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/kyc-pending-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/kyc-pending-1440.png" target="_blank" rel="noopener"><img src="shots/kyc-pending-1440.png" alt="KYC — pending after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-kyc-rejected">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 15</p>
+      <h2>KYC — rejected</h2>
+      <p class="desc">Fresh account after compliance rejects the submission; the form stays editable for resubmission.</p>
+    </div>
+    <div class="width-block" id="screen-kyc-rejected-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/kyc-rejected-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/kyc-rejected-390.png" target="_blank" rel="noopener"><img src="shots-before/kyc-rejected-390.png" alt="KYC — rejected before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/kyc-rejected-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/kyc-rejected-390.png" target="_blank" rel="noopener"><img src="shots/kyc-rejected-390.png" alt="KYC — rejected after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-kyc-rejected-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/kyc-rejected-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/kyc-rejected-1440.png" target="_blank" rel="noopener"><img src="shots-before/kyc-rejected-1440.png" alt="KYC — rejected before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/kyc-rejected-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/kyc-rejected-1440.png" target="_blank" rel="noopener"><img src="shots/kyc-rejected-1440.png" alt="KYC — rejected after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-admin">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 16</p>
+      <h2>Admin</h2>
+      <p class="desc">Signed-in non-admin account sees the role boundary.</p>
+    </div>
+    <div class="width-block" id="screen-admin-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/admin-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/admin-390.png" target="_blank" rel="noopener"><img src="shots-before/admin-390.png" alt="Admin before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/admin-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/admin-390.png" target="_blank" rel="noopener"><img src="shots/admin-390.png" alt="Admin after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-admin-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/admin-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/admin-1440.png" target="_blank" rel="noopener"><img src="shots-before/admin-1440.png" alt="Admin before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/admin-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/admin-1440.png" target="_blank" rel="noopener"><img src="shots/admin-1440.png" alt="Admin after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-help">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 17</p>
+      <h2>Help — signed in <span class="badge">New in M7</span></h2>
+      <p class="desc">Help and glossary with signed-in navigation, wallet, and portfolio links.</p>
+    </div>
+    <div class="width-block" id="screen-help-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not present on main — /help was added in M7.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/help-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/help-390.png" target="_blank" rel="noopener"><img src="shots/help-390.png" alt="Help — signed in after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-help-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before is-missing">
+      <figcaption><span class="side">Before · main</span></figcaption>
+      <div class="missing"><strong>Not available on main</strong><span>Not present on main — /help was added in M7.</span></div>
+    </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/help-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/help-1440.png" target="_blank" rel="noopener"><img src="shots/help-1440.png" alt="Help — signed in after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-loading-market-list">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 18</p>
+      <h2>Market list — loading</h2>
+      <p class="desc">Market list while /v1/markets is pending (skeleton cards).</p>
+    </div>
+    <div class="width-block" id="screen-loading-market-list-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/loading-market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/loading-market-list-390.png" target="_blank" rel="noopener"><img src="shots-before/loading-market-list-390.png" alt="Market list — loading before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/loading-market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/loading-market-list-390.png" target="_blank" rel="noopener"><img src="shots/loading-market-list-390.png" alt="Market list — loading after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-loading-market-list-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/loading-market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/loading-market-list-1440.png" target="_blank" rel="noopener"><img src="shots-before/loading-market-list-1440.png" alt="Market list — loading before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/loading-market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/loading-market-list-1440.png" target="_blank" rel="noopener"><img src="shots/loading-market-list-1440.png" alt="Market list — loading after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-empty-market-list">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 19</p>
+      <h2>Market list — empty search</h2>
+      <p class="desc">Market list with a search that matches no markets.</p>
+    </div>
+    <div class="width-block" id="screen-empty-market-list-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/empty-market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/empty-market-list-390.png" target="_blank" rel="noopener"><img src="shots-before/empty-market-list-390.png" alt="Market list — empty search before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/empty-market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/empty-market-list-390.png" target="_blank" rel="noopener"><img src="shots/empty-market-list-390.png" alt="Market list — empty search after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-empty-market-list-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/empty-market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/empty-market-list-1440.png" target="_blank" rel="noopener"><img src="shots-before/empty-market-list-1440.png" alt="Market list — empty search before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/empty-market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/empty-market-list-1440.png" target="_blank" rel="noopener"><img src="shots/empty-market-list-1440.png" alt="Market list — empty search after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+<section class="screen" id="screen-error-market-list">
+    <div class="screen-head">
+      <p class="eyebrow">Screen 20</p>
+      <h2>Market list — error</h2>
+      <p class="desc">Market list when /v1/markets returns 500, with a retry action.</p>
+    </div>
+    <div class="width-block" id="screen-error-market-list-390">
+      <div class="width-heading"><h3>390px</h3><span>mobile · 390×844</span></div>
+      <div class="compare is-mobile">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/error-market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/error-market-list-390.png" target="_blank" rel="noopener"><img src="shots-before/error-market-list-390.png" alt="Market list — error before (main) at 390px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/error-market-list-390.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/error-market-list-390.png" target="_blank" rel="noopener"><img src="shots/error-market-list-390.png" alt="Market list — error after (m7-design) at 390px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+<div class="width-block" id="screen-error-market-list-1440">
+      <div class="width-heading"><h3>1440px</h3><span>desktop · 1440×900</span></div>
+      <div class="compare">
+        <figure class="shot before">
+        <figcaption><span class="side">Before · main</span><a href="shots-before/error-market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots-before/error-market-list-1440.png" target="_blank" rel="noopener"><img src="shots-before/error-market-list-1440.png" alt="Market list — error before (main) at 1440px" loading="lazy"></a>
+      </figure>
+        <figure class="shot after">
+        <figcaption><span class="side">After · m7-design</span><a href="shots/error-market-list-1440.png" target="_blank" rel="noopener">open full PNG ↗</a></figcaption>
+        <a class="frame" href="shots/error-market-list-1440.png" target="_blank" rel="noopener"><img src="shots/error-market-list-1440.png" alt="Market list — error after (m7-design) at 1440px" loading="lazy"></a>
+      </figure>
+      </div>
+    </div>
+  </section>
+</main>
+<footer>
+  Captured from the disposable M6 demo database (PLAY money, no cash value). Before shots: main @ b541eea in a separate worktree; after shots: m7-design working tree. Loading/error shots use Playwright route interception; KYC rejected uses the real compliance admin flow. Order ticket at 390px is a viewport screenshot (dialog overlay); all others are full page.
+</footer>
+</body>
+</html>
