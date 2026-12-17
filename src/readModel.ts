@@ -813,6 +813,65 @@ interface DetailMarketRow {
   tags: TaxonomyEntry[];
 }
 
+export interface PublicLogSummary {
+  marketId: string;
+  symbol: string;
+  question: string | null;
+  publicLog: {
+    url: string;
+    headSequence: string | null;
+    headHash: string | null;
+    entryCount: number;
+  };
+}
+
+export async function getPublicLogSummary(
+  db: Db,
+  marketId: string
+): Promise<PublicLogSummary> {
+  const market = await db.query<{
+    id: string;
+    symbol: string;
+    question: string | null;
+  }>(
+    `SELECT m.id, m.symbol, s.question
+       FROM markets m
+       LEFT JOIN market_specs s ON s.market_id = m.id
+      WHERE m.id = $1`,
+    [marketId]
+  );
+  const row = market.rows[0];
+  if (!row) {
+    throw new MarketNotFoundError(marketId);
+  }
+  const log = await db.query<{
+    head_sequence: string;
+    head_hash: string;
+    entry_count: number;
+  }>(
+    `SELECT e.sequence::text AS head_sequence, e.entry_hash AS head_hash,
+            (SELECT count(*)::int FROM public_log_entries
+              WHERE market_id = $1) AS entry_count
+       FROM public_log_entries e
+      WHERE e.market_id = $1
+      ORDER BY e.sequence DESC
+      LIMIT 1`,
+    [marketId]
+  );
+  const logHead = log.rows[0];
+  return {
+    marketId: row.id,
+    symbol: row.symbol,
+    question: row.question,
+    publicLog: {
+      url: `/v1/markets/${row.id}/log`,
+      headSequence: logHead?.head_sequence ?? null,
+      headHash: logHead?.head_hash ?? null,
+      entryCount: logHead?.entry_count ?? 0,
+    },
+  };
+}
+
 export async function getMarketDetail(
   db: Db,
   marketId: string,

@@ -9,6 +9,15 @@ import { verifyPublicLogChain } from "./public-log-verifier.js";
 const app = document.querySelector("#app");
 const csrfCookieName = "__Host-praxis_csrf";
 let loginCsrfToken = "";
+const playWalletState = {
+  wallet: null,
+  error: "",
+  loading: false,
+  postingGrant: false,
+  grantMessage: "",
+  blockedUntil: null,
+  pollTimer: null,
+};
 const marketState = {
   user: null,
   markets: [],
@@ -16,17 +25,23 @@ const marketState = {
   search: "",
   category: "",
   sort: "recent",
+  marketStatusFilter: "all",
   nextCursor: null,
   loading: true,
   loadingMore: false,
   error: "",
   moreError: "",
   categoryError: "",
-  availableCents: null,
-  walletError: "",
   requestId: 0,
   marketsController: null,
+  popstateHandler: null,
 };
+const marketSortOptions = new Set([
+  "recent",
+  "closing_soon",
+  "volume_24h",
+  "symbol",
+]);
 const marketDetailState = {
   marketId: "",
   user: null,
@@ -61,6 +76,7 @@ const marketDetailState = {
   },
   inFlight: false,
   refreshAgain: false,
+  queryPrefill: null,
   timer: null,
   controller: null,
   visibilityHandler: null,
@@ -82,16 +98,19 @@ const portfolioState = {
   positionsError: "",
   orders: null,
   ordersError: "",
+  activity: null,
+  activityError: "",
   notice: "",
   loading: true,
   cancelingOrderId: null,
   loadingMoreOrders: false,
   cancelAttempts: new Map(),
+  balancesHidden: false,
 };
 const publicLogState = {
   user: null,
   marketId: "",
-  detail: null,
+  summary: null,
   entries: [],
   nextSequence: null,
   loading: true,
@@ -201,6 +220,7 @@ function safeNextPath() {
       target.pathname === "/portfolio" ||
       target.pathname === "/kyc" ||
       target.pathname === "/log" ||
+      target.pathname === "/help" ||
       target.pathname === "/admin" ||
       /^\/markets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/log$/i.test(
         target.pathname
@@ -267,7 +287,7 @@ function renderAuth(mode, { ready = false, message = "" } = {}) {
         </a>
         <p class="play-label">PLAY MONEY — no cash value</p>
       </header>
-      <main class="auth-layout">
+      <main id="main-content" tabindex="-1" class="auth-layout">
         <section class="auth-intro" aria-labelledby="intro-title">
           <p class="eyebrow">A place to think in probabilities</p>
           <h1 id="intro-title">Practice markets with PLAY.</h1>
@@ -314,7 +334,7 @@ function renderAuth(mode, { ready = false, message = "" } = {}) {
           <p class="auth-switch">${switchText}</p>
         </section>
       </main>
-      <footer class="auth-footer">For practice only</footer>
+      <footer class="auth-footer">For practice only · <a href="/help">Help and glossary</a></footer>
     </div>`;
 
   const form = document.querySelector("#auth-form");
@@ -323,6 +343,239 @@ function renderAuth(mode, { ready = false, message = "" } = {}) {
     void submitAuthForm(mode);
   });
   setFormMessage(message);
+}
+
+function publicHeaderMarkup({ activePath = "", nextPath = "/", id = "" } = {}) {
+  const nextQuery = nextPath === "/" ? "" : `?next=${encodeURIComponent(nextPath)}`;
+  const headerId = id ? ` id="${id}"` : "";
+  return `
+    <header${headerId} class="market-header detail-header public-header">
+      <div class="detail-header-main">
+        <a class="wordmark" href="/" aria-label="PRAXIS markets">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span>PRAXIS</span>
+        </a>
+        <nav class="app-nav" aria-label="Main navigation">
+          <a href="/">Markets</a>
+          <a href="/help"${activePath === "/help" ? ' aria-current="page"' : ""}>Help</a>
+        </nav>
+      </div>
+      <div class="market-header-actions">
+        <p class="play-label">PLAY MONEY — no cash value</p>
+        <span class="public-header-auth">
+          <a class="secondary-button" href="/login${nextQuery}">Log in</a>
+          <a class="primary-button" href="/signup${nextQuery}">Create account</a>
+        </span>
+      </div>
+    </header>`;
+}
+
+function renderHelpPage() {
+  const terms = [
+    [
+      "Markets and prices",
+      [
+        [
+          "Market",
+          "A yes-or-no question with clear rules, sources, and a close time. A market can be open, closed, proposed for resolution, resolved, or voided.",
+        ],
+        [
+          "Outcome",
+          "Every market has two outcomes, YES and NO. Their prices sit on the same 0–100¢ scale and add up to about 100¢.",
+        ],
+        [
+          "Market estimate",
+          "A probability implied by the order book midpoint or the last executed trade. It is an estimate, not a promise.",
+        ],
+        [
+          "Order book",
+          "The open limit orders for an outcome. Bids are prices buyers offer; asks are prices sellers request.",
+        ],
+        [
+          "Best bid and best ask",
+          "The highest bid and the lowest ask in the book. The spread is the gap between them.",
+        ],
+        [
+          "Price history",
+          "Executed prices over time. A single trade is shown as one point because a trend needs more trades.",
+        ],
+      ],
+    ],
+    [
+      "Orders and quotes",
+      [
+        [
+          "Limit order",
+          "An order to buy or sell shares at a price you choose, from 1¢ to 99¢. Orders can fill immediately, rest in the book, or do both.",
+        ],
+        [
+          "Buy order",
+          "Choose a limit price and a PLAY budget. The budget caps the PLAY reserved, including a fee buffer at your limit.",
+        ],
+        [
+          "Sell order",
+          "Choose a limit price and a whole number of shares. You cannot sell more shares than you hold.",
+        ],
+        [
+          "Quote",
+          "A preview of expected immediate fills, resting shares, fees, and reserved funds or shares for your current inputs. Review it before placing.",
+        ],
+        [
+          "Stale quote",
+          "If the order book changes after your quote, the quote is marked stale and must be refreshed before you place the order.",
+        ],
+        [
+          "Fees",
+          "A taker fee can apply to immediate fills. Quotes and the portfolio show estimated and paid fees in PLAY.",
+        ],
+        [
+          "Self-trade prevention",
+          "If your order would match your own resting order, the crossing order is cancelled instead.",
+        ],
+      ],
+    ],
+    [
+      "Positions, PnL, and settlement",
+      [
+        [
+          "Position",
+          "The shares you hold in one outcome of a market, shown on your portfolio with its cost basis and PnL.",
+        ],
+        [
+          "Cost basis",
+          "What your held shares cost in PLAY, including fees already paid.",
+        ],
+        [
+          "Mark",
+          "A reference price per share used for valuation. It is not a guaranteed exit price.",
+        ],
+        [
+          "Realized PnL",
+          "Profit or loss already locked in from closed trades and settled markets.",
+        ],
+        [
+          "Unrealized PnL estimate",
+          "Estimated profit or loss on shares you still hold, including the estimated taker fee to exit. It is not guaranteed proceeds.",
+        ],
+        [
+          "Balance privacy toggle",
+          "On the portfolio, Hide balances masks PLAY-denominated values on screen. The setting lives only in memory for this page view, and CSV export still includes your full figures.",
+        ],
+        [
+          "Resolution and settlement",
+          "When a market resolves, winning shares settle at 1.00 PLAY each and losing shares settle at 0. Voided markets follow the cancellation rule in the market rules.",
+        ],
+        [
+          "Dispute",
+          "A challenge to a proposed resolution during the dispute window. Trading is unavailable while a dispute is open.",
+        ],
+      ],
+    ],
+    [
+      "Identity and public records",
+      [
+        [
+          "Residency verification (KYC)",
+          "Submit your country and region for compliance review on the Identity page. A rejected submission can be corrected and submitted again.",
+        ],
+        [
+          "Public log",
+          "A market's lifecycle record, with entries chained by hashes so changes are detectable. Global market logs can be viewed and verified without logging in.",
+        ],
+        [
+          "Chain verification",
+          "The browser verifier checks that the entries you received are internally consistent with the head reported by the server. It cannot prove the operator never rewrote the database.",
+        ],
+      ],
+    ],
+  ];
+  const sections = terms
+    .map(
+      ([title, entries], index) => `
+        <section class="help-section" aria-labelledby="help-section-${index}">
+          <h2 id="help-section-${index}">${title}</h2>
+          <dl class="help-glossary">
+            ${entries
+              .map(
+                ([term, description]) =>
+                  `<div class="help-term"><dt>${term}</dt><dd>${description}</dd></div>`
+              )
+              .join("")}
+          </dl>
+        </section>`
+    )
+    .join("");
+  app.innerHTML = `
+    <div class="market-page help-page">
+      ${publicHeaderMarkup({ activePath: "/help", nextPath: "/help", id: "help-header" })}
+      <main id="main-content" tabindex="-1" class="market-main help-main">
+        <p class="eyebrow">Help and glossary</p>
+        <h1>How PRAXIS works</h1>
+        <p class="market-intro-copy">PRAXIS is a practice prediction market. Everything here uses PLAY, a play-money unit with no cash value. No real funds are deposited, wagered, or paid out.</p>
+        <aside class="help-callout">
+          <strong>PLAY only.</strong> Prices are shown in cents of PLAY: 1¢ equals 0.01 PLAY. A winning share settles at 1.00 PLAY and a losing share settles at 0. Orders use limit prices, and any fees are shown in PLAY before you confirm.
+        </aside>
+        ${sections}
+        <section class="help-section" aria-labelledby="help-next-title">
+          <h2 id="help-next-title">Next steps</h2>
+          <p id="help-next-copy" class="help-copy">Log in to browse markets, review your portfolio, or check the public log of a global market.</p>
+          <div id="help-next-actions" class="help-actions">
+            <a class="primary-button" href="/login">Log in</a>
+            <a class="secondary-button" href="/signup">Create an account</a>
+          </div>
+        </section>
+      </main>
+      <footer class="help-footer">For practice only · PLAY MONEY has no cash value.</footer>
+    </div>`;
+  void hydrateHelpHeader();
+}
+
+async function hydrateHelpHeader() {
+  let me;
+  try {
+    me = await requestJson("/v1/me");
+  } catch {
+    return;
+  }
+  const header = document.querySelector("#help-header");
+  if (!header) {
+    return;
+  }
+  header.outerHTML = `
+    <header id="help-header" class="market-header detail-header">
+      <div class="detail-header-main">
+        <a class="wordmark" href="/" aria-label="PRAXIS markets">
+          <span class="brand-mark" aria-hidden="true">P</span>
+          <span>PRAXIS</span>
+        </a>
+        <nav class="app-nav" aria-label="Main navigation">
+          <a href="/">Markets</a>
+          <a href="/portfolio">Portfolio</a>
+          <a href="/kyc">Identity</a>
+          <a href="/admin">Admin</a>
+          <a href="/help" aria-current="page">Help</a>
+        </nav>
+      </div>
+      <div class="market-header-actions">
+        <p class="play-label">PLAY MONEY — no cash value</p>
+        <span id="help-account-handle" class="account-handle"></span>
+        <button id="help-logout" class="secondary-button" type="button">Log out</button>
+      </div>
+    </header>`;
+  document.querySelector("#help-account-handle").textContent = me.user.handle;
+  const nextCopy = document.querySelector("#help-next-copy");
+  const nextActions = document.querySelector("#help-next-actions");
+  if (nextCopy && nextActions) {
+    nextCopy.textContent =
+      "Browse markets, review your portfolio, or open a market's public log from its detail page.";
+    nextActions.innerHTML = `
+      <a class="primary-button" href="/">Browse markets</a>
+      <a class="secondary-button" href="/portfolio">Open portfolio</a>`;
+  }
+  installPlayWalletHeader();
+  document
+    .querySelector("#help-logout")
+    .addEventListener("click", () => void logout());
 }
 
 async function submitAuthForm(mode) {
@@ -339,7 +592,7 @@ async function submitAuthForm(mode) {
       loginCsrfToken = csrf.csrfToken;
     }
     const endpoint = mode === "signup" ? "/v1/auth/signup" : "/v1/auth/login";
-    await requestJson(endpoint, {
+    const result = await requestJson(endpoint, {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -351,6 +604,30 @@ async function submitAuthForm(mode) {
         password: values.get("password"),
       }),
     });
+    if (mode === "signup") {
+      const grantAmount =
+        typeof result.playGrant?.amountCents === "string" &&
+        /^\d+$/.test(result.playGrant.amountCents)
+          ? formatPlayCents(result.playGrant.amountCents)
+          : null;
+      const fields = form.querySelector(".form-fields");
+      const status = document.querySelector("#auth-status");
+      fields.hidden = true;
+      status.className = "play-grant-notice";
+      status.textContent = grantAmount
+        ? `Account created — ${grantAmount} was added to your practice balance.`
+        : "Account created. Continue to your account to check your PLAY balance.";
+      document.querySelector(".auth-switch").hidden = true;
+      button.disabled = false;
+      button.type = "button";
+      button.textContent = "Continue to PRAXIS";
+      button.addEventListener(
+        "click",
+        () => window.location.assign(safeNextPath()),
+        { once: true }
+      );
+      return;
+    }
     window.location.assign(safeNextPath());
   } catch (error) {
     setFormMessage(friendlyAuthError(error));
@@ -384,6 +661,7 @@ function renderPlaceholderShell(user, path) {
             <a href="/">Markets</a>
             <a href="/portfolio">Portfolio</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
           <p class="play-label">PLAY MONEY — no cash value</p>
         </div>
@@ -392,7 +670,7 @@ function renderPlaceholderShell(user, path) {
           <button id="logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="app-content">
+      <main id="main-content" tabindex="-1" class="app-content">
         <section class="welcome-card" aria-labelledby="welcome-title">
           <p class="eyebrow">${marketPage ? "Market" : "Practice account"}</p>
           <h1 id="welcome-title">${marketPage ? "Market details are a placeholder." : "Your account is ready."}</h1>
@@ -402,13 +680,18 @@ function renderPlaceholderShell(user, path) {
     </div>`;
   document.querySelector("#account-handle").textContent = user.handle;
   document.querySelector("#logout").addEventListener("click", () => void logout());
+  installPlayWalletHeader();
 }
 
 function formatPlayCents(value) {
   const cents = BigInt(value);
-  const whole = (cents / 100n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const fraction = (cents % 100n).toString().padStart(2, "0");
-  return `${whole}.${fraction} PLAY`;
+  const sign = cents < 0n ? "-" : "";
+  const absolute = cents < 0n ? -cents : cents;
+  const whole = (absolute / 100n)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const fraction = (absolute % 100n).toString().padStart(2, "0");
+  return `${sign}${whole}.${fraction} PLAY`;
 }
 
 function formatCloseTime(value) {
@@ -438,24 +721,197 @@ function createTextElement(tagName, className, text) {
   return element;
 }
 
-function renderWallet() {
-  const balance = document.querySelector("#available-balance");
-  const status = document.querySelector("#wallet-status");
-  if (!balance || !status) {
+function playWalletHeaderMarkup() {
+  return `
+    <div class="play-wallet-header" aria-label="PLAY wallet">
+      <div class="play-wallet-balances">
+        <div class="header-balance">
+          <span class="header-balance-label">Available</span>
+          <strong data-play-wallet-available>Loading…</strong>
+        </div>
+        <div class="header-balance">
+          <span class="header-balance-label">Reserved</span>
+          <strong data-play-wallet-reserved>Loading…</strong>
+        </div>
+      </div>
+      <div class="play-wallet-funding">
+        <button class="secondary-button" type="button" data-get-more-play aria-describedby="play-faucet-status">Get more PLAY</button>
+        <span id="play-faucet-status" class="play-faucet-status" role="status" aria-live="polite">Checking grant availability…</span>
+      </div>
+    </div>`;
+}
+
+function formatFundingTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "the next UTC day";
+  }
+  return `${new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "UTC",
+  }).format(date)} UTC`;
+}
+
+function renderPlayWalletHeader() {
+  const header = document.querySelector(".play-wallet-header");
+  if (!header) {
     return;
   }
-  if (marketState.walletError) {
-    balance.textContent = "Unavailable";
-    status.textContent = marketState.walletError;
+  const available = header.querySelector("[data-play-wallet-available]");
+  const reserved = header.querySelector("[data-play-wallet-reserved]");
+  const button = header.querySelector("[data-get-more-play]");
+  const status = header.querySelector("#play-faucet-status");
+  const wallet = playWalletState.wallet;
+  const balancesHidden =
+    window.location.pathname === "/portfolio" &&
+    portfolioState.balancesHidden;
+
+  if (playWalletState.error) {
+    available.textContent = "Unavailable";
+    reserved.textContent = "Unavailable";
+  } else if (wallet?.can_view_wallet) {
+    available.textContent = balancesHidden
+      ? "Hidden"
+      : formatPlayCents(wallet.availableCents);
+    reserved.textContent = balancesHidden
+      ? "Hidden"
+      : formatPlayCents(wallet.reservedCents);
+  } else {
+    available.textContent = "Loading…";
+    reserved.textContent = "Loading…";
+  }
+
+  const faucet = wallet?.faucet;
+  let explanation = "PLAY grant availability is unavailable.";
+  if (playWalletState.grantMessage) {
+    explanation = playWalletState.grantMessage;
+  } else if (
+    playWalletState.blockedUntil !== null &&
+    playWalletState.blockedUntil > Date.now()
+  ) {
+    explanation = `Try again at ${formatFundingTime(
+      playWalletState.blockedUntil
+    )}.`;
+  } else if (faucet?.canRequest) {
+    explanation = `One ${formatPlayCents(faucet.grantAmountCents)} grant per UTC day while total balance is below ${formatPlayCents(faucet.balanceLimitCents)}.`;
+  } else if (faucet?.unavailableReason) {
+    explanation = faucet.unavailableReason;
+    if (faucet.availableAt) {
+      explanation += ` Available again ${formatFundingTime(faucet.availableAt)}.`;
+    }
+  } else if (playWalletState.error) {
+    explanation = "Could not check PLAY grant availability.";
+  }
+
+  button.disabled =
+    playWalletState.loading ||
+    playWalletState.postingGrant ||
+    (playWalletState.blockedUntil !== null &&
+      playWalletState.blockedUntil > Date.now()) ||
+    !faucet?.canRequest ||
+    Boolean(playWalletState.error);
+  button.textContent = playWalletState.postingGrant
+    ? "Requesting…"
+    : "Get more PLAY";
+  status.textContent = explanation;
+}
+
+async function refreshPlayWalletHeader() {
+  if (!document.querySelector(".play-wallet-header") || playWalletState.loading) {
     return;
   }
-  if (marketState.availableCents === null) {
-    balance.textContent = "Loading…";
-    status.textContent = "";
+  playWalletState.loading = true;
+  renderPlayWalletHeader();
+  try {
+    playWalletState.wallet = await requestJson("/v1/me/wallet");
+    playWalletState.error = "";
+    playWalletState.grantMessage = "";
+    if (
+      playWalletState.blockedUntil !== null &&
+      playWalletState.blockedUntil <= Date.now()
+    ) {
+      playWalletState.blockedUntil = null;
+    }
+  } catch (error) {
+    playWalletState.wallet = null;
+    playWalletState.error = "Wallet unavailable";
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+    }
+  } finally {
+    playWalletState.loading = false;
+    renderPlayWalletHeader();
+  }
+}
+
+function installPlayWalletHeader() {
+  const actions = document.querySelector(
+    ".market-header-actions, .app-header-actions"
+  );
+  if (!actions) {
     return;
   }
-  balance.textContent = formatPlayCents(marketState.availableCents);
-  status.textContent = "Available balance";
+  if (!actions.querySelector(".play-wallet-header")) {
+    actions.insertAdjacentHTML("afterbegin", playWalletHeaderMarkup());
+    actions
+      .querySelector("[data-get-more-play]")
+      .addEventListener("click", () => void requestMorePlay());
+  }
+  renderPlayWalletHeader();
+  void refreshPlayWalletHeader();
+  if (playWalletState.pollTimer !== null) {
+    clearInterval(playWalletState.pollTimer);
+  }
+  playWalletState.pollTimer = setInterval(() => {
+    if (!document.hidden) {
+      void refreshPlayWalletHeader();
+    }
+  }, 15_000);
+}
+
+async function requestMorePlay() {
+  const faucet = playWalletState.wallet?.faucet;
+  if (!faucet?.canRequest || playWalletState.postingGrant) {
+    return;
+  }
+  playWalletState.postingGrant = true;
+  playWalletState.grantMessage = "";
+  renderPlayWalletHeader();
+  try {
+    await requestJson("/v1/ledger/faucet-grants", {
+      method: "POST",
+      headers: cookieMutationHeaders(crypto.randomUUID()),
+      body: JSON.stringify({ amountCents: faucet.grantAmountCents }),
+    });
+    await refreshPlayWalletHeader();
+    if (window.location.pathname === "/portfolio") {
+      await loadPortfolio();
+    }
+  } catch (error) {
+    if (error?.status === 401) {
+      window.location.replace(
+        `/login?next=${encodeURIComponent(window.location.pathname)}`
+      );
+      return;
+    }
+    playWalletState.grantMessage = error.message || "Could not request a PLAY grant.";
+    playWalletState.blockedUntil =
+      error.retryAfterMs !== null && error.retryAfterMs !== undefined
+        ? Date.now() + error.retryAfterMs
+        : null;
+    if (playWalletState.blockedUntil !== null) {
+      playWalletState.grantMessage = "";
+    }
+    await refreshPlayWalletHeader();
+  } finally {
+    playWalletState.postingGrant = false;
+    renderPlayWalletHeader();
+  }
 }
 
 function renderCategoryFilters() {
@@ -496,25 +952,17 @@ function renderMarketCard(market) {
   link.href = `/markets/${encodeURIComponent(market.marketId)}`;
   link.setAttribute("aria-label", `${market.question || market.symbol}. Open market details`);
 
-  const details = document.createElement("div");
-  details.className = "market-card-details";
-  const status = createTextElement(
-    "span",
-    `market-status status-${market.status}`,
-    market.status
-  );
-  const title = createTextElement(
-    "h2",
-    "market-question",
-    market.question || market.symbol
-  );
-  const meta = document.createElement("div");
-  meta.className = "market-meta";
-  meta.append(
-    createTextElement("span", "market-close", `Closes ${formatCloseTime(market.closeTime)}`)
+  const top = document.createElement("div");
+  top.className = "market-card-top";
+  top.append(
+    createTextElement(
+      "span",
+      `market-status status-${market.status}`,
+      market.status
+    )
   );
   if (market.categories.length > 0) {
-    meta.append(
+    top.append(
       createTextElement(
         "span",
         "market-category-name",
@@ -522,7 +970,12 @@ function renderMarketCard(market) {
       )
     );
   }
-  details.append(status, title, meta);
+
+  const title = createTextElement(
+    "h2",
+    "market-question",
+    market.question || market.symbol
+  );
 
   const probability = document.createElement("div");
   probability.className = "market-card-probability";
@@ -544,20 +997,94 @@ function renderMarketCard(market) {
         : "—"
     )
   );
+  if (hasPrice) {
+    const probabilityTrack = document.createElement("span");
+    probabilityTrack.className = "market-card-probability-track";
+    probabilityTrack.setAttribute("role", "meter");
+    probabilityTrack.setAttribute("aria-label", "Market estimate");
+    probabilityTrack.setAttribute("aria-valuemin", "0");
+    probabilityTrack.setAttribute("aria-valuemax", "100");
+    probabilityTrack.setAttribute("aria-valuenow", String(basisPoints / 100));
+    const probabilityFill = document.createElement("span");
+    probabilityFill.style.width = `${basisPoints / 100}%`;
+    probabilityTrack.append(probabilityFill);
+    probability.append(probabilityTrack);
+  }
 
   const prices = document.createElement("div");
   prices.className = `market-card-prices${hasPrice ? "" : " has-no-price"}`;
+  let accessiblePrices = "No reliable market estimate.";
   if (hasPrice) {
     const yesCents = Math.round(basisPoints / 100);
-    prices.append(
-      createTextElement("span", "yes-price", `YES ${yesCents}¢`),
-      createTextElement("span", "no-price", `NO ${100 - yesCents}¢`)
+    accessiblePrices = `Market estimate ${new Intl.NumberFormat(undefined, {
+      maximumFractionDigits: 1,
+    }).format(basisPoints / 100)}%. YES ${yesCents} cents, NO ${100 - yesCents} cents.`;
+    const yes = createTextElement("span", "yes-price");
+    yes.append(
+      createTextElement("span", "card-price-label", "YES"),
+      createTextElement("strong", "", `${yesCents}¢`)
     );
+    const no = createTextElement("span", "no-price");
+    no.append(
+      createTextElement("span", "card-price-label", "NO"),
+      createTextElement("strong", "", `${100 - yesCents}¢`)
+    );
+    prices.append(yes, no);
   } else {
     prices.append(createTextElement("span", "no-price-message", "No price yet"));
   }
 
-  link.append(details, probability, prices);
+  const meta = document.createElement("div");
+  meta.className = "market-meta";
+  const volume = market.pricing?.volume24hCents;
+  const bestBidCents = market.pricing?.bestBidCents;
+  const bestAskCents = market.pricing?.bestAskCents;
+  const spreadCents = market.pricing?.spreadCents;
+  let accessibleBook = "";
+  if (Number.isInteger(bestBidCents) || Number.isInteger(bestAskCents)) {
+    const bookContext = createTextElement("span", "market-card-book");
+    const bidLabel = Number.isInteger(bestBidCents)
+      ? `bid ${formatCents(bestBidCents)}`
+      : "bid unavailable";
+    const askLabel = Number.isInteger(bestAskCents)
+      ? `ask ${formatCents(bestAskCents)}`
+      : "ask unavailable";
+    bookContext.textContent = `YES book · ${bidLabel} · ${askLabel}${Number.isInteger(spreadCents) ? ` · spread ${formatCents(spreadCents)}` : ""}`;
+    accessibleBook = `${bidLabel}, ${askLabel}${Number.isInteger(spreadCents) ? `, spread ${formatCents(spreadCents)}` : ""}.`;
+    meta.append(bookContext);
+  }
+  const change24hBps = market.pricing?.change24hBps;
+  if (Number.isInteger(change24hBps)) {
+    const changePoints = change24hBps / 100;
+    const sign = changePoints > 0 ? "+" : changePoints < 0 ? "−" : "";
+    const change = createTextElement(
+      "span",
+      `market-card-change${changePoints > 0 ? " is-positive" : changePoints < 0 ? " is-negative" : ""}`,
+      `24h ${sign}${Math.abs(changePoints).toFixed(1)} pp`
+    );
+    probability.append(change);
+  }
+  meta.append(
+    createTextElement(
+      "span",
+      "market-close",
+      `Closes ${formatCloseTime(market.closeTime)}`
+    ),
+    createTextElement(
+      "span",
+      "market-volume",
+      volume === null || volume === undefined
+        ? "24h volume unavailable"
+        : `24h volume ${formatPlayCents(volume)}`
+    ),
+    createTextElement("span", "market-card-link-hint", "View market →")
+  );
+
+  link.append(top, title, probability, prices, meta);
+  link.setAttribute(
+    "aria-label",
+    `${market.question || market.symbol}. ${accessiblePrices} ${accessibleBook} Open market details.`
+  );
   return link;
 }
 
@@ -663,6 +1190,11 @@ async function loadMarkets({ append = false } = {}) {
   if (marketState.category) {
     query.set("category", marketState.category);
   }
+  if (marketState.marketStatusFilter === "open") {
+    query.set("status", "open");
+  } else if (marketState.marketStatusFilter === "history") {
+    query.set("status", "resolved,voided");
+  }
   if (append && marketState.nextCursor) {
     query.set("cursor", marketState.nextCursor);
   }
@@ -707,26 +1239,86 @@ async function loadMarketCategories() {
   renderCategoryFilters();
 }
 
-async function loadWallet() {
-  try {
-    const wallet = await requestJson("/v1/me/wallet");
-    if (!wallet.can_view_wallet) {
-      marketState.availableCents = null;
-      marketState.walletError = "Balance unavailable";
-    } else {
-      marketState.availableCents = wallet.availableCents;
-      marketState.walletError = "";
-    }
-  } catch {
-    marketState.availableCents = null;
-    marketState.walletError = "Balance unavailable";
-  }
-  renderWallet();
+function readMarketFiltersFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const rawCategory = (params.get("category") ?? "").trim().toLowerCase();
+  const category = /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(rawCategory)
+    ? rawCategory
+    : "";
+  const requestedSort = params.get("sort") === "volume"
+    ? "volume_24h"
+    : params.get("sort") ?? "";
+  const requestedStatus = params.get("status") ?? "";
+  return {
+    search: (params.get("q") ?? "").trim().slice(0, 100),
+    category,
+    sort: marketSortOptions.has(requestedSort) ? requestedSort : "recent",
+    marketStatusFilter:
+      requestedStatus === "open" || requestedStatus === "history"
+        ? requestedStatus
+        : "all",
+  };
 }
 
-function setMarketSearch(value) {
+function syncMarketFiltersToUrl(mode = "replace") {
+  const url = new URL(window.location.href);
+  if (marketState.search) {
+    url.searchParams.set("q", marketState.search);
+  } else {
+    url.searchParams.delete("q");
+  }
+  if (marketState.category) {
+    url.searchParams.set("category", marketState.category);
+  } else {
+    url.searchParams.delete("category");
+  }
+  if (marketState.sort !== "recent") {
+    url.searchParams.set("sort", marketState.sort);
+  } else {
+    url.searchParams.delete("sort");
+  }
+  if (marketState.marketStatusFilter !== "all") {
+    url.searchParams.set("status", marketState.marketStatusFilter);
+  } else {
+    url.searchParams.delete("status");
+  }
+  const relativeUrl = `${url.pathname}${url.search}${url.hash}`;
+  if (mode === "push") {
+    window.history.pushState(null, "", relativeUrl);
+  } else {
+    window.history.replaceState(null, "", relativeUrl);
+  }
+}
+
+function applyMarketFiltersFromUrl() {
+  Object.assign(marketState, readMarketFiltersFromUrl());
+  for (const selector of ["#market-search-input", "#market-search-mobile-input"]) {
+    const input = document.querySelector(selector);
+    if (input) {
+      input.value = marketState.search;
+    }
+  }
+  const sort = document.querySelector("#market-sort");
+  if (sort) {
+    sort.value = marketState.sort;
+  }
+  const statusFilter = document.querySelector("#market-status-filter");
+  if (statusFilter) {
+    statusFilter.value = marketState.marketStatusFilter;
+  }
+  renderCategoryFilters();
+  void loadMarkets();
+}
+
+function setMarketSearch(value, historyMode = "replace") {
   marketState.search = value.trim().slice(0, 100);
-  document.querySelector("#market-search-input").value = marketState.search;
+  for (const selector of ["#market-search-input", "#market-search-mobile-input"]) {
+    const input = document.querySelector(selector);
+    if (input && input.value !== marketState.search) {
+      input.value = marketState.search;
+    }
+  }
+  syncMarketFiltersToUrl(historyMode);
   void loadMarkets();
 }
 
@@ -734,16 +1326,11 @@ function renderMarketList(user) {
   marketState.user = user;
   marketState.markets = [];
   marketState.categories = [];
-  marketState.search = "";
-  marketState.category = "";
-  marketState.sort = "recent";
+  Object.assign(marketState, readMarketFiltersFromUrl());
   marketState.nextCursor = null;
   marketState.error = "";
   marketState.moreError = "";
   marketState.categoryError = "";
-  marketState.availableCents = null;
-  marketState.walletError = "";
-
   app.innerHTML = `
     <div class="market-page">
       <header class="market-header">
@@ -752,7 +1339,7 @@ function renderMarketList(user) {
             <span class="brand-mark" aria-hidden="true">P</span>
             <span>PRAXIS</span>
           </a>
-          <form id="market-search" class="market-search" role="search">
+          <form id="market-search" class="market-search market-search-header" role="search">
             <label class="sr-only" for="market-search-input">Search markets</label>
             <input id="market-search-input" type="search" placeholder="Search markets" autocomplete="off">
             <button type="submit" class="search-button">Search</button>
@@ -762,26 +1349,27 @@ function renderMarketList(user) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
-          <div class="header-balance">
-            <span class="header-balance-label">Available</span>
-            <strong id="available-balance">Loading…</strong>
-            <span id="wallet-status" class="sr-only" role="status" aria-live="polite"></span>
-          </div>
           <p class="play-label">PLAY MONEY — no cash value</p>
           <span id="account-handle" class="account-handle"></span>
           <button id="logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main">
+      <main id="main-content" tabindex="-1" class="market-main">
         <div class="market-heading-row">
           <div>
             <p class="eyebrow">Explore</p>
             <h1>All markets</h1>
             <p class="market-intro-copy">Questions, prices, and close times from the market catalogue.</p>
           </div>
+          <form id="market-search-mobile" class="market-search market-search-mobile" role="search">
+            <label class="sr-only" for="market-search-mobile-input">Search markets</label>
+            <input id="market-search-mobile-input" type="search" placeholder="Search markets" autocomplete="off">
+            <button type="submit" class="search-button">Search</button>
+          </form>
           <label class="sort-control" for="market-sort">
             <span>Sort by</span>
             <select id="market-sort">
@@ -789,6 +1377,14 @@ function renderMarketList(user) {
               <option value="closing_soon">Closing soon</option>
               <option value="volume_24h">24h volume</option>
               <option value="symbol">Alphabetical</option>
+            </select>
+          </label>
+          <label class="sort-control" for="market-status-filter">
+            <span>Markets</span>
+            <select id="market-status-filter">
+              <option value="all">All markets</option>
+              <option value="open">Open markets</option>
+              <option value="history">Resolved &amp; voided</option>
             </select>
           </label>
         </div>
@@ -802,34 +1398,62 @@ function renderMarketList(user) {
 
   document.querySelector("#account-handle").textContent = user.handle;
   document.querySelector("#logout").addEventListener("click", () => void logout());
-  document.querySelector("#market-search").addEventListener("submit", (event) => {
-    event.preventDefault();
-    setMarketSearch(document.querySelector("#market-search-input").value);
-  });
+  installPlayWalletHeader();
+  if (marketState.popstateHandler) {
+    window.removeEventListener("popstate", marketState.popstateHandler);
+  }
+  marketState.popstateHandler = applyMarketFiltersFromUrl;
+  window.addEventListener("popstate", marketState.popstateHandler);
+  document.querySelector("#market-search-input").value = marketState.search;
+  document.querySelector("#market-search-mobile-input").value = marketState.search;
+  document.querySelector("#market-sort").value = marketState.sort;
+  document.querySelector("#market-status-filter").value =
+    marketState.marketStatusFilter;
   let searchTimer;
-  document.querySelector("#market-search-input").addEventListener("input", (event) => {
-    clearTimeout(searchTimer);
-    const input = event.currentTarget;
-    searchTimer = setTimeout(() => setMarketSearch(input.value), 250);
-  });
+  for (const [formSelector, inputSelector] of [
+    ["#market-search", "#market-search-input"],
+    ["#market-search-mobile", "#market-search-mobile-input"],
+  ]) {
+    const form = document.querySelector(formSelector);
+    const input = document.querySelector(inputSelector);
+    if (!form || !input) {
+      continue;
+    }
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      clearTimeout(searchTimer);
+      setMarketSearch(input.value, "push");
+    });
+    input.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => setMarketSearch(input.value), 250);
+    });
+  }
   document.querySelector("#category-filters").addEventListener("click", (event) => {
     const button = event.target.closest("button[data-category]");
     if (!button) {
       return;
     }
     marketState.category = button.dataset.category;
+    syncMarketFiltersToUrl("push");
     renderCategoryFilters();
     void loadMarkets();
   });
   document.querySelector("#market-sort").addEventListener("change", (event) => {
     marketState.sort = event.currentTarget.value;
+    syncMarketFiltersToUrl("push");
     void loadMarkets();
   });
+  document
+    .querySelector("#market-status-filter")
+    .addEventListener("change", (event) => {
+      marketState.marketStatusFilter = event.currentTarget.value;
+      syncMarketFiltersToUrl("push");
+      void loadMarkets();
+    });
   renderCategoryFilters();
-  renderWallet();
   renderMarketResults();
   void loadMarketCategories();
-  void loadWallet();
   void loadMarkets();
 }
 
@@ -864,14 +1488,40 @@ function formatExactPlayCents(value) {
   return `${sign}${whole}.${fraction} PLAY`;
 }
 
-function portfolioMetric(list, label, value) {
+function portfolioMetric(list, label, value, tone = "") {
   const item = document.createElement("div");
   item.className = "portfolio-metric";
+  if (tone) {
+    item.dataset.tone = tone;
+  }
   item.append(
     createTextElement("dt", "", label),
     createTextElement("dd", "detail-mono", value)
   );
   list.append(item);
+}
+
+function portfolioPnlMetric(list, label, cents) {
+  const formatted = formatExactPlayCents(cents);
+  if (portfolioState.balancesHidden && formatted !== "Unavailable") {
+    portfolioMetric(list, label, "Hidden", "neutral");
+    return;
+  }
+  const numerator = BigInt(cents.numerator);
+  const tone =
+    formatted === "Unavailable"
+      ? "unavailable"
+      : numerator < 0n
+        ? "negative"
+        : numerator > 0n
+          ? "positive"
+          : "neutral";
+  portfolioMetric(
+    list,
+    label,
+    tone === "positive" ? `+${formatted}` : formatted,
+    tone
+  );
 }
 
 function renderPortfolioPage(user) {
@@ -887,6 +1537,7 @@ function renderPortfolioPage(user) {
   portfolioState.cancelingOrderId = null;
   portfolioState.loadingMoreOrders = false;
   portfolioState.cancelAttempts = new Map();
+  portfolioState.balancesHidden = false;
 
   app.innerHTML = `
     <div class="market-page portfolio-page">
@@ -901,6 +1552,7 @@ function renderPortfolioPage(user) {
             <a href="/portfolio" aria-current="page">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -909,17 +1561,23 @@ function renderPortfolioPage(user) {
           <button id="portfolio-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main portfolio-main">
+      <main id="main-content" tabindex="-1" class="market-main portfolio-main">
         <div class="market-heading-row">
           <div>
             <p class="eyebrow">Practice account</p>
             <h1>Portfolio</h1>
             <p class="market-intro-copy">Positions and PnL are calculated from your own fills. PnL is shown in PLAY and has no cash value.</p>
           </div>
-          <button id="portfolio-refresh" class="secondary-button" type="button">Refresh</button>
+          <div class="portfolio-heading-actions">
+            <button id="portfolio-privacy-toggle" class="secondary-button" type="button" aria-pressed="false" aria-controls="portfolio-summary portfolio-positions portfolio-orders">Hide balances</button>
+            <button id="portfolio-export" class="secondary-button" type="button" disabled>Download CSV</button>
+            <button id="portfolio-refresh" class="secondary-button" type="button">Refresh</button>
+          </div>
         </div>
         <p id="portfolio-notice" class="portfolio-notice" role="status" aria-live="polite"></p>
-        <section class="portfolio-summary-grid" id="portfolio-summary" aria-label="PLAY balance"></section>
+        <p id="portfolio-privacy-note" class="portfolio-privacy-note" hidden>Balances hidden on screen. CSV export still includes your full figures.</p>
+        <p id="portfolio-privacy-status" class="sr-only" role="status" aria-live="polite"></p>
+        <section class="portfolio-summary-grid" id="portfolio-summary" aria-label="Portfolio balances and performance"></section>
         <section class="portfolio-section" aria-labelledby="portfolio-positions-title">
           <h2 id="portfolio-positions-title">Positions and PnL</h2>
           <div id="portfolio-positions" class="portfolio-card-grid" aria-live="polite" aria-busy="true"></div>
@@ -928,9 +1586,16 @@ function renderPortfolioPage(user) {
           <h2 id="portfolio-orders-title">Open limit orders</h2>
           <div id="portfolio-orders" class="portfolio-card-grid" aria-live="polite" aria-busy="true"></div>
         </section>
+        <section class="portfolio-section" aria-labelledby="portfolio-activity-title">
+          <h2 id="portfolio-activity-title">PLAY activity</h2>
+          <ol id="portfolio-activity" class="play-activity-list" aria-live="polite" aria-busy="true"></ol>
+        </section>
       </main>
     </div>`;
   document.querySelector("#portfolio-account-handle").textContent = user.handle;
+  portfolioState.activity = null;
+  portfolioState.activityError = "";
+  installPlayWalletHeader();
   document
     .querySelector("#portfolio-logout")
     .addEventListener("click", () => void logout());
@@ -940,7 +1605,48 @@ function renderPortfolioPage(user) {
       portfolioState.notice = "";
       void loadPortfolio();
     });
+  document
+    .querySelector("#portfolio-privacy-toggle")
+    .addEventListener("click", togglePortfolioPrivacy);
+  document
+    .querySelector("#portfolio-export")
+    .addEventListener("click", downloadPortfolioCsv);
+  updatePortfolioPrivacyUi();
   void loadPortfolio();
+}
+
+function togglePortfolioPrivacy() {
+  portfolioState.balancesHidden = !portfolioState.balancesHidden;
+  const status = document.querySelector("#portfolio-privacy-status");
+  if (status) {
+    status.textContent = portfolioState.balancesHidden
+      ? "Balances hidden on screen. CSV export still includes full figures."
+      : "Balances shown on screen.";
+  }
+  renderPlayWalletHeader();
+  renderPortfolio();
+}
+
+function updatePortfolioPrivacyUi() {
+  const hidden = portfolioState.balancesHidden;
+  const button = document.querySelector("#portfolio-privacy-toggle");
+  if (button) {
+    button.setAttribute("aria-pressed", String(hidden));
+    button.textContent = hidden ? "Show balances" : "Hide balances";
+  }
+  const note = document.querySelector("#portfolio-privacy-note");
+  if (note) {
+    note.hidden = !hidden;
+  }
+}
+
+function privatePortfolioValue(value) {
+  if (!portfolioState.balancesHidden) {
+    return value;
+  }
+  return value === "Unavailable" || value === "Unavailable — no reliable mark"
+    ? value
+    : "Hidden";
 }
 
 function renderKycPage(user, profile) {
@@ -963,6 +1669,7 @@ function renderKycPage(user, profile) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc" aria-current="page">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -971,7 +1678,7 @@ function renderKycPage(user, profile) {
           <button id="kyc-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main kyc-main">
+      <main id="main-content" tabindex="-1" class="market-main kyc-main">
         <p class="eyebrow">Residency verification</p>
         <h1>Identity status</h1>
         <p class="market-intro-copy">Submit your country and region for compliance review. This demo does not request identity documents or uploads.</p>
@@ -979,6 +1686,7 @@ function renderKycPage(user, profile) {
       </main>
     </div>`;
   document.querySelector("#kyc-account-handle").textContent = user.handle;
+  installPlayWalletHeader();
   document
     .querySelector("#kyc-logout")
     .addEventListener("click", () => void logout());
@@ -998,8 +1706,48 @@ function renderKycContent() {
     verified: "Verified",
     rejected: "Rejected",
   };
+  const progress = document.createElement("ol");
+  progress.className = "kyc-steps";
+  progress.setAttribute("aria-label", "Residency verification progress");
+  const steps = [
+    {
+      label: "Details",
+      complete:
+        status === "pending" || status === "verified" || status === "rejected",
+      current: status === "unverified",
+    },
+    {
+      label: "Review",
+      complete: status === "verified",
+      current: status === "pending",
+      error: status === "rejected",
+    },
+    {
+      label: "Verified",
+      complete: status === "verified",
+      current: status === "verified",
+    },
+  ];
+  for (const stepData of steps) {
+    const step = createTextElement("li", "kyc-step", stepData.label);
+    if (stepData.complete) {
+      step.classList.add("is-complete");
+    }
+    if (stepData.current) {
+      step.classList.add("is-current");
+      step.setAttribute("aria-current", "step");
+    }
+    if (stepData.error) {
+      step.classList.add("is-error");
+      step.setAttribute("aria-current", "step");
+    }
+    progress.append(step);
+  }
+  container.append(progress);
+
   const statusCard = document.createElement("section");
   statusCard.className = "kyc-status-card";
+  statusCard.dataset.status = status;
   statusCard.setAttribute("aria-labelledby", "kyc-status-title");
   statusCard.append(
     createTextElement("h2", "", "Your KYC status"),
@@ -1198,15 +1946,58 @@ function renderPortfolioSummary() {
   container.replaceChildren();
   const wallet = portfolioState.wallet;
   const balances = [
-    ["Available PLAY", wallet ? formatPlayCents(wallet.availableCents) : "Unavailable"],
-    ["Reserved PLAY", wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable"],
+    [
+      "Available PLAY",
+      privatePortfolioValue(
+        wallet ? formatPlayCents(wallet.availableCents) : "Unavailable"
+      ),
+      "Free to allocate to new orders.",
+    ],
+    [
+      "Reserved PLAY",
+      privatePortfolioValue(
+        wallet ? formatPlayCents(wallet.reservedCents) : "Unavailable"
+      ),
+      "Held against your open orders.",
+    ],
   ];
-  for (const [label, value] of balances) {
+  for (const [label, value, note] of balances) {
     const card = document.createElement("article");
     card.className = "portfolio-summary-card";
     card.append(
       createTextElement("p", "eyebrow", label),
-      createTextElement("strong", "detail-mono", value)
+      createTextElement("strong", "detail-mono", value),
+      createTextElement("p", "portfolio-summary-note", note)
+    );
+    container.append(card);
+  }
+  const positions = portfolioState.positions;
+  const openPositionCount = positions
+    ? positions.filter((position) => BigInt(position.shares) > 0n).length
+    : null;
+  const stats = [
+    [
+      "Open positions",
+      openPositionCount === null ? "Unavailable" : String(openPositionCount),
+      "Markets with shares currently held.",
+    ],
+    [
+      "Realized PnL",
+      privatePortfolioValue(
+        positions
+          ? formatExactPlayCents(sumRealizedPnl(positions))
+          : "Unavailable"
+      ),
+      "Settled proceeds and closed trades, in PLAY.",
+    ],
+  ];
+  for (const [label, value, note] of stats) {
+    const card = document.createElement("article");
+    card.className = "portfolio-summary-card";
+    card.append(
+      createTextElement("p", "eyebrow", label),
+      createTextElement("strong", "detail-mono", value),
+      createTextElement("p", "portfolio-summary-note", note)
     );
     container.append(card);
   }
@@ -1219,6 +2010,183 @@ function renderPortfolioSummary() {
     error.setAttribute("role", "status");
     container.append(error);
   }
+}
+
+function greatestCommonDivisor(left, right) {
+  let a = left < 0n ? -left : left;
+  let b = right < 0n ? -right : right;
+  while (b !== 0n) {
+    [a, b] = [b, a % b];
+  }
+  return a === 0n ? 1n : a;
+}
+
+function sumRealizedPnl(positions) {
+  let numerator = 0n;
+  let denominator = 1n;
+  for (const position of positions) {
+    const value = position.realizedPnlCents;
+    const nextDenominator = BigInt(value.denominator);
+    if (nextDenominator <= 0n) {
+      return { numerator: "0", denominator: "0" };
+    }
+    const nextNumerator =
+      numerator * nextDenominator +
+      BigInt(value.numerator) * denominator;
+    const combinedDenominator = denominator * nextDenominator;
+    const divisor = greatestCommonDivisor(
+      nextNumerator,
+      combinedDenominator
+    );
+    numerator = nextNumerator / divisor;
+    denominator = combinedDenominator / divisor;
+  }
+  return {
+    numerator: numerator.toString(),
+    denominator: denominator.toString(),
+  };
+}
+
+function csvCell(value, spreadsheetText = false) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (
+    spreadsheetText &&
+    /^[\u0000-\u0020\uFEFF]*[=+\-@]/.test(text)
+  ) {
+    text = `'${text}`;
+  }
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
+function downloadPortfolioCsv() {
+  if (
+    portfolioState.loading ||
+    !portfolioState.wallet ||
+    !portfolioState.positions ||
+    !portfolioState.orders
+  ) {
+    return;
+  }
+  const columns = [
+    "record_type",
+    "market_id",
+    "symbol",
+    "question",
+    "status",
+    "outcome",
+    "shares",
+    "cost_basis_numerator",
+    "cost_basis_denominator",
+    "realized_pnl_numerator",
+    "realized_pnl_denominator",
+    "unrealized_pnl_numerator",
+    "unrealized_pnl_denominator",
+    "fees_paid_cents",
+    "side",
+    "price_cents",
+    "remaining_quantity",
+    "reserved_cents",
+    "reserved_shares",
+    "available_cents",
+    "reserved_wallet_cents",
+  ];
+  const rows = [
+    columns,
+    [
+      "balance",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      portfolioState.wallet.availableCents,
+      portfolioState.wallet.reservedCents,
+    ],
+    ...portfolioState.positions.map((position) => [
+      "position",
+      position.marketId,
+      position.symbol,
+      position.question,
+      position.status,
+      position.outcome,
+      position.shares,
+      position.costBasisCents.numerator,
+      position.costBasisCents.denominator,
+      position.realizedPnlCents.numerator,
+      position.realizedPnlCents.denominator,
+      position.unrealizedPnlCents?.numerator,
+      position.unrealizedPnlCents?.denominator,
+      position.feesPaidCents,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+    ]),
+    ...portfolioState.orders.orders.map((order) => [
+      "open_order",
+      order.marketId,
+      "",
+      "",
+      order.status,
+      order.outcome,
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      "",
+      order.side,
+      order.priceCents,
+      order.remainingQuantity,
+      order.reservedCents,
+      order.reservedShares,
+      "",
+      "",
+    ]),
+  ];
+  const csv = rows
+    .map((row, rowIndex) =>
+      columns
+        .map((_, columnIndex) =>
+          csvCell(
+            row[columnIndex],
+            rowIndex > 0 && (columnIndex === 2 || columnIndex === 3)
+          )
+        )
+        .join(",")
+    )
+    .join("\r\n");
+  const url = URL.createObjectURL(
+    new Blob([csv], { type: "text/csv;charset=utf-8" })
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `praxis-portfolio-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  portfolioState.notice = "Portfolio CSV downloaded.";
+  document.querySelector("#portfolio-notice").textContent =
+    portfolioState.notice;
 }
 
 function renderPortfolioPositions() {
@@ -1240,13 +2208,23 @@ function renderPortfolioPositions() {
     return;
   }
   if (portfolioState.positions?.length === 0) {
-    container.append(
+    const emptyState = document.createElement("div");
+    emptyState.className = "detail-empty-state portfolio-empty-state";
+    emptyState.append(
       createTextElement(
         "p",
-        "detail-empty-state",
+        "",
         "No filled positions yet. Open orders are listed separately and do not count as filled positions."
       )
     );
+    const browse = createTextElement(
+      "a",
+      "secondary-button",
+      "Explore markets"
+    );
+    browse.href = "/";
+    emptyState.append(browse);
+    container.append(emptyState);
     return;
   }
   for (const position of portfolioState.positions ?? []) {
@@ -1259,9 +2237,25 @@ function renderPortfolioPositions() {
       "",
       `${position.symbol} · ${position.outcome}`
     );
+    const actions = document.createElement("div");
+    actions.className = "portfolio-card-actions";
+    if (position.status === "open" && BigInt(position.shares) > 0n) {
+      const sellLink = createTextElement(
+        "a",
+        "portfolio-sell-link",
+        "Sell at best bid"
+      );
+      sellLink.href = `/markets/${encodeURIComponent(position.marketId)}?side=sell&outcome=${encodeURIComponent(position.outcome)}`;
+      sellLink.setAttribute(
+        "aria-label",
+        `Sell ${position.outcome} for ${position.symbol} at best bid`
+      );
+      actions.append(sellLink);
+    }
     const link = createTextElement("a", "portfolio-market-link", "Market details");
     link.href = `/markets/${encodeURIComponent(position.marketId)}`;
-    heading.append(title, link);
+    actions.append(link);
+    heading.append(title, actions);
     card.append(
       heading,
       createTextElement("p", "portfolio-question", position.question ?? "Market question unavailable")
@@ -1269,7 +2263,11 @@ function renderPortfolioPositions() {
     const metrics = document.createElement("dl");
     metrics.className = "portfolio-metrics";
     portfolioMetric(metrics, "Shares", formatInteger(position.shares));
-    portfolioMetric(metrics, "Cost basis", formatExactPlayCents(position.costBasisCents));
+    portfolioMetric(
+      metrics,
+      "Cost basis",
+      privatePortfolioValue(formatExactPlayCents(position.costBasisCents))
+    );
     portfolioMetric(
       metrics,
       "Mark",
@@ -1277,29 +2275,34 @@ function renderPortfolioPositions() {
         ? "Unavailable"
         : `${(position.markPriceBps / 100).toFixed(position.markPriceBps % 100 === 0 ? 0 : 2)}¢`
     );
-    portfolioMetric(
-      metrics,
-      "Realized PnL",
-      formatExactPlayCents(position.realizedPnlCents)
-    );
-    portfolioMetric(
-      metrics,
-      "Unrealized PnL",
-      position.unrealizedPnlCents === null
-        ? "Unavailable — no reliable mark"
-        : formatExactPlayCents(position.unrealizedPnlCents)
-    );
+    portfolioPnlMetric(metrics, "Realized PnL", position.realizedPnlCents);
+    if (position.unrealizedPnlCents === null) {
+      portfolioMetric(
+        metrics,
+        "Unrealized PnL · estimate",
+        privatePortfolioValue("Unavailable — no reliable mark"),
+        "unavailable"
+      );
+    } else {
+      portfolioPnlMetric(
+        metrics,
+        "Unrealized PnL · estimate",
+        position.unrealizedPnlCents
+      );
+    }
     portfolioMetric(
       metrics,
       "Estimated taker fee to exit",
-      position.estimatedExitFeeCents === null
-        ? "Unavailable"
-        : formatPlayCents(position.estimatedExitFeeCents)
+      privatePortfolioValue(
+        position.estimatedExitFeeCents === null
+          ? "Unavailable"
+          : formatPlayCents(position.estimatedExitFeeCents)
+      )
     );
     portfolioMetric(
       metrics,
       "Fees paid",
-      formatPlayCents(position.feesPaidCents)
+      privatePortfolioValue(formatPlayCents(position.feesPaidCents))
     );
     card.append(metrics);
     card.append(
@@ -1358,7 +2361,9 @@ function renderPortfolioOrders() {
       "p",
       "portfolio-order-reserve",
       order.side === "buy"
-        ? `Reserved ${formatPlayCents(order.reservedCents)}`
+        ? portfolioState.balancesHidden
+          ? "Reserved PLAY hidden"
+          : `Reserved ${formatPlayCents(order.reservedCents)}`
         : `Reserved ${formatInteger(order.reservedShares)} shares`
     );
     card.append(market, summary, reserve);
@@ -1392,22 +2397,97 @@ function renderPortfolioOrders() {
   }
 }
 
+function renderPortfolioActivity() {
+  const list = document.querySelector("#portfolio-activity");
+  if (!list) {
+    return;
+  }
+  list.replaceChildren();
+  list.setAttribute("aria-busy", String(portfolioState.activity === null));
+  if (portfolioState.activityError) {
+    list.append(
+      createTextElement("li", "play-activity-empty", portfolioState.activityError)
+    );
+    return;
+  }
+  if (portfolioState.activity === null) {
+    list.append(createTextElement("li", "play-activity-empty", "Loading PLAY activity…"));
+    return;
+  }
+  if (portfolioState.activity.length === 0) {
+    list.append(
+      createTextElement("li", "play-activity-empty", "No PLAY activity yet.")
+    );
+    return;
+  }
+  for (const item of portfolioState.activity) {
+    const row = document.createElement("li");
+    row.className = "play-activity-row";
+    const heading = document.createElement("div");
+    heading.className = "play-activity-heading";
+    heading.append(
+      createTextElement("strong", "", item.label),
+      createTextElement(
+        "span",
+        "play-activity-market",
+        item.marketSymbol ?? "Account"
+      )
+    );
+    const details = [];
+    if (item.quantity !== null) {
+      details.push(`${formatInteger(item.quantity)} shares`);
+    }
+    if (item.priceCents !== null) {
+      details.push(`${formatCents(item.priceCents)}`);
+    }
+    if (item.kind === "grant" && item.amountCents !== null) {
+      details.push(`+${formatPlayCents(item.amountCents)}`);
+    } else if (item.kind === "settlement" && item.amountCents !== null) {
+      details.push(`Payout ${formatPlayCents(item.amountCents)}`);
+    } else if (item.kind === "fill" && item.amountCents !== null) {
+      details.push(`Cash ${formatPlayCents(item.amountCents)}`);
+    }
+    const date = new Date(item.createdAt);
+    details.push(
+      Number.isNaN(date.getTime())
+        ? "Time unavailable"
+        : new Intl.DateTimeFormat(undefined, {
+            dateStyle: "medium",
+            timeStyle: "short",
+          }).format(date)
+    );
+    row.append(
+      heading,
+      createTextElement("span", "play-activity-details", details.join(" · "))
+    );
+    list.append(row);
+  }
+}
+
 function renderPortfolio() {
   document.querySelector("#portfolio-notice").textContent = portfolioState.notice;
+  document.querySelector("#portfolio-export").disabled =
+    portfolioState.loading ||
+    portfolioState.wallet === null ||
+    portfolioState.positions === null ||
+    portfolioState.orders === null;
+  updatePortfolioPrivacyUi();
   renderPortfolioSummary();
   renderPortfolioPositions();
   renderPortfolioOrders();
+  renderPortfolioActivity();
 }
 
 async function loadPortfolio() {
   portfolioState.loading = true;
   renderPortfolio();
-  const [wallet, positions, orders] = await Promise.allSettled([
+  const [wallet, positions, orders, activity] = await Promise.allSettled([
     requestJson("/v1/me/wallet"),
     requestJson("/v1/me/portfolio"),
     requestJson("/v1/me/open-orders?limit=500"),
+    requestJson("/v1/me/activity"),
   ]);
-  const results = [wallet, positions, orders];
+  const results = [wallet, positions, orders, activity];
   if (results.some((result) => result.status === "rejected" && result.reason?.status === 401)) {
     window.location.replace(
       `/login?next=${encodeURIComponent(window.location.pathname)}`
@@ -1417,9 +2497,13 @@ async function loadPortfolio() {
   if (wallet.status === "fulfilled") {
     portfolioState.wallet = wallet.value;
     portfolioState.walletError = "";
+    playWalletState.wallet = wallet.value;
+    playWalletState.error = "";
   } else {
     portfolioState.wallet = null;
     portfolioState.walletError = "PLAY balance is unavailable for this account.";
+    playWalletState.wallet = null;
+    playWalletState.error = "Wallet unavailable";
   }
   if (positions.status === "fulfilled") {
     portfolioState.positions = positions.value.positions;
@@ -1437,7 +2521,15 @@ async function loadPortfolio() {
     portfolioState.ordersError =
       "Could not load your open orders. Refresh to try again.";
   }
+  if (activity.status === "fulfilled") {
+    portfolioState.activity = activity.value.items;
+    portfolioState.activityError = "";
+  } else {
+    portfolioState.activity = null;
+    portfolioState.activityError = "Could not load PLAY activity. Refresh to try again.";
+  }
   portfolioState.loading = false;
+  renderPlayWalletHeader();
   renderPortfolio();
 }
 
@@ -1520,14 +2612,13 @@ async function cancelPortfolioOrder(orderId) {
 function renderPublicLogPage(user, marketId) {
   publicLogState.user = user;
   publicLogState.marketId = marketId;
-  publicLogState.detail = null;
+  publicLogState.summary = null;
   publicLogState.entries = [];
   publicLogState.nextSequence = null;
   publicLogState.loading = true;
   publicLogState.verifying = false;
-  app.innerHTML = `
-    <div class="market-page public-log-page">
-      <header class="market-header detail-header">
+  const header = user
+    ? `<header class="market-header detail-header">
         <div class="detail-header-main">
           <a class="wordmark" href="/" aria-label="PRAXIS markets">
             <span class="brand-mark" aria-hidden="true">P</span>
@@ -1538,6 +2629,7 @@ function renderPublicLogPage(user, marketId) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1545,9 +2637,16 @@ function renderPublicLogPage(user, marketId) {
           <span id="public-log-account-handle" class="account-handle"></span>
           <button id="public-log-logout" class="secondary-button" type="button">Log out</button>
         </div>
-      </header>
-      <main class="market-main public-log-main">
-        <a class="detail-back-link" href="/markets/${encodeURIComponent(marketId)}">← Market details</a>
+      </header>`
+    : publicHeaderMarkup({ nextPath: `/markets/${marketId}/log` });
+  const backLink = user
+    ? `<a class="detail-back-link" href="/markets/${encodeURIComponent(marketId)}">← Market details</a>`
+    : '<a class="detail-back-link" href="/">← Markets</a>';
+  app.innerHTML = `
+    <div class="market-page public-log-page">
+      ${header}
+      <main id="main-content" tabindex="-1" class="market-main public-log-main">
+        ${backLink}
         <p class="eyebrow">Public lifecycle record</p>
         <h1 id="public-log-title">Market log</h1>
         <p id="public-log-question" class="market-intro-copy"></p>
@@ -1559,13 +2658,17 @@ function renderPublicLogPage(user, marketId) {
           <button id="public-log-refresh" class="secondary-button" type="button">Refresh log</button>
           <p id="public-log-status" role="status" aria-live="polite">Loading public log…</p>
         </div>
+        <p id="public-log-gate" class="public-log-gate" hidden></p>
         <ol id="public-log-entries" class="public-log-entry-list" aria-busy="true"></ol>
       </main>
     </div>`;
-  document.querySelector("#public-log-account-handle").textContent = user.handle;
-  document
-    .querySelector("#public-log-logout")
-    .addEventListener("click", () => void logout());
+  if (user) {
+    document.querySelector("#public-log-account-handle").textContent = user.handle;
+    installPlayWalletHeader();
+    document
+      .querySelector("#public-log-logout")
+      .addEventListener("click", () => void logout());
+  }
   document
     .querySelector("#public-log-refresh")
     .addEventListener("click", () => void loadPublicLog());
@@ -1588,7 +2691,8 @@ function renderPublicLogEntries() {
     const heading = document.createElement("div");
     heading.className = "public-log-entry-heading";
     heading.append(
-      createTextElement("h2", "", `#${entry.sequence} · ${entry.event_type}`),
+      createTextElement("span", "public-log-sequence", `#${entry.sequence}`),
+      createTextElement("h2", "", entry.event_type),
       createTextElement("span", "public-log-actor", entry.actor_kind)
     );
     const actor =
@@ -1598,12 +2702,16 @@ function renderPublicLogEntries() {
     const actorLine = createTextElement("p", "", `Actor: ${actor}`);
     const time = createTextElement("time", "public-log-time", entry.created_at);
     time.dateTime = entry.created_at;
+    const payloadDetails = document.createElement("details");
+    payloadDetails.className = "public-log-payload-details";
+    payloadDetails.append(createTextElement("summary", "", "Event payload"));
     const payload = createTextElement(
       "pre",
       "public-log-payload",
       JSON.stringify(entry.payload, null, 2)
     );
     payload.dataset.field = "payload";
+    payloadDetails.append(payload);
     const hashDetails = document.createElement("details");
     hashDetails.className = "public-log-hash-details";
     hashDetails.append(createTextElement("summary", "", "Hash fields"));
@@ -1633,7 +2741,14 @@ function renderPublicLogEntries() {
     const hashInput = createTextElement("pre", "public-log-hash-input", entry.hashInput);
     hashInput.dataset.field = "hashInput";
     inputDetails.append(hashInput);
-    item.append(heading, actorLine, time, payload, hashDetails, inputDetails);
+    item.append(
+      heading,
+      actorLine,
+      time,
+      payloadDetails,
+      hashDetails,
+      inputDetails
+    );
     container.append(item);
   }
 }
@@ -1642,25 +2757,31 @@ async function loadPublicLog() {
   publicLogState.loading = true;
   const status = document.querySelector("#public-log-status");
   const verify = document.querySelector("#public-log-verify");
+  const gate = document.querySelector("#public-log-gate");
   if (status) {
     status.textContent = "Loading public log…";
   }
   if (verify) {
     verify.disabled = true;
   }
+  if (gate) {
+    gate.hidden = true;
+    gate.replaceChildren();
+  }
   renderPublicLogEntries();
   try {
-    const [detail, page] = await Promise.all([
-      requestJson(`/v1/markets/${encodeURIComponent(publicLogState.marketId)}`),
-      requestJson(`/v1/markets/${encodeURIComponent(publicLogState.marketId)}/log?limit=500`),
+    const marketId = encodeURIComponent(publicLogState.marketId);
+    const [summary, page] = await Promise.all([
+      requestJson(`/v1/markets/${marketId}/log/summary`),
+      requestJson(`/v1/markets/${marketId}/log?limit=500`),
     ]);
-    publicLogState.detail = detail;
+    publicLogState.summary = summary;
     publicLogState.entries = page.entries;
     publicLogState.nextSequence = page.nextSequence;
     document.querySelector("#public-log-title").textContent =
-      `${detail.symbol} public log`;
+      `${summary.symbol} public log`;
     document.querySelector("#public-log-question").textContent =
-      detail.question ?? "Market question unavailable";
+      summary.question ?? "Market question unavailable";
     if (page.nextSequence) {
       document.querySelector("#public-log-status").textContent =
         `Loaded ${page.entries.length} entries. More entries will be loaded before verification.`;
@@ -1670,14 +2791,29 @@ async function loadPublicLog() {
     }
     verify.disabled = false;
   } catch (error) {
-    if (error.status === 401) {
+    if (error.status === 401 && publicLogState.user) {
       window.location.replace(
         `/login?next=${encodeURIComponent(window.location.pathname)}`
       );
       return;
     }
+    if (error.status === 401) {
+      document.querySelector("#public-log-status").textContent =
+        "This market log is not public. Log in to check whether your account can view it.";
+      if (gate) {
+        const link = createTextElement("a", "primary-button", "Log in to view this log");
+        link.href = `/login?next=${encodeURIComponent(
+          `/markets/${publicLogState.marketId}/log`
+        )}`;
+        gate.append(link);
+        gate.hidden = false;
+      }
+      return;
+    }
     document.querySelector("#public-log-status").textContent =
-      "Could not load this market log. Refresh to try again.";
+      error.status === 403 || error.status === 404
+        ? "This market log is not available to your account."
+        : "Could not load this market log. Refresh to try again.";
   } finally {
     publicLogState.loading = false;
     renderPublicLogEntries();
@@ -1721,7 +2857,7 @@ function displayedLogEntries() {
 async function verifyDisplayedPublicLog() {
   const button = document.querySelector("#public-log-verify");
   const status = document.querySelector("#public-log-status");
-  if (publicLogState.verifying || !publicLogState.detail) {
+  if (publicLogState.verifying || !publicLogState.summary) {
     return;
   }
   publicLogState.verifying = true;
@@ -1741,11 +2877,11 @@ async function verifyDisplayedPublicLog() {
       renderPublicLogEntries();
     }
     const expectedHead =
-      publicLogState.detail.publicLog?.headSequence &&
-      publicLogState.detail.publicLog?.headHash
+      publicLogState.summary.publicLog?.headSequence &&
+      publicLogState.summary.publicLog?.headHash
         ? {
-            sequence: publicLogState.detail.publicLog.headSequence,
-            hash: publicLogState.detail.publicLog.headHash,
+            sequence: publicLogState.summary.publicLog.headSequence,
+            hash: publicLogState.summary.publicLog.headHash,
           }
         : undefined;
     const result = await verifyPublicLogChain(displayedLogEntries(), { expectedHead });
@@ -1868,6 +3004,7 @@ function renderAdminPage(user) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin" aria-current="page">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
@@ -1876,7 +3013,7 @@ function renderAdminPage(user) {
           <button id="admin-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="market-main admin-main">
+      <main id="main-content" tabindex="-1" class="market-main admin-main">
         <p class="eyebrow">Existing lifecycle controls</p>
         <h1>Admin console</h1>
         <p class="admin-page-intro">Actions use the existing server-authorized lifecycle APIs. Review each market and its evidence before submitting.</p>
@@ -1887,6 +3024,7 @@ function renderAdminPage(user) {
       </main>
     </div>`;
   document.querySelector("#admin-account-handle").textContent = user.handle;
+  installPlayWalletHeader();
   document.querySelector("#admin-logout").addEventListener("click", () => void logout());
   document.querySelector("#admin-refresh").addEventListener("click", () => {
     adminState.kycDecisionAttempts.clear();
@@ -2907,20 +4045,16 @@ function renderDetailFrame(user) {
             <a href="/portfolio">Portfolio</a>
             <a href="/kyc">Identity</a>
             <a href="/admin">Admin</a>
+            <a href="/help">Help</a>
           </nav>
         </div>
         <div class="market-header-actions">
-          <div class="header-balance">
-            <span class="header-balance-label">Available</span>
-            <strong id="detail-available-balance">Loading…</strong>
-            <span id="detail-wallet-status" class="sr-only" role="status" aria-live="polite"></span>
-          </div>
           <p class="play-label">PLAY MONEY — no cash value</p>
           <span id="detail-account-handle" class="account-handle"></span>
           <button id="detail-logout" class="secondary-button" type="button">Log out</button>
         </div>
       </header>
-      <main class="detail-main">
+      <main id="main-content" tabindex="-1" class="detail-main">
         <a class="detail-back-link" href="/">← All markets</a>
         <p id="detail-page-status" class="detail-page-status" role="status" aria-live="polite">Loading market…</p>
         <div id="detail-page-skeleton" class="detail-page-skeleton" aria-hidden="true"></div>
@@ -2938,17 +4072,26 @@ function renderDetailFrame(user) {
               <strong id="detail-probability" class="detail-probability">—</strong>
               <p id="detail-probability-source" class="detail-probability-source"></p>
               <div id="detail-price-bar" class="detail-price-bar" role="img"></div>
-              <div class="detail-outcome-prices">
-                <span id="detail-yes-price" class="yes-price"></span>
-                <span id="detail-no-price" class="no-price"></span>
+              <div id="detail-price-shortcuts" class="detail-outcome-prices" role="group" aria-label="Prefill an order at the best available ask or market estimate">
+                <button id="detail-yes-price" class="price-button price-button-yes" type="button" data-price-outcome="YES" hidden>
+                  <span class="price-button-label">Buy YES</span>
+                  <span class="price-button-value" data-price-value></span>
+                  <span class="price-button-meta" data-price-source></span>
+                </button>
+                <button id="detail-no-price" class="price-button price-button-no" type="button" data-price-outcome="NO" hidden>
+                  <span class="price-button-label">Buy NO</span>
+                  <span class="price-button-value" data-price-value></span>
+                  <span class="price-button-meta" data-price-source></span>
+                </button>
               </div>
+              <p id="detail-quick-pick-status" class="detail-price-hint" role="status" aria-live="polite">Pick an outcome to prefill the order ticket.</p>
               <p id="detail-no-price-message" class="detail-no-price-message" hidden></p>
             </div>
           </section>
           <section id="detail-status-strip" class="detail-status-strip" aria-label="Market status"></section>
           <div class="detail-data-grid">
             <div class="detail-data-column">
-              <section class="detail-panel" aria-labelledby="detail-chart-title">
+              <section class="detail-panel detail-chart-panel" aria-labelledby="detail-chart-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-chart-title">YES price history</h2>
                   <div id="detail-history-ranges" class="detail-range-controls" role="group" aria-label="Chart range">
@@ -2960,14 +4103,14 @@ function renderDetailFrame(user) {
                 </div>
                 <div id="detail-history-content" class="detail-chart-content" aria-live="polite"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-book-title">
+              <section class="detail-panel detail-book-panel" aria-labelledby="detail-book-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-book-title">Order book</h2>
                   <span class="detail-panel-note">Open limit orders · PLAY market</span>
                 </div>
                 <div id="detail-book-content"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-trades-title">
+              <section class="detail-panel detail-trades-panel" aria-labelledby="detail-trades-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-trades-title">Executed trades</h2>
                   <span class="detail-panel-note">Prices shown as YES probability</span>
@@ -2976,8 +4119,15 @@ function renderDetailFrame(user) {
               </section>
             </div>
             <aside class="detail-side-column">
-              <section class="detail-panel order-ticket-panel" aria-labelledby="detail-ticket-title">
-                <h2 id="detail-ticket-title">Place a limit order</h2>
+              <dialog id="detail-ticket-dialog" class="detail-ticket-dialog" open aria-labelledby="detail-ticket-title">
+                <section class="detail-panel order-ticket-panel" aria-labelledby="detail-ticket-title">
+                  <div class="order-ticket-heading">
+                    <div>
+                      <p class="eyebrow order-ticket-eyebrow">Order ticket</p>
+                      <h2 id="detail-ticket-title">Place a limit order</h2>
+                    </div>
+                    <button id="detail-ticket-close" class="secondary-button order-ticket-close" type="button">Close</button>
+                  </div>
                 <p class="order-ticket-intro">Review the quote before placing. Buys use a PLAY budget; sells use whole shares.</p>
                 <div class="order-ticket-controls">
                   <div id="detail-ticket-side" class="order-ticket-toggle" role="group" aria-label="Order side">
@@ -3005,10 +4155,10 @@ function renderDetailFrame(user) {
                     </span>
                   </label>
                   <div class="order-ticket-chips" aria-label="Quick PLAY budgets">
-                    <button type="button" data-budget="10.00">10 PLAY</button>
-                    <button type="button" data-budget="50.00">50 PLAY</button>
-                    <button type="button" data-budget="100.00">100 PLAY</button>
-                    <button type="button" data-budget="500.00">500 PLAY</button>
+                    <button type="button" data-budget="10.00" aria-pressed="false">10 PLAY</button>
+                    <button type="button" data-budget="50.00" aria-pressed="false">50 PLAY</button>
+                    <button type="button" data-budget="100.00" aria-pressed="false">100 PLAY</button>
+                    <button type="button" data-budget="500.00" aria-pressed="false">500 PLAY</button>
                   </div>
                   <p class="order-ticket-hint">The budget caps the cash reserved, including the fee buffer at your limit.</p>
                 </div>
@@ -3027,28 +4177,34 @@ function renderDetailFrame(user) {
                   <p id="detail-quote-stale" class="detail-stale-warning" hidden>The order book changed. Refresh and review a new quote before placing.</p>
                   <button id="detail-place-order" class="primary-button order-ticket-submit" type="button">Place limit order</button>
                 </section>
-              </section>
-              <section class="detail-panel" aria-labelledby="detail-open-orders-title">
+                </section>
+              </dialog>
+              <section class="detail-panel detail-open-orders-panel" aria-labelledby="detail-open-orders-title">
                 <div class="detail-panel-heading">
                   <h2 id="detail-open-orders-title">Your open orders</h2>
                 </div>
                 <div id="detail-open-orders-content"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-rules-title">
+              <section class="detail-panel detail-rules-panel" aria-labelledby="detail-rules-title">
                 <h2 id="detail-rules-title">Rules and sources</h2>
                 <div id="detail-rules-content"></div>
               </section>
-              <section class="detail-panel" aria-labelledby="detail-lifecycle-title">
+              <section class="detail-panel detail-lifecycle-panel" aria-labelledby="detail-lifecycle-title">
                 <h2 id="detail-lifecycle-title">Resolution timeline</h2>
                 <div id="detail-lifecycle-content"></div>
               </section>
             </aside>
+          </div>
+          <div id="detail-mobile-ticket-dock" class="detail-mobile-ticket-dock" hidden>
+            <span>Trade this market</span>
+            <button id="detail-mobile-ticket-open" class="primary-button" type="button">Open order ticket</button>
           </div>
         </div>
       </main>
     </div>`;
 
   document.querySelector("#detail-account-handle").textContent = user.handle;
+  installPlayWalletHeader();
   document
     .querySelector("#detail-logout")
     .addEventListener("click", () => void logout());
@@ -3056,8 +4212,25 @@ function renderDetailFrame(user) {
     .querySelector("#detail-ticket-side")
     .addEventListener("click", handleTicketSideClick);
   document
+    .querySelector("#detail-ticket-close")
+    .addEventListener("click", () => {
+      const dialog = document.querySelector("#detail-ticket-dialog");
+      if (dialog.matches(":modal")) {
+        dialog.close();
+      }
+    });
+  document
+    .querySelector("#detail-mobile-ticket-open")
+    .addEventListener("click", () => openDetailTicketOnMobile(false));
+  const mobileTicketLayout = window.matchMedia("(max-width: 760px)");
+  mobileTicketLayout.addEventListener("change", syncDetailTicketLayout);
+  syncDetailTicketLayout();
+  document
     .querySelector("#detail-ticket-outcome")
     .addEventListener("click", handleTicketOutcomeClick);
+  document
+    .querySelector("#detail-price-shortcuts")
+    .addEventListener("click", handleDetailPriceShortcut);
   document
     .querySelector("#detail-ticket-price")
     .addEventListener("input", invalidateTicketQuote);
@@ -3106,21 +4279,13 @@ function renderDetailFrame(user) {
 
 function renderDetailHeaderWallet() {
   const wallet = marketDetailState.resources.wallet;
-  const balance = document.querySelector("#detail-available-balance");
-  const status = document.querySelector("#detail-wallet-status");
-  if (!balance || !status) {
-    return;
-  }
   if (wallet.data?.can_view_wallet) {
-    balance.textContent = formatPlayCents(wallet.data.availableCents);
-    status.textContent = wallet.error ? "Balance may be out of date" : "Available";
+    playWalletState.wallet = wallet.data;
+    playWalletState.error = "";
   } else if (wallet.error) {
-    balance.textContent = "Unavailable";
-    status.textContent = "Balance unavailable";
-  } else {
-    balance.textContent = "Loading…";
-    status.textContent = "";
+    playWalletState.error = "Wallet unavailable";
   }
+  renderPlayWalletHeader();
 }
 
 const HISTORY_RANGES = {
@@ -3248,6 +4413,166 @@ function handleTicketOutcomeClick(event) {
   renderDetailOrderTicket();
 }
 
+function detailPricePrefill(outcome) {
+  const detail = marketDetailState.resources.detail.data;
+  const bookSide = detail?.pricing?.book?.[outcome.toLowerCase()];
+  const bestAskCents = bookSide?.asks?.[0]?.priceCents;
+  if (Number.isInteger(bestAskCents) && bestAskCents >= 1 && bestAskCents <= 99) {
+    return { cents: bestAskCents, source: "Best ask" };
+  }
+  const bps = detail?.pricing?.impliedProbabilityBps;
+  if (!Number.isInteger(bps) || bps < 0 || bps > 10_000) {
+    return null;
+  }
+  const yesCents = Math.round(bps / 100);
+  return {
+    cents: outcome === "YES" ? yesCents : 100 - yesCents,
+    source: "Estimate",
+  };
+}
+
+function consumeDetailSellPrefill() {
+  const request = marketDetailState.queryPrefill;
+  if (!request) {
+    return null;
+  }
+  const detail = marketDetailState.resources.detail.data;
+  if (!detail) {
+    return null;
+  }
+  marketDetailState.queryPrefill = null;
+  const ticket = marketDetailState.ticket;
+  const outcome = request.outcome;
+  ticket.side = "sell";
+  ticket.outcome = outcome;
+  ticket.priceCents = "";
+  ticket.quantity = "";
+  ticket.quote = null;
+  ticket.quoteInput = null;
+  ticket.quoteError = "";
+  ticket.submitError = "";
+  ticket.quoteNotice = "";
+  if (detail.status !== "open") {
+    const message = `This market is ${detail.status}, so a sell order cannot be placed. No price was prefilled.`;
+    ticket.quoteNotice = message;
+    return { message, openTicket: false };
+  }
+  const positionsResource = marketDetailState.resources.positions;
+  const positions = positionsResource.data?.positions;
+  const held = Array.isArray(positions)
+    ? positions.find(
+        (position) =>
+          position.marketId === marketDetailState.marketId &&
+          position.outcome === outcome &&
+          typeof position.shares === "string" &&
+          /^\d+$/.test(position.shares) &&
+          BigInt(position.shares) > 0n
+      )
+    : null;
+  if (held) {
+    ticket.quantity = held.shares;
+  }
+  const bookSide = detail.pricing?.book?.[outcome.toLowerCase()];
+  const bestBid = bookSide?.bids?.[0]?.priceCents;
+  const hasBid =
+    Number.isInteger(bestBid) && bestBid >= 1 && bestBid <= 99;
+  if (hasBid) {
+    ticket.priceCents = String(bestBid);
+  }
+  let message = hasBid
+    ? `Sell ${outcome} prefilled at best bid ${bestBid}¢`
+    : `No bid is available for ${outcome} right now. No price was prefilled — set a limit price or wait for a bid.`;
+  if (held) {
+    const shareWord = BigInt(held.shares) === 1n ? "share" : "shares";
+    message += hasBid
+      ? ` for ${formatInteger(held.shares)} ${shareWord} you hold. Review the quote before placing.`
+      : ` You hold ${formatInteger(held.shares)} ${shareWord}.`;
+  } else if (positionsResource.error) {
+    message += hasBid
+      ? " Your held shares could not be loaded; enter a quantity manually."
+      : " Your held shares also could not be loaded.";
+  } else if (Array.isArray(positions)) {
+    message += hasBid
+      ? ` No ${outcome} shares found to sell; enter a quantity manually.`
+      : ` You have no ${outcome} shares to sell.`;
+  }
+  ticket.quoteNotice = message;
+  return { message, openTicket: true };
+}
+
+function handleDetailPriceShortcut(event) {
+  const button = event.target.closest("button[data-price-outcome]");
+  if (!button || button.disabled) {
+    return;
+  }
+  const ticket = marketDetailState.ticket;
+  const detail = marketDetailState.resources.detail.data;
+  if (
+    !detail ||
+    detail.status !== "open" ||
+    ticket.submission ||
+    ticket.quoteLoading ||
+    ticket.submitLoading
+  ) {
+    return;
+  }
+  const outcome = button.dataset.priceOutcome;
+  const prefill = detailPricePrefill(outcome);
+  if ((outcome !== "YES" && outcome !== "NO") || !prefill) {
+    return;
+  }
+  const { cents, source } = prefill;
+  ticket.side = "buy";
+  ticket.outcome = outcome;
+  document.querySelector("#detail-ticket-price").value = String(cents);
+  invalidateTicketQuote();
+  const quickPickStatus = document.querySelector("#detail-quick-pick-status");
+  if (quickPickStatus) {
+    quickPickStatus.textContent = `Ticket set to Buy ${outcome} at ${cents}¢ (${source.toLowerCase()}). Add a budget, then get a quote to review.`;
+  }
+  openDetailTicketOnMobile(true);
+}
+
+function syncDetailTicketLayout() {
+  const dialog = document.querySelector("#detail-ticket-dialog");
+  const dock = document.querySelector("#detail-mobile-ticket-dock");
+  if (!dialog || !dock) {
+    return;
+  }
+  const mobile = window.matchMedia("(max-width: 760px)").matches;
+  dock.hidden =
+    !mobile || marketDetailState.resources.detail.data?.status !== "open";
+  if (mobile) {
+    if (dialog.open && !dialog.matches(":modal")) {
+      dialog.close();
+    }
+    if (!dialog.matches(":modal")) {
+      dialog.removeAttribute("open");
+    }
+  } else {
+    if (dialog.matches(":modal")) {
+      dialog.close();
+    }
+    if (!dialog.open) {
+      dialog.setAttribute("open", "");
+    }
+  }
+}
+
+function openDetailTicketOnMobile(focusBudget) {
+  if (!window.matchMedia("(max-width: 760px)").matches) {
+    return;
+  }
+  const dialog = document.querySelector("#detail-ticket-dialog");
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+  const focusTarget = focusBudget
+    ? document.querySelector("#detail-ticket-budget")
+    : document.querySelector("#detail-ticket-price");
+  focusTarget?.focus({ preventScroll: true });
+}
+
 function handleTicketBudgetClick(event) {
   const button = event.target.closest("button[data-budget]");
   if (!button || marketDetailState.ticket.submission) {
@@ -3259,9 +4584,12 @@ function handleTicketBudgetClick(event) {
   invalidateTicketQuote();
 }
 
-function appendTicketSummary(container, label, value) {
+function appendTicketSummary(container, label, value, isTotal = false) {
   const row = document.createElement("div");
   row.className = "order-ticket-summary-row";
+  if (isTotal) {
+    row.classList.add("is-total");
+  }
   row.append(
     createTextElement("dt", "", label),
     createTextElement("dd", "", value)
@@ -3314,6 +4642,27 @@ function renderDetailOrderTicket() {
     ".order-ticket-chips button[data-budget]"
   )) {
     button.disabled = !open || editingLocked || ticket.side !== "buy";
+    const selected =
+      ticket.side === "buy" && ticket.budgetPlay === button.dataset.budget;
+    button.classList.toggle(
+      "is-selected",
+      selected
+    );
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  for (const button of document.querySelectorAll(
+    "#detail-price-shortcuts button[data-price-outcome]"
+  )) {
+    const cents =
+      detailPricePrefill(button.dataset.priceOutcome)?.cents ?? null;
+    button.disabled = !open || editingLocked || cents === null;
+    button.classList.toggle(
+      "is-selected",
+      cents !== null &&
+        ticket.side === "buy" &&
+        ticket.outcome === button.dataset.priceOutcome &&
+        ticket.priceCents === String(cents)
+    );
   }
 
   const quoteButton = document.querySelector("#detail-get-quote");
@@ -3324,6 +4673,10 @@ function renderDetailOrderTicket() {
     : ticket.quote
       ? "Refresh quote"
       : "Get quote";
+  quoteButton.classList.toggle(
+    "is-refresh",
+    Boolean(ticket.quote) && !ticket.quoteLoading
+  );
 
   const status = document.querySelector("#detail-ticket-status");
   status.textContent =
@@ -3396,13 +4749,15 @@ function renderDetailOrderTicket() {
     quote.side === "buy" ? "Estimated immediate cost" : "Estimated immediate proceeds",
     quote.side === "buy"
       ? formatPlayCents((-netCash).toString())
-      : formatSignedPlayCents(netCash.toString())
+      : formatSignedPlayCents(netCash.toString()),
+    true
   );
   if (quote.side === "buy") {
     appendTicketSummary(
       rows,
       "Cash reserved at your limit, including fee buffer",
-      formatPlayCents(quote.totals.requiredAvailableCents)
+      formatPlayCents(quote.totals.requiredAvailableCents),
+      true
     );
     appendTicketSummary(
       rows,
@@ -3503,6 +4858,10 @@ function renderDetailOpenOrders() {
       );
       cancel.type = "button";
       cancel.dataset.cancelOrder = order.id;
+      cancel.setAttribute(
+        "aria-label",
+        `Cancel ${order.side} ${order.outcome} order at ${formatCents(order.priceCents)}`
+      );
       cancel.disabled =
         marketDetailState.ticket.cancelingOrderId !== null ||
         marketDetailState.ticket.submitLoading;
@@ -3829,6 +5188,7 @@ function renderDetailOverview() {
   const priceBar = document.querySelector("#detail-price-bar");
   const yesPrice = document.querySelector("#detail-yes-price");
   const noPrice = document.querySelector("#detail-no-price");
+  const quickPickStatus = document.querySelector("#detail-quick-pick-status");
   const noPriceMessage = document.querySelector("#detail-no-price-message");
   probability.textContent = hasPrice
     ? `${new Intl.NumberFormat(undefined, {
@@ -3858,18 +5218,46 @@ function renderDetailOverview() {
       "aria-label",
       `YES ${yesCents} cents, NO ${noCents} cents`
     );
-    yesPrice.textContent = `YES ${yesCents}¢`;
-    noPrice.textContent = `NO ${noCents}¢`;
+    const yesPrefill = detailPricePrefill("YES");
+    const noPrefill = detailPricePrefill("NO");
+    const yesPrefillCents = yesPrefill?.cents ?? yesCents;
+    const noPrefillCents = noPrefill?.cents ?? noCents;
+    yesPrice.querySelector("[data-price-value]").textContent = `${yesPrefillCents}¢`;
+    noPrice.querySelector("[data-price-value]").textContent = `${noPrefillCents}¢`;
+    yesPrice.querySelector("[data-price-source]").textContent =
+      `${yesPrefill?.source ?? "Estimate"} · prefill`;
+    noPrice.querySelector("[data-price-source]").textContent =
+      `${noPrefill?.source ?? "Estimate"} · prefill`;
+    yesPrice.setAttribute(
+      "aria-label",
+      `Prefill Buy YES at ${yesPrefillCents} cents using the ${yesPrefill?.source?.toLowerCase() ?? "market estimate"}`
+    );
+    noPrice.setAttribute(
+      "aria-label",
+      `Prefill Buy NO at ${noPrefillCents} cents using the ${noPrefill?.source?.toLowerCase() ?? "market estimate"}`
+    );
+    yesPrice.dataset.priceCents = String(yesPrefillCents);
+    noPrice.dataset.priceCents = String(noPrefillCents);
     yesPrice.hidden = false;
     noPrice.hidden = false;
     noPriceMessage.hidden = true;
+    if (quickPickStatus && quickPickStatus.dataset.emptyPrice === "true") {
+      quickPickStatus.dataset.emptyPrice = "false";
+      quickPickStatus.textContent = "Pick an outcome to prefill the order ticket.";
+    }
   } else {
     priceBar.replaceChildren();
     priceBar.removeAttribute("aria-label");
     yesPrice.hidden = true;
     noPrice.hidden = true;
+    delete yesPrice.dataset.priceCents;
+    delete noPrice.dataset.priceCents;
     noPriceMessage.textContent = "No price yet";
     noPriceMessage.hidden = false;
+    if (quickPickStatus) {
+      quickPickStatus.dataset.emptyPrice = "true";
+      quickPickStatus.textContent = "No reliable price to prefill the order ticket.";
+    }
   }
 }
 
@@ -3879,7 +5267,16 @@ function renderDetailStatus() {
   const strip = document.querySelector("#detail-status-strip");
   strip.replaceChildren();
   if (!detail) {
+    delete strip.dataset.status;
+    delete strip.dataset.dispute;
     return;
+  }
+  const dispute = lifecycle?.dispute;
+  strip.dataset.status = detail.status;
+  if (dispute?.status === "open") {
+    strip.dataset.dispute = "open";
+  } else {
+    delete strip.dataset.dispute;
   }
   const voided = detail.status === "voided" || detail.resolution === "VOID";
   const statusLabel = voided
@@ -3892,7 +5289,6 @@ function renderDetailStatus() {
   );
   strip.append(statusBadge);
 
-  const dispute = lifecycle?.dispute;
   if (dispute) {
     const disputeLabel =
       dispute.status === "open" ? "Disputed" : `Dispute ${dispute.status}`;
@@ -3926,6 +5322,46 @@ function renderDetailStatus() {
     summary = "This market is voided; settlement uses the recorded VOID price.";
   }
   strip.append(createTextElement("p", "detail-status-summary", summary));
+  const facts = document.createElement("div");
+  facts.className = "detail-status-facts";
+  appendDetailStatusFact(
+    facts,
+    "Close time",
+    detail.closeTime ? formatCloseTime(detail.closeTime) : "Unavailable"
+  );
+  const sourceFact = document.createElement("div");
+  appendExternalSource(
+    sourceFact,
+    "Resolution source",
+    detail.sources?.primary?.name,
+    detail.sources?.primary?.url
+  );
+  if (sourceFact.firstElementChild) {
+    sourceFact.firstElementChild.classList.add("detail-status-source");
+    facts.append(sourceFact.firstElementChild);
+  } else {
+    appendDetailStatusFact(facts, "Resolution source", "Not specified in market rules");
+  }
+  const proposal = lifecycle?.proposal;
+  if (proposal?.disputeWindowEndsAt) {
+    appendDetailStatusFact(
+      facts,
+      "Dispute deadline",
+      formatCloseTime(proposal.disputeWindowEndsAt)
+    );
+  } else if (
+    detail.status !== "resolved" &&
+    detail.status !== "voided" &&
+    Number.isInteger(detail.rules?.disputeWindowMinutes)
+  ) {
+    const minutes = detail.rules.disputeWindowMinutes;
+    appendDetailStatusFact(
+      facts,
+      "Dispute window",
+      `${minutes} minute${minutes === 1 ? "" : "s"} after proposal`
+    );
+  }
+  strip.append(facts);
   const logLink = createTextElement(
     "a",
     "detail-public-log-link",
@@ -3933,6 +5369,16 @@ function renderDetailStatus() {
   );
   logLink.href = `/markets/${encodeURIComponent(detail.marketId)}/log`;
   strip.append(logLink);
+}
+
+function appendDetailStatusFact(container, label, value) {
+  const fact = document.createElement("div");
+  fact.className = "detail-status-fact";
+  fact.append(
+    createTextElement("span", "detail-status-fact-label", label),
+    createTextElement("span", "detail-status-fact-value", value)
+  );
+  container.append(fact);
 }
 
 function renderResourceErrorNotice(container, name) {
@@ -3970,6 +5416,50 @@ function renderDetailHistory() {
     return;
   }
 
+  if (buckets.length === 1) {
+    const bucket = buckets[0];
+    const singlePoint = document.createElement("div");
+    singlePoint.className = "detail-chart-single";
+    singlePoint.append(
+      createTextElement(
+        "span",
+        "detail-chart-single-label",
+        "Last observed YES price"
+      ),
+      createTextElement(
+        "strong",
+        "detail-chart-single-value",
+        formatCents(bucket.lastPriceCents)
+      )
+    );
+    const scale = document.createElement("div");
+    scale.className = "detail-chart-single-scale";
+    scale.setAttribute("role", "meter");
+    scale.setAttribute("aria-label", "Last observed YES price");
+    scale.setAttribute("aria-valuemin", "0");
+    scale.setAttribute("aria-valuemax", "100");
+    scale.setAttribute("aria-valuenow", String(bucket.lastPriceCents));
+    const fill = document.createElement("span");
+    fill.style.width = `${Math.max(0, Math.min(100, bucket.lastPriceCents))}%`;
+    scale.append(fill);
+    singlePoint.append(
+      scale,
+      createTextElement(
+        "p",
+        "detail-chart-single-note",
+        "One executed price in this range; a trend needs more trades."
+      )
+    );
+    container.append(singlePoint);
+    const summary = createTextElement(
+      "p",
+      "detail-chart-summary",
+      `1 price point · latest ${formatCents(bucket.lastPriceCents)}`
+    );
+    container.append(summary);
+    return;
+  }
+
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 1000 300");
   svg.setAttribute("role", "img");
@@ -3990,8 +5480,7 @@ function renderDetailHistory() {
     svg.append(line);
   }
   const points = buckets.map((bucket, index) => {
-    const x =
-      buckets.length === 1 ? 500 : (index / (buckets.length - 1)) * 1_000;
+    const x = (index / (buckets.length - 1)) * 1_000;
     const y = 270 - (bucket.lastPriceCents / 100) * 240;
     return `${x},${y}`;
   });
@@ -4002,20 +5491,6 @@ function renderDetailHistory() {
   line.setAttribute("points", points.join(" "));
   line.setAttribute("class", "detail-chart-line");
   svg.append(line);
-  if (buckets.length === 1) {
-    const marker = document.createElementNS(
-      "http://www.w3.org/2000/svg",
-      "circle"
-    );
-    marker.setAttribute("cx", "500");
-    marker.setAttribute(
-      "cy",
-      String(270 - (buckets[0].lastPriceCents / 100) * 240)
-    );
-    marker.setAttribute("r", "7");
-    marker.setAttribute("class", "detail-chart-marker");
-    svg.append(marker);
-  }
   container.append(svg);
   const summary = createTextElement(
     "p",
@@ -4034,25 +5509,40 @@ function renderOrderBookSide(outcome, bids, asks) {
   table.className = "detail-data-table";
   const head = document.createElement("thead");
   const headRow = document.createElement("tr");
-  for (const label of ["Side", "Price", "Shares"]) {
+  for (const label of ["Side", "Price", "Shares", "Depth"]) {
     headRow.append(createTextElement("th", "", label));
   }
   head.append(headRow);
   table.append(head);
   const body = document.createElement("tbody");
-  const entries = [
+  const rawEntries = [
     ...asks.map((level) => ({ ...level, label: "Ask" })),
     ...bids.map((level) => ({ ...level, label: "Bid" })),
   ];
+  const cumulativeBySide = new Map([
+    ["Ask", 0n],
+    ["Bid", 0n],
+  ]);
+  let maxCumulative = 0n;
+  const entries = rawEntries.map((entry) => {
+    const cumulative =
+      (cumulativeBySide.get(entry.label) ?? 0n) + BigInt(entry.quantity);
+    cumulativeBySide.set(entry.label, cumulative);
+    if (cumulative > maxCumulative) {
+      maxCumulative = cumulative;
+    }
+    return { ...entry, cumulative };
+  });
   if (entries.length === 0) {
     const row = document.createElement("tr");
     const cell = createTextElement("td", "detail-empty-cell", "No resting orders");
-    cell.colSpan = 3;
+    cell.colSpan = 4;
     row.append(cell);
     body.append(row);
   } else {
     for (const entry of entries) {
       const row = document.createElement("tr");
+      row.dataset.bookSide = entry.label.toLowerCase();
       row.append(
         createTextElement(
           "td",
@@ -4062,6 +5552,31 @@ function renderOrderBookSide(outcome, bids, asks) {
         createTextElement("td", "detail-mono", formatCents(entry.priceCents)),
         createTextElement("td", "detail-mono", formatInteger(entry.quantity))
       );
+      const depthCell = document.createElement("td");
+      depthCell.className = "detail-depth-cell";
+      const depthBar = document.createElement("span");
+      depthBar.className = `detail-depth-bar book-depth-${entry.label.toLowerCase()}`;
+      depthBar.setAttribute("role", "img");
+      depthBar.setAttribute(
+        "aria-label",
+        `${entry.label} cumulative depth: ${formatInteger(entry.cumulative.toString())} shares`
+      );
+      depthBar.dataset.cumulativeDepth = entry.cumulative.toString();
+      const depthFill = document.createElement("span");
+      depthFill.style.width =
+        maxCumulative === 0n
+          ? "0%"
+          : `${Number((entry.cumulative * 100n) / maxCumulative)}%`;
+      depthBar.append(depthFill);
+      depthCell.append(
+        createTextElement(
+          "span",
+          "detail-depth-value",
+          formatInteger(entry.cumulative.toString())
+        )
+      );
+      depthCell.append(depthBar);
+      row.append(depthCell);
       body.append(row);
     }
   }
@@ -4259,7 +5774,7 @@ function renderDetailRules() {
     appendRule(
       rules,
       "Dispute window",
-      `${detail.rules.disputeWindowMinutes} minutes`
+      `${detail.rules.disputeWindowMinutes} minute${detail.rules.disputeWindowMinutes === 1 ? "" : "s"}`
     );
   }
   if (rules.childElementCount > 0) {
@@ -4609,6 +6124,7 @@ function renderMarketDetail() {
   if (!marketDetailState.resources.detail.data) {
     return;
   }
+  const sellPrefill = consumeDetailSellPrefill();
   const staleNotice = document.querySelector("#detail-stale-notice");
   const detailResource = marketDetailState.resources.detail;
   staleNotice.hidden = !detailResource.error;
@@ -4621,10 +6137,21 @@ function renderMarketDetail() {
   renderDetailBook();
   renderDetailTrades();
   renderDetailOrderTicket();
+  if (sellPrefill) {
+    const quickPickStatus = document.querySelector("#detail-quick-pick-status");
+    if (quickPickStatus) {
+      quickPickStatus.dataset.emptyPrice = "false";
+      quickPickStatus.textContent = sellPrefill.message;
+    }
+  }
   renderDetailOpenOrders();
   renderDetailRules();
   renderDetailLifecycle();
   renderDetailHeaderWallet();
+  syncDetailTicketLayout();
+  if (sellPrefill?.openTicket) {
+    openDetailTicketOnMobile(false);
+  }
 }
 
 async function refreshMarketDetail() {
@@ -4729,6 +6256,13 @@ function startMarketDetail(user, marketId) {
   marketDetailState.marketId = marketId;
   marketDetailState.user = user;
   marketDetailState.range = "7D";
+  const query = new URLSearchParams(window.location.search);
+  const querySide = query.get("side");
+  const queryOutcome = query.get("outcome");
+  marketDetailState.queryPrefill =
+    querySide === "sell" && (queryOutcome === "YES" || queryOutcome === "NO")
+      ? { side: "sell", outcome: queryOutcome }
+      : null;
   marketDetailState.resources = {
     detail: { data: null, error: null, updatedAt: null },
     lifecycle: { data: null, error: null, updatedAt: null },
@@ -4790,7 +6324,7 @@ function startMarketDetail(user, marketId) {
 
 async function logout() {
   const button = document.querySelector(
-    "#logout, #detail-logout, #portfolio-logout, #kyc-logout, #admin-logout, #public-log-logout"
+    "#logout, #detail-logout, #portfolio-logout, #kyc-logout, #admin-logout, #public-log-logout, #help-logout"
   );
   button.disabled = true;
   button.textContent = "Logging out…";
@@ -4820,7 +6354,7 @@ async function logout() {
 
 function renderPageError(message) {
   app.innerHTML = `
-    <main class="page-error" aria-labelledby="page-error-title">
+    <main id="main-content" tabindex="-1" class="page-error" aria-labelledby="page-error-title">
       <p class="eyebrow">Connection problem</p>
       <h1 id="page-error-title">We could not load your account.</h1>
       <p id="page-error-message"></p>
@@ -4861,15 +6395,33 @@ async function initializePage() {
     await initializeAuthPage(window.location.pathname === "/signup" ? "signup" : "login");
     return;
   }
+  if (window.location.pathname === "/help") {
+    renderHelpPage();
+    return;
+  }
+
+  const logMatch = window.location.pathname.match(
+    /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/log$/i
+  );
+  if (logMatch) {
+    try {
+      const me = await requestJson("/v1/me");
+      renderPublicLogPage(me.user, logMatch[1]);
+    } catch (error) {
+      if (error.status === 401) {
+        renderPublicLogPage(null, logMatch[1]);
+      } else {
+        renderPageError("Check your connection and try again.");
+      }
+    }
+    return;
+  }
 
   try {
     const me = await requestJson("/v1/me");
     if (window.location.pathname === "/") {
       renderMarketList(me.user);
     } else {
-      const logMatch = window.location.pathname.match(
-        /^\/markets\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/log$/i
-      );
       if (window.location.pathname === "/portfolio") {
         renderPortfolioPage(me.user);
         return;
@@ -4880,10 +6432,6 @@ async function initializePage() {
       }
       if (window.location.pathname === "/admin") {
         renderAdminPage(me.user);
-        return;
-      }
-      if (logMatch) {
-        renderPublicLogPage(me.user, logMatch[1]);
         return;
       }
       const marketMatch = window.location.pathname.match(

@@ -17,6 +17,10 @@ import { grantRole } from "./m3-helpers.js";
 const SESSION_COOKIE = "__Host-praxis_session";
 const BROWSER_ORIGIN = "http://localhost:3000";
 
+function normalizeLineEndings(value: string): string {
+  return value.replace(/\r\n?/g, "\n");
+}
+
 let appPool: Pool;
 let ownerPool: Pool;
 
@@ -63,7 +67,6 @@ describe("M6 protected web shell", () => {
   it.each([
     "/",
     "/markets/00000000-0000-0000-0000-000000000001",
-    "/markets/00000000-0000-0000-0000-000000000001/log",
     "/portfolio",
     "/kyc",
     "/admin",
@@ -83,6 +86,44 @@ describe("M6 protected web shell", () => {
       }
     }
   );
+
+  it("serves the public help page without redirecting", async () => {
+    const server = makeServer();
+    try {
+      const response = await server.inject({ method: "GET", url: "/help" });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers.location).toBeUndefined();
+      expect(response.headers["cache-control"]).toBe("no-store");
+      expect(response.headers["content-security-policy"]).toContain(
+        "default-src 'self'"
+      );
+      expect(response.headers["content-type"]).toContain("text/html");
+      expect(response.body).toContain("/assets/app.js");
+      expect(response.body).toContain("PLAY MONEY — no cash value");
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("serves the public log shell without redirecting", async () => {
+    const server = makeServer();
+    try {
+      const shell = await server.inject({
+        method: "GET",
+        url: "/markets/00000000-0000-0000-0000-000000000001/log",
+      });
+      expect(shell.statusCode).toBe(200);
+      expect(shell.headers.location).toBeUndefined();
+      expect(shell.headers["cache-control"]).toBe("no-store");
+      expect(shell.headers["content-security-policy"]).toContain(
+        "default-src 'self'"
+      );
+      expect(shell.headers["content-type"]).toContain("text/html");
+      expect(shell.body).toContain("/assets/app.js");
+    } finally {
+      await server.close();
+    }
+  });
 
   it("serves the authenticated shell only with a valid session cookie", async () => {
     const user = await createUser(appPool);
@@ -198,7 +239,7 @@ describe("M6 protected web shell", () => {
   it("serves public auth screens and same-origin assets without private data", async () => {
     const server = makeServer();
     try {
-      const [login, signup, script, ticketModule, verifierModule, style, icon] = await Promise.all([
+      const [login, signup, script, ticketModule, verifierModule, style, icon, manifest] = await Promise.all([
         server.inject({ method: "GET", url: "/login" }),
         server.inject({ method: "GET", url: "/signup" }),
         server.inject({ method: "GET", url: "/assets/app.js" }),
@@ -206,6 +247,7 @@ describe("M6 protected web shell", () => {
         server.inject({ method: "GET", url: "/assets/public-log-verifier.js" }),
         server.inject({ method: "GET", url: "/assets/app.css" }),
         server.inject({ method: "GET", url: "/assets/favicon.svg" }),
+        server.inject({ method: "GET", url: "/assets/manifest.webmanifest" }),
       ]);
       const verifierSource = await readFile(
         path.join(process.cwd(), "src", "publicLogVerifier.ts"),
@@ -225,19 +267,47 @@ describe("M6 protected web shell", () => {
       expect(verifierModule.statusCode).toBe(200);
       expect(style.statusCode).toBe(200);
       expect(icon.statusCode).toBe(200);
+      expect(manifest.statusCode).toBe(200);
       expect(login.headers["cache-control"]).toBe("no-store");
       expect(script.headers["cache-control"]).toBe("no-store");
       expect(ticketModule.headers["cache-control"]).toBe("no-store");
       expect(verifierModule.headers["cache-control"]).toBe("no-store");
       expect(style.headers["cache-control"]).toBe("no-store");
+      expect(manifest.headers["cache-control"]).toBe("no-store");
       expect(script.headers["content-type"]).toContain("text/javascript");
       expect(ticketModule.headers["content-type"]).toContain("text/javascript");
       expect(verifierModule.headers["content-type"]).toContain("text/javascript");
+      expect(manifest.headers["content-type"]).toContain("application/manifest+json");
       expect(ticketModule.body).toContain("parsePlayAmountCents");
-      expect(verifierModule.body).toBe(generatedVerifier);
+      expect(normalizeLineEndings(verifierModule.body)).toBe(
+        normalizeLineEndings(generatedVerifier)
+      );
       expect(script.body).toContain("./public-log-verifier.js");
       expect(style.headers["content-type"]).toContain("text/css");
       expect(login.body).toContain("PLAY MONEY — no cash value");
+      expect(login.body).toContain('rel="manifest" href="/assets/manifest.webmanifest"');
+      expect(login.body).toContain('name="description"');
+      expect(login.body).toContain('name="theme-color" content="#090a0c"');
+      expect(login.body).toContain('name="mobile-web-app-capable" content="yes"');
+      const manifestJson = JSON.parse(manifest.body);
+      expect(manifestJson).toMatchObject({
+        scope: "/",
+        display: "standalone",
+        theme_color: "#090a0c",
+        background_color: "#090a0c",
+      });
+      expect(manifestJson.icons).toContainEqual({
+        src: "/assets/favicon.svg",
+        sizes: "any",
+        type: "image/svg+xml",
+        purpose: "any",
+      });
+      expect(manifestJson.icons).toContainEqual({
+        src: "/assets/favicon.svg",
+        sizes: "any",
+        type: "image/svg+xml",
+        purpose: "maskable",
+      });
       expect(script.body).not.toContain("localStorage");
       expect(script.body).not.toContain("sessionStorage");
     } finally {
@@ -333,8 +403,142 @@ describe("M6 protected web shell", () => {
 
     expect(resolveNext("?next=%2Fkyc")).toBe("/kyc");
     expect(resolveNext("?next=%2Fportfolio")).toBe("/portfolio");
+    expect(resolveNext("?next=%2Fhelp")).toBe("/help");
     expect(resolveNext("?next=%2F%2Fevil.example")).toBe("/");
     expect(resolveNext("?next=%2Fkyc%3Ffoo%3Dbar")).toBe("/");
+  });
+
+  it("keeps portfolio privacy in memory and prefills sell orders only from a real best bid", async () => {
+    const functions = await readAppFunctions();
+    const privatePortfolioValue = functions.get("privatePortfolioValue");
+    const consumeDetailSellPrefill = functions.get("consumeDetailSellPrefill");
+    expect(privatePortfolioValue).toBeTruthy();
+    expect(consumeDetailSellPrefill).toBeTruthy();
+
+    const privacyProgram = `
+      const portfolioState = { balancesHidden: false };
+      ${privatePortfolioValue}
+      const shown = privatePortfolioValue("10.00 PLAY");
+      portfolioState.balancesHidden = true;
+      const hidden = [
+        privatePortfolioValue("10.00 PLAY"),
+        privatePortfolioValue("Unavailable"),
+        privatePortfolioValue("Unavailable — no reliable mark"),
+      ];
+      JSON.stringify({ shown, hidden });
+    `;
+    expect(JSON.parse(vm.runInNewContext(privacyProgram, {}))).toEqual({
+      shown: "10.00 PLAY",
+      hidden: ["Hidden", "Unavailable", "Unavailable — no reliable mark"],
+    });
+
+    const prefillProgram = `
+      const marketDetailState = {
+        marketId: "m-1",
+        queryPrefill: { side: "sell", outcome: "YES" },
+        ticket: {
+          side: "buy",
+          outcome: "YES",
+          priceCents: "",
+          quantity: "",
+          quote: null,
+          quoteInput: null,
+          quoteError: "",
+          submitError: "",
+          quoteNotice: "",
+        },
+        resources: {
+          detail: {
+            data: {
+              status: "open",
+              pricing: {
+                book: {
+                  yes: { bids: [{ priceCents: 42 }] },
+                  no: { bids: [] },
+                },
+              },
+            },
+          },
+          positions: {
+            data: {
+              positions: [{ marketId: "m-1", outcome: "YES", shares: "10" }],
+            },
+            error: null,
+          },
+        },
+      };
+      function formatInteger(value) {
+        return BigInt(value).toLocaleString();
+      }
+      ${consumeDetailSellPrefill}
+      const openResult = consumeDetailSellPrefill();
+      const ticketAfterOpen = { ...marketDetailState.ticket };
+      const secondCall = consumeDetailSellPrefill();
+      marketDetailState.queryPrefill = { side: "sell", outcome: "NO" };
+      marketDetailState.resources.detail.data = {
+        status: "open",
+        pricing: { book: { yes: { bids: [] }, no: { bids: [] } } },
+      };
+      marketDetailState.resources.positions.data = {
+        positions: [{ marketId: "m-1", outcome: "NO", shares: "5" }],
+      };
+      const noBidResult = consumeDetailSellPrefill();
+      const ticketAfterNoBid = { ...marketDetailState.ticket };
+      marketDetailState.queryPrefill = { side: "sell", outcome: "YES" };
+      marketDetailState.resources.detail.data = {
+        status: "closed",
+        pricing: { book: { yes: { bids: [{ priceCents: 42 }] } } },
+      };
+      const closedResult = consumeDetailSellPrefill();
+      const ticketAfterClosed = { ...marketDetailState.ticket };
+      JSON.stringify({
+        openResult,
+        ticketAfterOpen,
+        secondCall,
+        noBidResult,
+        ticketAfterNoBid,
+        closedResult,
+        ticketAfterClosed,
+      });
+    `;
+    const prefill = JSON.parse(vm.runInNewContext(prefillProgram, {}));
+    expect(prefill.openResult).toEqual({
+      message:
+        "Sell YES prefilled at best bid 42¢ for 10 shares you hold. Review the quote before placing.",
+      openTicket: true,
+    });
+    expect(prefill.ticketAfterOpen).toMatchObject({
+      side: "sell",
+      outcome: "YES",
+      priceCents: "42",
+      quantity: "10",
+    });
+    expect(prefill.secondCall).toBeNull();
+    expect(prefill.noBidResult.openTicket).toBe(true);
+    expect(prefill.noBidResult.message).toContain(
+      "No bid is available for NO right now"
+    );
+    expect(prefill.ticketAfterNoBid).toMatchObject({
+      side: "sell",
+      outcome: "NO",
+      priceCents: "",
+      quantity: "5",
+    });
+    expect(prefill.closedResult.openTicket).toBe(false);
+    expect(prefill.closedResult.message).toContain("cannot be placed");
+    expect(prefill.ticketAfterClosed).toMatchObject({
+      priceCents: "",
+      quantity: "",
+    });
+
+    const appSource = await readFile(
+      path.join(process.cwd(), "web", "app.js"),
+      "utf8"
+    );
+    expect(appSource).toContain('id="portfolio-privacy-toggle"');
+    expect(appSource).toContain("side=sell&outcome=");
+    expect(appSource).not.toContain("localStorage");
+    expect(appSource).not.toContain("sessionStorage");
   });
 
   it("enables the admin close submit after selecting an open market", async () => {
@@ -448,6 +652,7 @@ describe("M6 protected web shell", () => {
       "kyc-logout",
       "admin-logout",
       "public-log-logout",
+      "help-logout",
     ];
     const program = `
       const csrfCookieName = "__Host-praxis_csrf";

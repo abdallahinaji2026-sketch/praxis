@@ -83,10 +83,12 @@ import {
   LIST_STATUSES,
   MARKET_SORTS,
   getMarketDetail,
+  getPublicLogSummary,
   listMarkets,
   type MarketSort,
 } from "./readModel.js";
 import { getMarketHistory, type HistoryBucket } from "./history.js";
+import { getUserPlayActivity } from "./activity.js";
 import { quoteOrder } from "./quote.js";
 import { getUserPortfolioPositions } from "./portfolio.js";
 import { utcDayRange } from "./faucetPolicy.js";
@@ -138,6 +140,7 @@ const statusSet = new Set<string>(LIST_STATUSES);
 const sortSet = new Set<string>(MARKET_SORTS);
 const adminSortSet = new Set<string>(["recent", "closing_soon", "symbol"]);
 const historyBucketSet = new Set<string>(["1m", "5m", "15m", "1h", "6h", "1d"]);
+const SELF_SERVICE_FAUCET_BALANCE_CAP_CENTS = 5_000n;
 const productTypeSet = new Set<string>([
   "event_contract",
   "sports_contract",
@@ -700,6 +703,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       | "app.js"
       | "order-ticket.js"
       | "public-log-verifier.js"
+      | "manifest.webmanifest"
       | "favicon.svg",
     contentType: string
   ): Promise<FastifyReply> {
@@ -817,6 +821,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
 
   app.get("/login", async (_request, reply) => sendWebPage(reply));
   app.get("/signup", async (_request, reply) => sendWebPage(reply));
+  app.get("/help", async (_request, reply) => sendWebPage(reply));
   app.get("/assets/app.css", async (_request, reply) =>
     sendWebAsset(reply, "app.css", "text/css; charset=utf-8")
   );
@@ -829,12 +834,15 @@ export function buildServer(options: ServerOptions): FastifyInstance {
   app.get("/assets/public-log-verifier.js", async (_request, reply) =>
     sendWebAsset(reply, "public-log-verifier.js", "text/javascript; charset=utf-8")
   );
+  app.get("/assets/manifest.webmanifest", async (_request, reply) =>
+    sendWebAsset(reply, "manifest.webmanifest", "application/manifest+json; charset=utf-8")
+  );
   app.get("/assets/favicon.svg", async (_request, reply) =>
     sendWebAsset(reply, "favicon.svg", "image/svg+xml")
   );
   app.get("/", serveProtectedWebPage);
   app.get("/markets/:marketId", serveProtectedWebPage);
-  app.get("/markets/:marketId/log", serveProtectedWebPage);
+  app.get("/markets/:marketId/log", async (_request, reply) => sendWebPage(reply));
   app.get("/portfolio", serveProtectedWebPage);
   app.get("/kyc", serveProtectedWebPage);
   app.get("/log", serveProtectedWebPage);
@@ -1287,6 +1295,56 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     const reserved = accounts.rows.find(
       (row) => row.account_type === "user_cash_reserved"
     );
+    const clockResult = await pool.query<{ db_now: Date }>(
+      "SELECT transaction_timestamp() AS db_now"
+    );
+    const dbNow = clockResult.rows[0]?.db_now;
+    if (!(dbNow instanceof Date) || Number.isNaN(dbNow.getTime())) {
+      throw new LedgerError(
+        "Unable to read the database clock for the daily faucet limit",
+        "ledger_invariant_violation",
+        500
+      );
+    }
+    const { start, end } = utcDayRange(dbNow);
+    const dailyUsageResult = await pool.query<{ granted_cents: string }>(
+      `SELECT COALESCE(SUM(entry.amount_cents), 0)::text AS granted_cents
+         FROM ledger_transactions ledger_tx
+         JOIN ledger_entries entry ON entry.transaction_id = ledger_tx.id
+         JOIN accounts acct ON acct.id = entry.account_id
+        WHERE ledger_tx.actor_id = $1
+          AND ledger_tx.tx_type = 'faucet_grant'
+          AND ledger_tx.created_at >= $2
+          AND ledger_tx.created_at < $3
+          AND acct.user_id = $1
+          AND acct.account_type = 'user_cash_available'
+          AND entry.amount_cents > 0`,
+      [actor.userId, start, end]
+    );
+    const grantedCents = BigInt(
+      dailyUsageResult.rows[0]?.granted_cents ?? "0"
+    );
+    const totalBalanceCents =
+      BigInt(available?.balance_cents ?? "0") +
+      BigInt(reserved?.balance_cents ?? "0");
+    const grantAmountCents = BigInt(auth.faucetGrantCents);
+    let faucetUnavailableReason: string | null = null;
+    let faucetAvailableAt: string | null = null;
+    if (!permission.can_deposit) {
+      faucetUnavailableReason =
+        permission.restriction_reason ??
+        "PLAY grants are unavailable for this account.";
+    } else if (grantedCents > 0n) {
+      faucetUnavailableReason = "Today's PLAY grant has already been used.";
+      faucetAvailableAt = end.toISOString();
+    } else if (grantAmountCents > BigInt(auth.faucetDailyLimitCents)) {
+      faucetUnavailableReason =
+        "Self-service PLAY grants are unavailable under the current daily limit.";
+      faucetAvailableAt = end.toISOString();
+    } else if (totalBalanceCents >= SELF_SERVICE_FAUCET_BALANCE_CAP_CENTS) {
+      faucetUnavailableReason =
+        "Top-ups are available when your available and reserved balance is below 50.00 PLAY.";
+    }
 
     return {
       can_view_wallet: permission.can_view_wallet,
@@ -1299,6 +1357,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
       currency: "PLAY",
       availableCents: available?.balance_cents ?? "0",
       reservedCents: reserved?.balance_cents ?? "0",
+      faucet: {
+        canRequest: faucetUnavailableReason === null,
+        grantAmountCents: auth.faucetGrantCents.toString(),
+        balanceLimitCents: SELF_SERVICE_FAUCET_BALANCE_CAP_CENTS.toString(),
+        unavailableReason: faucetUnavailableReason,
+        availableAt: faucetAvailableAt,
+      },
       accounts: accounts.rows.map((row) => ({
         accountId: row.id,
         accountType: row.account_type,
@@ -1306,6 +1371,12 @@ export function buildServer(options: ServerOptions): FastifyInstance {
         balanceCents: row.balance_cents,
       })),
     };
+  });
+
+  app.get("/v1/me/activity", async (request) => {
+    consumeRead(request);
+    const actor = await requireActor(request);
+    return getUserPlayActivity(pool, actor.userId);
   });
 
   app.patch("/v1/admin/users/:userId/kyc", async (request) => {
@@ -1638,6 +1709,13 @@ export function buildServer(options: ServerOptions): FastifyInstance {
     });
   });
 
+  app.get("/v1/markets/:marketId/log/summary", async (request) => {
+    consumeRead(request);
+    const { marketId } = request.params as { marketId: string };
+    await requirePublicMarketView(request, marketId);
+    return getPublicLogSummary(pool, marketId);
+  });
+
   app.get("/v1/markets/:marketId/log", async (request) => {
     consumeRead(request);
     const { marketId } = request.params as { marketId: string };
@@ -1821,7 +1899,7 @@ export function buildServer(options: ServerOptions): FastifyInstance {
               500
             );
           }
-          if (BigInt(totalCents) >= 5_000n) {
+          if (BigInt(totalCents) >= SELF_SERVICE_FAUCET_BALANCE_CAP_CENTS) {
             throw new ValidationError(
               "Self-service top-ups require available plus reserved balance below 5000 cents"
             );
