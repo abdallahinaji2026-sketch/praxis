@@ -518,8 +518,8 @@ function renderHelpPage() {
         ${sections}
         <section class="help-section" aria-labelledby="help-next-title">
           <h2 id="help-next-title">Next steps</h2>
-          <p class="help-copy">Log in to browse markets, review your portfolio, or check the public log of a global market.</p>
-          <div class="help-actions">
+          <p id="help-next-copy" class="help-copy">Log in to browse markets, review your portfolio, or check the public log of a global market.</p>
+          <div id="help-next-actions" class="help-actions">
             <a class="primary-button" href="/login">Log in</a>
             <a class="secondary-button" href="/signup">Create an account</a>
           </div>
@@ -563,6 +563,15 @@ async function hydrateHelpHeader() {
       </div>
     </header>`;
   document.querySelector("#help-account-handle").textContent = me.user.handle;
+  const nextCopy = document.querySelector("#help-next-copy");
+  const nextActions = document.querySelector("#help-next-actions");
+  if (nextCopy && nextActions) {
+    nextCopy.textContent =
+      "Browse markets, review your portfolio, or open a market's public log from its detail page.";
+    nextActions.innerHTML = `
+      <a class="primary-button" href="/">Browse markets</a>
+      <a class="secondary-button" href="/portfolio">Open portfolio</a>`;
+  }
   installPlayWalletHeader();
   document
     .querySelector("#help-logout")
@@ -1702,13 +1711,13 @@ function renderKycContent() {
   progress.setAttribute("aria-label", "Residency verification progress");
   const steps = [
     {
-      label: "Not submitted",
+      label: "Details",
       complete:
         status === "pending" || status === "verified" || status === "rejected",
       current: status === "unverified",
     },
     {
-      label: "Pending",
+      label: "Review",
       complete: status === "verified",
       current: status === "pending",
       error: status === "rejected",

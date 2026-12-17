@@ -760,6 +760,77 @@ select.admin-control {
   line-height: 1.3;
 }
 
+@media (min-width: 761px) {
+  .market-header:not(.public-header),
+  .app-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto auto;
+    grid-template-areas:
+      "main play handle logout"
+      "wallet wallet wallet wallet";
+    align-items: center;
+    gap: 0.45rem 0.8rem;
+    padding-top: 0.5rem;
+    padding-bottom: 0.5rem;
+    min-height: 0;
+  }
+
+  .market-header:not(.public-header) .market-header-main,
+  .market-header:not(.public-header) .detail-header-main,
+  .app-header .app-header-main {
+    grid-area: main;
+  }
+
+  .market-header:not(.public-header) .market-header-actions,
+  .app-header .app-header-actions {
+    display: contents;
+  }
+
+  .market-header:not(.public-header) .play-label,
+  .app-header .play-label {
+    grid-area: play;
+    justify-self: end;
+    margin: 0;
+  }
+
+  .market-header:not(.public-header) .account-handle,
+  .app-header .account-handle {
+    grid-area: handle;
+    justify-self: end;
+  }
+
+  .market-header:not(.public-header) .market-header-actions > .secondary-button,
+  .app-header .app-header-actions > .secondary-button {
+    grid-area: logout;
+    justify-self: end;
+  }
+
+  .market-header:not(.public-header) .play-wallet-header,
+  .app-header .play-wallet-header {
+    grid-area: wallet;
+    width: 100%;
+    justify-content: space-between;
+    padding-top: 0.42rem;
+    border-top: 1px solid var(--border);
+  }
+
+  .market-header:not(.public-header) .play-wallet-funding,
+  .app-header .play-wallet-funding {
+    display: flex;
+    max-width: none;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.75rem;
+  }
+
+  .market-header:not(.public-header) .play-faucet-status,
+  .app-header .play-faucet-status {
+    max-width: none;
+    font-size: 0.68rem;
+    text-align: right;
+  }
+}
+
 .play-grant-notice {
   margin: 0 0 1rem;
   padding: 0.85rem 1rem;
@@ -4056,15 +4127,19 @@ select.admin-control {
   .market-header .play-wallet-header,
   .app-header .play-wallet-header {
     grid-area: wallet;
-    display: flex;
+    display: grid;
     width: 100%;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "balances button"
+      "status status";
     align-items: center;
-    justify-content: space-between;
-    gap: 0.55rem;
+    gap: 0.3rem 0.55rem;
   }
 
   .market-header .play-wallet-balances,
   .app-header .play-wallet-balances {
+    grid-area: balances;
     display: flex;
     min-width: 0;
     gap: 0.55rem;
@@ -4091,18 +4166,13 @@ select.admin-control {
 
   .market-header .play-wallet-funding,
   .app-header .play-wallet-funding {
-    display: flex;
-    min-width: 0;
-    max-width: 14rem;
-    flex: 1;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 0.4rem;
+    display: contents;
   }
 
   .market-header .play-wallet-funding .secondary-button,
   .app-header .play-wallet-funding .secondary-button {
-    grid-area: auto;
+    grid-area: button;
+    justify-self: end;
     min-height: 40px;
     flex: 0 0 auto;
     padding: 0.45rem 0.6rem;
@@ -4111,14 +4181,17 @@ select.admin-control {
 
   .market-header .play-faucet-status,
   .app-header .play-faucet-status {
-    max-width: 8rem;
-    font-size: 0.57rem;
-    text-align: right;
+    grid-area: status;
+    max-width: none;
+    color: var(--muted);
+    font-size: 0.66rem;
+    line-height: 1.35;
+    text-align: left;
   }
 
   .market-header .play-wallet-header .secondary-button {
-    grid-area: auto;
-    justify-self: auto;
+    grid-area: button;
+    justify-self: end;
   }
 
   .wordmark {
